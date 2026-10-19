@@ -96,4 +96,7 @@ class Sim:
             "size_scale": self.body.size_scale,
             "size_target": self.body.size_target,
             "body_radius": float(self.body.radius[0]),
+            # V1.3: continuous behavioral context for trails reactivity and
+            # diagnostics — {} when the adaptive layer is disabled.
+            "behavior": self.brain.ctx.as_dict(),
         }

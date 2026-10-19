@@ -27,6 +27,7 @@ from enum import Enum, auto
 import numpy as np
 
 from . import steering as st
+from .context import BehavioralContext
 from .region import Region
 
 
@@ -52,6 +53,9 @@ class Params:
     rest_after_idle: float = 240.0
     maneuver_cooldown: float = 6.0
     size_scale: float = 1.0
+    # V1.3: continuous behavioral context (energy/comfort/arousal/
+    # engagement/habituation). False -> pure V1.2 decision math.
+    adaptive: bool = True
 
 
 @dataclass
@@ -63,6 +67,7 @@ class Percept:
     dist_cursor: float = 1e9
     cursor_sudden: bool = False       # jerk event this step
     user_idle_s: float = 0.0
+    user_clicked: bool = False        # mouse-down edge near the creature
 
 
 @dataclass
@@ -104,6 +109,11 @@ class Brain:
         self.log: deque[tuple[float, str]] = deque(maxlen=400)
         self.t = 0.0
         self._sudden_t = -999.0          # last jerk event time (latched)
+        # V1.3 continuous behavioral context — modulates, never replaces,
+        # the discrete utility machine.
+        self.ctx = BehavioralContext(enabled=bool(getattr(params, "adaptive", True)))
+        self._was_near = False           # approach rising-edge detector
+        self._cursor_angle = None        # circle detector (rad)
 
     # ================= transitions =====================================
     def _enter(self, s: State, **kw):
@@ -112,7 +122,8 @@ class Brain:
         self.state = s
         self.t_state = 0.0
         if s == State.CURIOUS:
-            self.attention_left = self.rng.uniform(6, 14)
+            self.attention_left = self.rng.uniform(6, 14) * \
+                self.ctx.attention_scale()
             self.orbit_side = self.rng.choice([-1.0, 1.0])
         if s == State.PERFORM:
             self.maneuver = kw.get("maneuver")
@@ -189,6 +200,8 @@ class Brain:
         if m is not None:
             self.t_since_maneuver = 0.0
             self.energy_debt += 1.0
+            self.ctx.spend_energy(0.13)
+            self.ctx.note_event("maneuver", 0.5, self.t)
             self.history.append(m.name)
             self._enter(State.PERFORM, maneuver=m)
             return True
@@ -206,12 +219,53 @@ class Brain:
 
         if perc.cursor_sudden:
             self._sudden_t = self.t
+            if perc.dist_cursor < self.p.interest_radius:
+                self.ctx.note_event("sudden", 0.5, self.t)
+
+        # ---- context evolution + stimulus event detection --------------
+        self._detect_stimuli(dt, pos, perc)
+        self.ctx.update(dt, self.p, perc, body, self.state.name)
 
         if self.t_since_decision >= self.DECISION_DT:
             self.t_since_decision = 0.0
             self._decide(body, perc)
 
         return self._steer(dt, body, perc, pos)
+
+    def _detect_stimuli(self, dt: float, pos, perc: Percept) -> None:
+        """Translate raw perception into habituation events:
+        approach edges, cursor circling, pursuit (chase), clicks."""
+        if not self.ctx.enabled:
+            return
+        near = perc.cursor_pos is not None and \
+            perc.dist_cursor < self.p.interest_radius
+        if near and not self._was_near:
+            self.ctx.note_event("approach", 0.7, self.t)
+        self._was_near = bool(near)
+
+        if near and perc.user_clicked:
+            self.ctx.note_event("poke", 0.9, self.t)
+
+        if near and perc.cursor_pos is not None:
+            # pursuit: cursor moving fast and roughly toward the body
+            if perc.cursor_speed > 320.0 and perc.cursor_vel is not None:
+                toward = pos - perc.cursor_pos
+                d = np.linalg.norm(toward) or 1.0
+                align = float(np.dot(toward / d,
+                                     perc.cursor_vel / (perc.cursor_speed + 1e-6)))
+                if align > 0.55:
+                    self.ctx.note_event("chase", dt * 0.9, self.t)
+            # circling: sustained angular sweep around the body
+            ang = math.atan2(perc.cursor_pos[1] - pos[1],
+                             perc.cursor_pos[0] - pos[0])
+            if self._cursor_angle is not None and dt > 1e-6:
+                d_ang = (ang - self._cursor_angle + math.pi) % (2 * math.pi) - math.pi
+                if abs(d_ang) / dt > 1.0 and \
+                        perc.dist_cursor < self.p.interest_radius * 0.65:
+                    self.ctx.note_event("circle", dt * 0.8, self.t)
+            self._cursor_angle = ang
+        else:
+            self._cursor_angle = None
 
     # ---- transitions ---------------------------------------------------
     def _decide(self, body, perc: Percept):
@@ -227,7 +281,9 @@ class Brain:
             perc.dist_cursor < p.interest_radius
 
         if s not in (State.STARTLE, State.PERFORM) and sudden and \
-                self.rng.random() < 0.45 + p.shyness * 0.4:
+                self.rng.random() < (0.45 + p.shyness * 0.4) * \
+                self.ctx.fear_factor() * \
+                (0.4 + 0.6 * self.ctx.habit("sudden")):
             away = pos - perc.cursor_pos
             n = np.linalg.norm(away)
             d = away / n if n > 1 else np.array([0.0, -1.0])
@@ -237,7 +293,9 @@ class Brain:
 
         if s in (State.WANDER, State.CURIOUS, State.REST, State.RECOVER) and \
                 cursor_near and cursor_fast and \
-                self.rng.random() < 0.35 + p.shyness * 0.55:
+                self.rng.random() < (0.35 + p.shyness * 0.55) * \
+                self.ctx.fear_factor() * \
+                (0.5 + 0.5 * self.ctx.habit("chase")):
             self.evade_until = self.t + self.rng.uniform(0.7, 1.3)
             return self._enter(State.EVADE)
 
@@ -278,9 +336,13 @@ class Brain:
         if perc.cursor_pos is not None and s != State.CURIOUS:
             engaged = perc.dist_cursor < p.interest_radius
             moving = 30 < perc.cursor_speed < 1400
-            chance = p.curiosity * (0.5 if moving else 0.05)
+            # V1.3: felt safety scales the pull; repeated *approaches* lose
+            # novelty — but positional proximity stays relevant.
+            chance = p.curiosity * (0.5 if moving else 0.05) * \
+                (0.5 + 0.5 * self.ctx.habit("approach"))
             if perc.dist_cursor < p.preferred_distance * 1.5:
                 chance += p.curiosity * 0.10       # it got close: interesting
+            chance *= self.ctx.comfort_factor()
             if engaged and self.rng.random() < chance:
                 return self._enter(State.CURIOUS)
 
@@ -290,9 +352,11 @@ class Brain:
             if self.t_state > self.attention_left or gone:
                 return self._enter(State.WANDER)
 
-        # rest when the user is long idle (and we're not mid-interaction)
-        if perc.user_idle_s > p.rest_after_idle and s == State.WANDER and \
-                self.energy_debt > 0.4:
+        # rest when the user is long idle (and we're not mid-interaction) —
+        # or when the context battery is genuinely drained.
+        tired = self.energy_debt > 0.4 or \
+            (self.ctx.enabled and self.ctx.energy < 0.15)
+        if perc.user_idle_s > p.rest_after_idle and s == State.WANDER and tired:
             return self._enter(State.REST)
         if perc.user_idle_s > p.rest_after_idle * 1.5 and s == State.WANDER:
             return self._enter(State.REST)
@@ -301,10 +365,15 @@ class Brain:
         # eagerness ramps in over ~9s after the cooldown, so maneuvers are
         # spaced but not metronomic.
         if s in (State.WANDER, State.CURIOUS) and \
-                self.t_since_maneuver > p.maneuver_cooldown:
+                self.t_since_maneuver > p.maneuver_cooldown and \
+                self.ctx.can_perform():
             ramp = min(1.0, (self.t_since_maneuver - p.maneuver_cooldown) / 9.0)
             idle_boost = 1.35 if perc.user_idle_s > 8 else 1.0
-            eager = (0.05 + 0.30 * p.expressiveness) * ramp * idle_boost
+            # aroused, energetic Zwoop performs more; drained Zwoop saves it
+            ctx_boost = 0.5 + 0.8 * self.ctx.arousal * self.ctx.energy \
+                if self.ctx.enabled else 1.0
+            eager = (0.05 + 0.30 * p.expressiveness) * ramp * \
+                idle_boost * ctx_boost
             if self.rng.random() < eager:
                 if self._try_perform(pos, perc):
                     return
@@ -318,7 +387,8 @@ class Brain:
                 self._new_waypoint(pos)
 
     def _new_waypoint(self, pos):
-        near_r = self.rng.uniform(380, 1100) * (0.7 + self.p.activity)
+        near_r = self.rng.uniform(380, 1100) * (0.7 + self.p.activity) * \
+            self.ctx.roam_scale()
         self.waypoint = np.array(self.region.random_point(
             self.rng, margin=130, near=pos, radius=near_r))
         self.wp_deadline = self.t + self.rng.uniform(7, 13)

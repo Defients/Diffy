@@ -34,6 +34,8 @@ DEFAULTS = {
         "scare_radius": 170.0,         # px; inside this with fast cursor -> shy
         "rest_after_idle": 240.0,      # s of user idleness -> rest
         "maneuver_cooldown": 6.0,      # s minimum between big maneuvers
+        "adaptive": True,              # V1.3 context layer (energy/comfort/
+                                       # arousal/engagement/habituation)
     },
     "render": {
         "fps": 60,                     # 30 | 60 | 120

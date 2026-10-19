@@ -121,7 +121,8 @@ class ZwoopApp:
             scare_radius=b["scare_radius"],
             rest_after_idle=b["rest_after_idle"],
             maneuver_cooldown=b["maneuver_cooldown"],
-            size_scale=self.cfg.get("creature.size", 1.0))
+            size_scale=self.cfg.get("creature.size", 1.0),
+            adaptive=bool(b.get("adaptive", True)))
 
     def _build_region(self):
         pref = self.cfg.get("platform.monitor", "auto")
@@ -405,6 +406,7 @@ class ZwoopApp:
                 down = left_button_down()
                 if down and not self._click_prev:
                     self.sim.last_percept.cursor_sudden = True   # click = jab
+                    self.sim.last_percept.user_clicked = True    # poke event
                 self._click_prev = down
 
                 self._acc += dt_frame

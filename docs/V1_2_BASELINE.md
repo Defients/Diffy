@@ -237,3 +237,44 @@ steady-state flat buffers; per-frame churn ~0 vs ~1.0 MB/frame baseline.
 - `GetProcessMemoryInfo` via ctypes returned 0 in this session; memory baselines
   use `tracemalloc` + GC object counts instead of RSS.
 - Mixed-DPI multi-monitor behavior: enumerated but not yet validated visually.
+
+---
+
+## V1.2 final measurements (commit range 4cf44b5..5949e7f + perf/docs)
+
+Post-bbox-restricted compositing and splat-loop cleanup, same machine,
+`tools/bench.py 60`:
+
+```
+Core sim step (120Hz) :  0.330 ms/step
+Creature raster (320) :   2.07 ms/frame
+1. Trails disabled                 |    0.00 |   0.00 |   0.00 |    0x0
+2. Legacy trail (legacy_zwoop)     |    2.07 |   1.96 |   3.09 |  290x256
+3. Single beam (laser_thread)      |    1.95 |   1.90 |   3.19 |  205x212
+4. Particle stream (stardust)      |    3.77 |   3.53 |   6.11 |  333x294
+5. 2-layer balanced (nebula_silk)  |    4.14 |   4.20 |   6.47 |  348x367
+6. 4-layer heavy (Cosmic Comet)    |    9.53 |   9.38 |  12.86 |  399x413
+7. High-speed streak (hyperdrive)  |    7.78 |   7.97 |  11.16 |  550x416
+8. Idle decay after motion         |    3.84 |   4.06 |   5.94 |  367x363
+9. Multi-monitor crossing          |    7.83 |   7.95 |  10.83 |  796x507
+10. Quality: Eco                   |    4.77 |   3.99 |   8.40 |  348x367
+11. Quality: Balanced              |    5.81 |   5.85 |   8.16 |  348x367
+12. Quality: High                  |   10.68 |   9.99 |  20.34 |  348x367
+13. Quality: Ultra                 |   10.35 |   9.92 |  17.99 |  348x367
+```
+
+Every scenario now beats the **original V1.1.0 baseline** (not just the
+V1.1.1 post-fix numbers): legacy −53%, beam −52%, particles −53%,
+balanced −51%, heavy −23%, hyperdrive −43%, idle −54%, multi-monitor −41%,
+ultra −52%. Total balanced-mode frame ≈ 0.33 + 2.07 + 5.81 ≈ 8.2 ms —
+~49% of the 16.67 ms / 60 FPS budget (was ~74% at baseline).
+
+### V1.2 feature validation evidence
+- 32 new tests (`tests/test_v12.py`) — canonical round-trip restores exact
+  geometry, smooth+instant transitions, clamps, mid-flight/edge stability,
+  bucket policy, alpha-extent scaling, trail match on/off, config
+  normalization/persistence, studio body transaction. **85/85 pass (40s).**
+- Live boot `--size 2.0` → overlay auto-allocated 448 px bucket; ran >10 s.
+- `docs/shots/size_ladder.png`, `docs/shots/trail_match.png` — rendered
+  evidence of proportional scaling + trail width tracking body scale.
+- Interpolated render pose via `render.interpolate` (default on).

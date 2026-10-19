@@ -1,16 +1,30 @@
-# ZWOOP — The Living Desktop Creature (+ Trail Studio V1.0)
+# ZWOOP — The Living Desktop Creature
 
-One creature. Infinite motion.
+One creature. Infinite motion. **Now at any size.**
 
 Zwoop is a single autonomous soft-bodied organism that lives on your
 Windows 10/11 desktop. It wanders, gets curious about your cursor, shies
 away from sudden movement, rests when you idle, and throws itself into
 spontaneous aerial maneuvers: darts, arcs, swoops, figure-eights, dives.
 
-**New in v1.1.0 — Trail Studio V1.0 (The Living Motion Effects Engine):**
-Zwoop now features a world-space, behavior-reactive, multi-layer trail
-effects engine with **10 geometry families**, **25 bundled presets**, a
-controlled **Randomizer**, and the **Trail Studio** interactive editor.
+**New in v1.2 — Live Body Size + Render Velocity:**
+- **Live body scaling 50–200%** (expert 35–300%): geometry rebuilds from a
+  canonical baseline — smooth ~280 ms transitions, no cumulative drift,
+  spring physics stays stable, personality is preserved at every size.
+- **Dynamic creature viewport** — the overlay surface resizes in buckets
+  (192–880 px) with hysteresis as the body grows/shrinks. No clipping.
+- **Trails match the body** — stroke widths, offsets and echo silhouettes
+  track live body scale (toggleable).
+- **Rendering velocity** — bbox-restricted glow/composite passes and leaner
+  particle splatting cut trail render cost ~40–55% vs v1.1.0 baselines.
+- **Appearance tab** in Trail Studio (size slider/presets/%, match-trails,
+  theme, opacity) + tray **Zwoop Size** submenu + `--size` CLI flag.
+- **Live desktop stats** panel in Studio (frame ms, trail ms/p95, quality
+  tier, samples/particles, body %, viewport px).
+- Persistence: `creature.size`, `creature.match_trails` migrate safely.
+
+*(v1.1.0 added Trail Studio V1.0 — 10 geometry families, 25 bundled
+presets, controlled Randomizer, and the interactive editor.)*
 
 ---
 
@@ -44,6 +58,7 @@ pythonw run_zwoop.pyw
   - **Open Trail Studio...**
   - **Trails** $\rightarrow$ Enable/Disable, Presets (Recently Used, Favorites, Featured), Intensity, Quality (`Eco` / `Balanced` / `High` / `Ultra` / `Auto`), Clear current trails
   - **Hide creature / Pause**
+  - **Zwoop Size** $\rightarrow$ Tiny 50% / Small 75% / Normal 100% / Large 150% / Giant 200% — or open Studio for a continuous slider
   - **Personality** (`chill` / `playful` / `hyper` / `shy`)
   - **Theme** (`cosmos` / `orchid` / `lagoon` / `ember`)
   - **Frame rate** (`30` / `60` / `120` fps)
@@ -84,7 +99,12 @@ pythonw run_zwoop.pyw
 ## Tests & Benchmarks
 
 ```bash
-python -m unittest discover -s tests -v     # 36 automated tests (sim, brain, trails, studio)
+python -m unittest discover -s tests -v     # 85 automated tests (sim, brain, trails, studio, body-size)
 python tools/bench.py 80                    # 13-scenario performance benchmark matrix
 python tools/rastershot.py                  # headless frame dumps to docs/shots/
+python tools/size_shot.py                   # V1.2 size-ladder + trail-match evidence
 ```
+
+See [`docs/V1_2_BASELINE.md`](docs/V1_2_BASELINE.md) for measured baseline →
+v1.1.1 → v1.2 numbers and [`docs/RELEASE_V1_2.md`](docs/RELEASE_V1_2.md)
+for release notes, known limitations, and future opportunities.

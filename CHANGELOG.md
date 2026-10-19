@@ -2,6 +2,43 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [1.2.0] — Live Body Size + Render Velocity
+
+### Added
+- **Live body-size control (50–200% normal, 35–300% expert):**
+  `SoftBody.set_scale()` re-derives geometry from a canonical baseline —
+  no cumulative drift, exact round-trip restoration — with a ~280 ms
+  smoothstep transition; physics stays stable mid-flight and at edges.
+- **Dynamic creature viewport:** bucketed DIB/rasterizer rebuilds
+  (192–880 px) driven by worst-case body extent; asymmetric hysteresis +
+  cooldown prevent churn. No clipping at 200%.
+- **Trail-body matching** (`creature.match_trails`): stroke widths,
+  offsets, particle sizes and echo silhouettes follow live body scale.
+- **UI:** Trail Studio *Appearance* tab (size slider + %, presets,
+  match-trails, theme, opacity), tray *Zwoop Size* submenu, `--size` flag,
+  live desktop-stats dashboard, adaptive preview scheduling.
+- **Persistence:** `creature.size` + `creature.match_trails` migrate
+  safely; invalid values clamp on load.
+
+### Changed / Performance
+- Glow and layer compositing now run on each layer's active pixel bbox —
+  trail render cost drops ~40–55% across the bench matrix (hyperdrive
+  13.7→7.8 ms, balanced-2L 8.5→4.1 ms, ultra-quality 21.6→10.4 ms).
+- Render pose interpolates between fixed sim steps (`render.interpolate`).
+
+## [1.1.1] — Stability & Persistence
+- Fixed `--no-tray` instant-exit (WM_QUIT posted on tray/overlay destroy).
+- Idempotent tray/overlay teardown; removed WM_QUIT from WM_DESTROY paths.
+- Eliminated ~1 MB/frame `np.repeat` allocation on strided DIB upsamples;
+  persistent flat workspaces in trail render + geometry paths.
+- Config transactions: slider edits preview without disk writes; Apply
+  persists once; Revert/close-with-unsaved restore committed state; tray
+  changes reconcile Studio.
+- Bounded `Brain.log` (deque, 512) diagnostic history.
+- Geometry-derived trail bounds replace fixed 96 px pad (covers drift,
+  waves, spirals, glow, offsets, branches, particles, echoes).
+- 17 regression tests (`tests/test_v111.py`).
+
 ## [1.1.0] — Trail Studio V1.0 (The Living Motion Effects Engine)
 
 ### Added

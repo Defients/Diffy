@@ -282,6 +282,7 @@ class TrailStudio:
         body_state: dict[str, Any] | None = None,
         on_body_apply: Callable[[dict[str, Any]], None] | None = None,
         on_body_commit: Callable[[dict[str, Any]], None] | None = None,
+        stats_provider: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = preset_store or PresetStore()
         # on_apply  -> live preview only: update the running desktop engine.
@@ -293,6 +294,7 @@ class TrailStudio:
         # Body/appearance callbacks mirror the same preview-vs-commit split.
         self.on_body_apply = on_body_apply or (lambda body: None)
         self.on_body_commit = on_body_commit or self.on_body_apply
+        self.stats_provider = stats_provider
 
         # Creature appearance state — same working/committed transaction as
         # trail state: edits preview live, Apply persists, Revert restores.
@@ -347,6 +349,11 @@ class TrailStudio:
         self._is_open: bool = False
         self._suppress_callbacks: bool = False
         self._last_preview_tick: float = 0.0
+        # Adaptive preview scheduling: EMA of frame cost; a slow preview
+        # self-throttles instead of starving the desktop loop.
+        self._preview_cost_ms: float = 8.0
+        self._preview_dirty: bool = True
+        self._last_stats_tick: float = 0.0
 
     def _load_initial_preset(self) -> dict[str, Any]:
         cw = self.working_cfg.get("custom_working")
@@ -377,6 +384,7 @@ class TrailStudio:
 
     def _mark_modified(self, sync_desktop: bool = True) -> None:
         self.unsaved_changes = True
+        self._preview_dirty = True
         self.working_cfg["custom_working"] = copy.deepcopy(self.working_preset)
         self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
         self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=False)
@@ -524,6 +532,7 @@ class TrailStudio:
     def _body_changed(self, sync_desktop: bool = True) -> None:
         """A working_body field changed: preview live, flag unsaved state."""
         self.unsaved_changes = True
+        self._preview_dirty = True
         if self._is_open:
             self._sync_body_widgets()
         if sync_desktop and self.live_desktop_apply:
@@ -903,9 +912,17 @@ class TrailStudio:
         try:
             import time as _time
             t_now = _time.perf_counter() if now is None else now
-            if t_now - self._last_preview_tick >= (1.0 / 28.0):
+            # Adaptive preview: aim ~28fps, but never schedule the next frame
+            # sooner than ~1.7x measured render cost — a heavy preset preview
+            # degrades to ~12-18fps rather than stalling the whole GUI/loop.
+            interval = max(1.0 / 28.0, self._preview_cost_ms * 0.0017)
+            if (not self.preview_paused or self._preview_dirty) and \
+                    t_now - self._last_preview_tick >= interval:
                 self._last_preview_tick = t_now
                 self._update_preview_canvas()
+            if t_now - self._last_stats_tick >= 0.5:
+                self._last_stats_tick = t_now
+                self._update_live_stats()
             self.root.update_idletasks()
             self.root.update()
         except tk.TclError:
@@ -1717,6 +1734,19 @@ class TrailStudio:
         )
         self.dock_layer_info.pack(fill="x")
 
+        self.lbl_live_stats = tk.Label(
+            pad,
+            text="Desktop: —",
+            bg=C_CARD,
+            fg=C_CYAN,
+            font=("Consolas", 8),
+            justify="left",
+            anchor="nw",
+            padx=8,
+            pady=6,
+        )
+        self.lbl_live_stats.pack(fill="x", pady=(8, 0))
+
         self.lbl_perf_badge = tk.Label(
             pad,
             text="",
@@ -1881,10 +1911,17 @@ class TrailStudio:
     def _update_preview_canvas(self) -> None:
         if not self._is_open or not hasattr(self, "prev_canvas"):
             return
+        import time as _time
+        _t0 = _time.perf_counter()
         arr = self.step_preview_frame(dt=1 / 28.0, w=340, h=230)
         self._preview_photo = _rgb_to_photoimage(arr)
         self.prev_canvas.delete("all")
         self.prev_canvas.create_image(0, 0, anchor="nw", image=self._preview_photo)
+        self._preview_dirty = False
+        self._preview_cost_ms = (
+            self._preview_cost_ms * 0.72
+            + (_time.perf_counter() - _t0) * 1000.0 * 0.28
+        )
 
         # Update dock layer summary & diagnostics
         layers = self.working_preset.get("layers", [])
@@ -1908,6 +1945,30 @@ class TrailStudio:
                     f"Active Samples: {prof.active_samples:<6d}  Active Particles: {prof.active_particles:<6d}  Avg Render: {prof.avg_render_ms:.2f} ms"
                 )
             )
+
+    def _update_live_stats(self) -> None:
+        """Refresh the desktop-performance dashboard from stats_provider."""
+        if not hasattr(self, "lbl_live_stats"):
+            return
+        st = None
+        if self.stats_provider is not None:
+            try:
+                st = self.stats_provider()
+            except Exception:
+                st = None
+        if not st:
+            self.lbl_live_stats.configure(text="Desktop: —")
+            return
+        self.lbl_live_stats.configure(
+            text=(
+                f"Desktop  frame {st.get('frame_ms', 0.0):5.1f} ms "
+                f"({st.get('fps', 0):3.0f} fps) · trails {st.get('trail_ms', 0.0):5.2f} ms "
+                f"p95 {st.get('trail_p95', 0.0):5.2f} ms · tier {st.get('tier', '—')}\n"
+                f"Body {int(round(st.get('size', 1.0) * 100))}% · viewport "
+                f"{st.get('viewport', 0)}px · samples {st.get('samples', 0)} "
+                f"· particles {st.get('particles', 0)}"
+            )
+        )
 
     def _refresh_status_bar(self) -> None:
         if not hasattr(self, "lbl_status") or self.lbl_status is None:

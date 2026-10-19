@@ -107,6 +107,7 @@ class ZwoopApp:
         self._trail_error_count = 0
         self._shutdown_done = False
         self._last_vp_change = 0.0
+        self._frame_ms = 0.0      # EMA of full frame cost (for studio stats)
 
     # ------------------------------------------------------------ setup
     def _build_params(self) -> Params:
@@ -183,6 +184,7 @@ class ZwoopApp:
             },
             on_body_apply=self._on_body_apply,
             on_body_commit=self._on_body_commit,
+            stats_provider=self._live_stats,
         )
         self.awareness = Awareness(
             enabled=bool(self.cfg.get("platform.hide_on_fullscreen", True)))
@@ -271,6 +273,21 @@ class ZwoopApp:
         self.cfg.data["render"]["trails"] = copy.deepcopy(new_trails_cfg)
         self.cfg.data["render"]["trail"] = bool(new_trails_cfg.get("enabled", True))
         self.cfg.save()
+
+    def _live_stats(self) -> dict:
+        """Snapshot of desktop performance for the Studio dashboard."""
+        prof = self.trail_engine.profiler if self.trail_engine else None
+        return {
+            "frame_ms": self._frame_ms,
+            "fps": (1000.0 / self._frame_ms) if self._frame_ms > 0.01 else 0.0,
+            "trail_ms": getattr(prof, "avg_render_ms", 0.0),
+            "trail_p95": getattr(prof, "p95_render_ms", 0.0),
+            "tier": getattr(prof, "effective_tier", "—"),
+            "samples": getattr(prof, "active_samples", 0),
+            "particles": getattr(prof, "active_particles", 0),
+            "size": getattr(self.sim.body, "size_scale", 1.0) if self.sim else 1.0,
+            "viewport": self.overlay.size if self.overlay else 0,
+        }
 
     def _on_body_apply(self, body: dict):
         """Live appearance preview — no disk write."""
@@ -395,6 +412,7 @@ class ZwoopApp:
 
                 # ---- pacing ------------------------------------------
                 spent = time.perf_counter() - now
+                self._frame_ms = self._frame_ms * 0.9 + spent * 1000.0 * 0.1
                 budget = 1.0 / self._fps_target
                 wait_ms = max(1, int((budget - spent) * 1000))
                 if not wait_or_messages(wait_ms):

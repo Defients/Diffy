@@ -16,7 +16,7 @@ from .trails.schema import default_trails_config, migrate_legacy_config
 log = logging.getLogger("zwoop.config")
 
 DEFAULTS = {
-    "version": "1.1.0",
+    "version": "1.2.0",
     "personality": "playful",          # chill | playful | hyper | shy | custom
     "creature": {
         "size": 1.0,                   # live body scale (0.5–2.0 normal)

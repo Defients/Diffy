@@ -28,6 +28,8 @@ import numpy as np
 
 from ..icons import icon_path
 from ..render.rasterizer import Rasterizer
+from ..render.theme import (THEME_KEYS, THEMES, normalize_hex_palette,
+                            rgb01_to_hex, set_custom_palette)
 from ..trails.engine import TrailEngine
 from ..trails.presets import BUNDLED_PRESETS, PresetStore
 from ..trails.randomizer import LOCK_KEYS, RANDOMIZER_MODES, TrailRandomizer
@@ -311,6 +313,7 @@ class TrailStudio:
         self.working_body: dict[str, Any] = {
             "size": 1.0, "match_trails": True,
             "theme": theme_name, "opacity": 0.92,
+            "palette": normalize_hex_palette(None),
         }
         if isinstance(body_state, dict):
             self.working_body.update(
@@ -463,6 +466,8 @@ class TrailStudio:
         self.preview_engine.load_preset(
             copy.deepcopy(self.working_preset), clear_existing=False)
         self.theme_name = self.working_body.get("theme", self.theme_name)
+        if self.theme_name == "custom":
+            set_custom_palette(self.working_body.get("palette"))
         self.preview_creature.set_theme(self.theme_name)
         self.unsaved_changes = (
             self.working_cfg != self.committed_cfg
@@ -624,8 +629,47 @@ class TrailStudio:
         self._record_body_undo()
         self.working_body["theme"] = name
         self.theme_name = name
+        if name == "custom":
+            # Repaint the global custom slot with the working palette so
+            # the preview creature (and theme-synced trails) see it.
+            set_custom_palette(self.working_body.get("palette"))
         self.preview_creature.set_theme(name)
         self._body_changed()
+
+    def _set_palette(self, pal: dict) -> None:
+        """Replace the custom palette (normalized), preview + flag dirty."""
+        norm = normalize_hex_palette(pal)
+        if norm == self.working_body.get("palette"):
+            return
+        self._record_undo()   # discrete action — one undo step per pick
+        self.working_body["palette"] = norm
+        if self.working_body.get("theme") == "custom":
+            set_custom_palette(norm)
+            self.preview_creature.set_theme("custom")
+        self._body_changed()
+
+    def set_palette_color(self, role: str, hexstr: str) -> None:
+        if role not in THEME_KEYS:
+            return
+        pal = dict(self.working_body.get("palette") or {})
+        pal[role] = hexstr
+        self._set_palette(pal)
+
+    def seed_palette_from_theme(self, name: str) -> None:
+        """Copy a bundled theme's colors into the custom palette."""
+        if name not in THEMES or name == "custom":
+            return
+        self._set_palette({k: rgb01_to_hex(THEMES[name][k])
+                           for k in THEME_KEYS})
+
+    def pick_palette_color(self, role: str) -> None:
+        cur = (self.working_body.get("palette") or {}).get(role, "#FFFFFF")
+        try:
+            _rgb, hexcol = colorchooser.askcolor(color=cur, parent=self.win)
+        except Exception:
+            return
+        if hexcol:
+            self.set_palette_color(role, hexcol)
 
     def set_body_opacity(self, opacity: float) -> None:
         o = float(np.clip(opacity, 0.25, 1.0))
@@ -659,8 +703,21 @@ class TrailStudio:
             self.var_match_trails.set(bool(self.working_body["match_trails"]))
             self.var_body_theme.set(str(self.working_body["theme"]))
             self.var_body_opacity.set(float(self.working_body["opacity"]))
+            self._sync_palette_swatches()
         finally:
             self._body_syncing = False
+
+    def _sync_palette_swatches(self) -> None:
+        pal = self.working_body.get("palette") or {}
+        for role, btn in getattr(self, "_swatch_btns", {}).items():
+            c = pal.get(role, "#FFFFFF")
+            try:
+                r, g, b = (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16))
+                fg = "#000000" if (0.299 * r + 0.587 * g + 0.114 * b) > 140 \
+                    else "#FFFFFF"
+            except Exception:
+                c, fg = "#FFFFFF", "#000000"
+            btn.configure(bg=c, fg=fg, text=c.upper(), activebackground=c)
 
     def _on_body_slider(self, *_args) -> None:
         self.set_body_size_ui(self.var_body_size.get())
@@ -1505,7 +1562,8 @@ class TrailStudio:
             value=str(self.working_body["theme"]))
         cb_theme = ttk.Combobox(
             f, textvariable=self.var_body_theme, state="readonly",
-            values=["cosmos", "orchid", "lagoon", "ember"], width=16)
+            values=["cosmos", "orchid", "lagoon", "ember", "custom"],
+            width=16)
         cb_theme.grid(row=7, column=1, sticky="w", pady=5)
         cb_theme.bind("<<ComboboxSelected>>", self._on_body_theme_changed)
 
@@ -1519,11 +1577,50 @@ class TrailStudio:
             command=self._on_body_opacity_slider,
         ).grid(row=8, column=1, columnspan=2, sticky="ew", pady=5)
 
+        ttk.Separator(f, orient="horizontal").grid(
+            row=9, column=0, columnspan=4, sticky="ew", pady=12)
+        self._section(f, "Custom Palette  (active when Theme = custom)").grid(
+            row=10, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        ROLE_LABELS = {
+            "deep":  "Deep — outer base",
+            "mid":   "Mid — body",
+            "core":  "Core — inner glow",
+            "rim":   "Rim light",
+            "spark": "Spark — accent / speed tint",
+        }
+        self._swatch_btns = {}
+        for i, role in enumerate(THEME_KEYS):
+            row = 11 + i
+            ttk.Label(f, text=ROLE_LABELS[role] + ":",
+                      style="Panel.TLabel").grid(
+                row=row, column=0, sticky="w", pady=3)
+            btn = tk.Button(
+                f, text="#FFFFFF", width=10, relief="flat", cursor="hand2",
+                font=("Consolas", 9),
+                command=lambda r=role: self.pick_palette_color(r))
+            btn.grid(row=row, column=1, sticky="w", pady=3)
+            self._swatch_btns[role] = btn
+
+        seed_row = 11 + len(THEME_KEYS)
+        tk.Label(f, text="Load palette from:", bg=C_PANEL, fg=C_MUTED,
+                 font=("Segoe UI", 8), anchor="w").grid(
+            row=seed_row, column=0, sticky="w", pady=(8, 0))
+        seeds = tk.Frame(f, bg=C_PANEL)
+        seeds.grid(row=seed_row, column=1, columnspan=3, sticky="w",
+                   pady=(8, 0))
+        for name in ("cosmos", "orchid", "lagoon", "ember"):
+            ttk.Button(
+                seeds, text=name,
+                command=lambda n=name: self.seed_palette_from_theme(n),
+            ).pack(side="left", padx=(0, 6))
+
         tk.Label(
             f,
             text="Size changes preview live. Apply saves them to config.",
             bg=C_PANEL, fg=C_MUTED, font=("Segoe UI", 8), anchor="w",
-        ).grid(row=9, column=0, columnspan=4, sticky="w", pady=(14, 0))
+        ).grid(row=seed_row + 1, column=0, columnspan=4, sticky="w",
+               pady=(14, 0))
 
     # -------------------------------------------------------- 1. Presets Tab
     def _build_presets_tab(self) -> None:

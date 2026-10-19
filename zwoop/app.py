@@ -22,6 +22,7 @@ from .sim.body import BodyParams
 from .sim.telemetry import FrameProfiler
 from .sim.world import Sim
 from .render.rasterizer import Rasterizer
+from .render.theme import normalize_hex_palette, set_custom_palette
 from .trails.engine import TrailEngine
 from .trails.presets import BUNDLED_PRESETS, PresetStore
 from .trails.schema import QUALITY_BUDGETS, QUALITY_LEVELS
@@ -68,7 +69,7 @@ CMD_SIZE = 900
 CMD_SIZE_SETTINGS = 910
 
 PERS_NAMES = ["chill", "playful", "hyper", "shy"]
-THEME_NAMES = ["cosmos", "orchid", "lagoon", "ember"]
+THEME_NAMES = ["cosmos", "orchid", "lagoon", "ember", "custom"]
 FPS_NAMES = [30, 60, 120]
 FX_NAMES = [0, 1, 2]
 INTENSITY_LEVELS = [("Low", 0.45), ("Medium", 0.85), ("High", 1.25)]
@@ -151,6 +152,10 @@ class ZwoopApp:
             outer_radius=self.cfg.get("creature.base_radius", 31.0) * 0.48)
         self.sim = Sim(self.region, p, body_params=bp)
 
+        # Register the custom palette into THEMES["custom"] before any
+        # consumer resolves a theme — creature AND theme-synced trails.
+        set_custom_palette(self.cfg.get("render.custom_theme"))
+
         # World-space trail engine + persistent bounded trail overlay
         user_preset_dir = os.path.join(os.path.dirname(self.cfg.path), "presets")
         self.preset_store = PresetStore(user_dir=user_preset_dir)
@@ -192,6 +197,8 @@ class ZwoopApp:
                 "match_trails": self.trail_engine.match_body,
                 "theme": self.cfg.get("render.theme", "cosmos"),
                 "opacity": self.raster.opacity,
+                "palette": copy.deepcopy(
+                    self.cfg.get("render.custom_theme", {})),
             },
             on_body_apply=self._on_body_apply,
             on_body_commit=self._on_body_commit,
@@ -362,7 +369,13 @@ class ZwoopApp:
             # after previewing theme B, reverting to saved theme A must
             # still re-apply A (cfg was never written during preview).
             theme = str(body.get("theme", self.raster.theme_name))
-            if theme != self.raster.theme_name:
+            if isinstance(body.get("palette"), dict):
+                # Refresh THEMES["custom"] even while another theme is
+                # active — pre-edits land when Custom is later selected.
+                set_custom_palette(body["palette"])
+            if theme != self.raster.theme_name or theme == "custom":
+                # "custom" always re-applies: the palette may have changed
+                # under the same theme name.
                 self.raster.set_theme(theme)
             self.trail_engine.match_body = bool(body.get("match_trails", True))
         except Exception as e:
@@ -376,6 +389,9 @@ class ZwoopApp:
         self.cfg.set("creature.match_trails",
                      bool(self.trail_engine.match_body))
         self.cfg.set("render.theme", str(body.get("theme", "cosmos")))
+        if isinstance(body.get("palette"), dict):
+            self.cfg.set("render.custom_theme",
+                         normalize_hex_palette(body["palette"]))
         self.cfg.set("render.opacity",
                      float(np.clip(body.get("opacity", 0.92), 0.25, 1.0)))
         self.cfg.save()
@@ -716,7 +732,9 @@ class ZwoopApp:
             ("Zwoop Size", self._build_size_submenu(), None),
             ("Theme", [(n.capitalize(), CMD_THEME + i,
                         cfg.get("render.theme") == n) for i, n in
-                       enumerate(THEME_NAMES)], None),
+                       enumerate(THEME_NAMES)]
+                      + [SEP, ("Customize colors…", CMD_SIZE_SETTINGS, False)],
+             None),
             ("Frame rate", [(f"{f} fps", CMD_FPS + i,
                              self._fps_target == f) for i, f in
                             enumerate(FPS_NAMES)], None),

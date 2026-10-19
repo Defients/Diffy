@@ -11,6 +11,7 @@ import logging
 import os
 import tempfile
 
+from .render.theme import normalize_hex_palette
 from .trails.schema import default_trails_config, migrate_legacy_config
 
 log = logging.getLogger("zwoop.config")
@@ -40,7 +41,11 @@ DEFAULTS = {
     "render": {
         "fps": 60,                     # 30 | 60 | 120
         "effects_level": 2,            # 0 flat, 1 +gradient/rim, 2 +inner glow/trail
-        "theme": "cosmos",             # cosmos | orchid | lagoon | ember
+        "theme": "cosmos",             # cosmos | orchid | lagoon | ember | custom
+        "custom_theme": {              # used when theme == "custom"
+            "deep": "#4C149E", "mid": "#9E2EF2", "core": "#ED8CFF",
+            "rim": "#B8CCFF", "spark": "#4CF2FF",
+        },
         "opacity": 0.92,
         "trail": True,
         "window_size": 320,            # overlay box; must comfortably hold the body
@@ -185,6 +190,9 @@ class Config:
             st = {}
             self.data["studio"] = st
         st["expert_mode"] = bool(st.get("expert_mode", True))
+        r = self.data.setdefault("render", {})
+        if isinstance(r, dict):
+            r["custom_theme"] = normalize_hex_palette(r.get("custom_theme"))
 
     def get(self, dotted: str, default=None):
         node = self.data

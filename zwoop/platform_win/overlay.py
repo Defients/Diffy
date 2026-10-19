@@ -114,7 +114,6 @@ class OverlayWindow:
         new_size = int(new_size)
         if new_size == self.size or self.dc_mem is None:
             return new_size == self.size
-        self.size = new_size
         gdi32.SelectObject(self.dc_mem, self.old_bmp)
         gdi32.DeleteObject(self.dib)
         self.dib = None
@@ -124,6 +123,10 @@ class OverlayWindow:
             self._alloc_dib(hdc_screen)
         finally:
             user32.ReleaseDC(None, hdc_screen)
+        # Commit the new size only after the DIB exists — on alloc failure
+        # self.size still reports the old surface so callers keep retrying
+        # instead of wedging on a None frame.
+        self.size = new_size
         return True
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):

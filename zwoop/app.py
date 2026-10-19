@@ -233,25 +233,42 @@ class ZwoopApp:
                 return b
         return VIEWPORT_BUCKETS[-1]
 
+    VP_GROW_CD = 0.08    # growth is a correctness path — near-immediate
+    VP_SHRINK_CD = 0.30  # shrink is cosmetic — longer cooldown prevents churn
+
     def _maybe_resize_viewport(self) -> None:
-        """Bucketed dynamic viewport with asymmetric hysteresis: grows as
-        soon as the body outgrows the surface; shrinks only with ample
-        slack; cooldown prevents churn during smooth transitions."""
-        now = time.perf_counter()
-        if now - self._last_vp_change < 0.3 or self.overlay is None:
+        """Bucketed dynamic viewport with asymmetric hysteresis.
+
+        Growth uses a short cooldown: an undersized surface clips the body,
+        so correctness beats realloc cost even on instant multi-bucket
+        jumps. Shrinking waits for ample slack (<62% of current) plus a
+        longer cooldown so smooth transitions don't churn the DIB.
+        A failed resize is logged, not fatal — next frame retries.
+        """
+        if self.overlay is None:
             return
         needed = self._needed_viewport_diameter()
         cur = self.overlay.size
-        if not (needed > cur or needed < cur * 0.62):
+        grow = needed > cur
+        shrink = (not grow) and needed < cur * 0.62
+        if not grow and not shrink:
+            return
+        now = time.perf_counter()
+        cd = self.VP_GROW_CD if grow else self.VP_SHRINK_CD
+        if now - self._last_vp_change < cd:
             return
         bucket = self._viewport_bucket(needed)
         if bucket == cur:
             return
-        if self.overlay.resize(bucket):
-            self.raster.resize(bucket)
-            self._last_vp_change = now
-            log.info("creature viewport %d -> %d (need %.0f px)",
-                     cur, bucket, needed)
+        try:
+            if self.overlay.resize(bucket):
+                self.raster.resize(bucket)
+                self._last_vp_change = now
+                log.info("creature viewport %d -> %d (need %.0f px)",
+                         cur, bucket, needed)
+        except Exception:
+            log.error("viewport resize %d -> %d failed:\n%s",
+                      cur, bucket, traceback.format_exc())
 
     def _on_studio_apply(self, new_trails_cfg: dict, new_preset: dict):
         """Live preview apply — updates the running engine only, no disk I/O.
@@ -423,7 +440,17 @@ class ZwoopApp:
                 self.frame_prof.record_subsystem(
                     "trail", (time.perf_counter() - t_tr) * 1000.0)
 
+                # Resize BEFORE composing the frame so a bucket transition
+                # never produces a clipped frame.
+                self._maybe_resize_viewport()
                 frame = self.overlay.frame
+                if frame is None:
+                    # DIB lost (failed resize/GDI) — skip this frame rather
+                    # than crash the loop; the resize path retries.
+                    self._tick_bench()
+                    if not wait_or_messages(4):
+                        break
+                    continue
                 w = self.overlay.size
                 cx, cy = snap["center"]
                 origin = (cx - w / 2, cy - w / 2)
@@ -441,8 +468,6 @@ class ZwoopApp:
                     log.error("render failed:\n%s", traceback.format_exc())
                     time.sleep(0.1)
 
-                # Grow/shrink the creature surface on bucket transitions
-                self._maybe_resize_viewport()
                 self._tick_bench()
 
                 # ---- pacing ------------------------------------------

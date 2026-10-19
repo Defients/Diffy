@@ -16,6 +16,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 import numpy as np
@@ -233,6 +234,98 @@ class TestViewportPolicy(unittest.TestCase):
             self.assertGreaterEqual(
                 app._viewport_bucket(app._needed_viewport_diameter()),
                 app._needed_viewport_diameter())
+
+
+class _StubOverlay:
+    """Headless stand-in for OverlayWindow (policy tests only)."""
+
+    def __init__(self, size: int, fail_once: bool = False):
+        self.size = size
+        self.resizes: list[int] = []
+        self._fail_once = fail_once
+
+    def resize(self, n: int) -> bool:
+        self.resizes.append(n)
+        if self._fail_once:
+            self._fail_once = False
+            raise RuntimeError("simulated GDI alloc failure")
+        self.size = n
+        return True
+
+
+class _StubRaster:
+    def __init__(self):
+        self.sizes: list[int] = []
+
+    def resize(self, n: int) -> bool:
+        self.sizes.append(n)
+        return True
+
+
+class TestViewportPolicyRuntime(unittest.TestCase):
+    """V1.3 M4 — asymmetric cooldowns, failure resilience, instant jumps."""
+
+    def _app(self, sim, overlay):
+        app = ZwoopApp.__new__(ZwoopApp)
+        app.sim = sim
+        app.overlay = overlay
+        app.raster = _StubRaster()
+        app._last_vp_change = 0.0
+        return app
+
+    def test_growth_uses_fast_cooldown(self):
+        sim = make_sim()
+        ov = _StubOverlay(320)
+        app = self._app(sim, ov)
+        sim.set_size_scale(2.0, instant=True)      # needs ~600 -> 704
+        app._last_vp_change = time.perf_counter() - 0.10   # inside shrink cd
+        app._maybe_resize_viewport()
+        self.assertEqual(ov.resizes, [704], "growth must not wait 0.3s")
+        app._last_vp_change = time.perf_counter() - 0.02   # inside grow cd
+        sim.set_size_scale(3.0, instant=True)      # needs ~880
+        app._maybe_resize_viewport()
+        self.assertEqual(ov.resizes, [704])        # blocked by 0.08s cd
+
+    def test_shrink_uses_slow_cooldown(self):
+        sim = make_sim()
+        ov = _StubOverlay(880)
+        app = self._app(sim, ov)
+        app._last_vp_change = time.perf_counter() - 0.10
+        app._maybe_resize_viewport()               # shrink: must wait 0.3s
+        self.assertEqual(ov.resizes, [])
+        app._last_vp_change = time.perf_counter() - 0.40
+        app._maybe_resize_viewport()
+        self.assertEqual(len(ov.resizes), 1)
+        self.assertLess(ov.resizes[0], 880)
+
+    def test_instant_multi_bucket_jump_single_hop(self):
+        sim = make_sim()
+        ov = _StubOverlay(320)
+        app = self._app(sim, ov)
+        sim.set_size_scale(3.0, instant=True)
+        app._maybe_resize_viewport()
+        self.assertEqual(ov.resizes, [880], "must jump straight to final bucket")
+        self.assertEqual(app.raster.sizes, [880])
+
+    def test_failed_resize_not_fatal_and_retries(self):
+        sim = make_sim()
+        ov = _StubOverlay(320, fail_once=True)
+        app = self._app(sim, ov)
+        sim.set_size_scale(2.0, instant=True)
+        app._maybe_resize_viewport()               # raises inside -> swallowed
+        self.assertEqual(ov.size, 320)             # size NOT committed
+        self.assertEqual(app.raster.sizes, [])
+        app._last_vp_change = 0.0
+        app._maybe_resize_viewport()               # retry succeeds
+        self.assertEqual(ov.size, 704)
+        self.assertEqual(app.raster.sizes, [704])
+
+    def test_noop_when_sized_correctly(self):
+        sim = make_sim()
+        ov = _StubOverlay(320)                     # default body needs ~320
+        app = self._app(sim, ov)
+        app._maybe_resize_viewport()
+        self.assertEqual(ov.resizes, [])
 
 
 class TestRasterizerResize(unittest.TestCase):

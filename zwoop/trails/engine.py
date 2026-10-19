@@ -141,6 +141,11 @@ class TrailEngine:
         self.last_modulation: ReactiveModulation = ReactiveModulation()
         self._sync_particle_systems()
 
+        # Creature body scale matching: when on, trail widths/particle
+        # sizes track the live body scale from the snapshot each frame.
+        self.match_body = True
+        self.body_scale = 1.0
+
         # Persistent render workspaces — grow/shrink capacity in pixels,
         # bounded by the largest active surface ever rendered
         # (<= quality max_surface / res_scale).
@@ -313,12 +318,13 @@ class TrailEngine:
         curvature/width-noise boosts. Reactive multipliers are taken at their
         caps (width 1.45, spiral 2.0)."""
         max_life = self.max_configured_lifetime()
+        bs = float(self.body_scale) if self.match_body else 1.0
         pad_x = pad_y = 24.0  # anti-alias / splat kernel floor
         for lyr in self.active_preset.get("layers", []):
             if not lyr.get("enabled", True):
                 continue
             fam = lyr.get("family", "ribbon")
-            scale = float(lyr.get("size_scale", 1.0)) * 1.45
+            scale = float(lyr.get("size_scale", 1.0)) * 1.45 * bs
             m = lyr.get("motion", {})
             g = lyr.get("glow", {})
             pc = lyr.get("particles", {})
@@ -334,7 +340,7 @@ class TrailEngine:
                     float(lyr.get("tail_width_px", 0.0)),
                 ) * scale * (1.0 + 0.6 * curv) * (1.0 + 0.35 * wnoise)
                 ext += half_w
-                ext += abs(float(lyr.get("offset_px", 0.0)))
+                ext += abs(float(lyr.get("offset_px", 0.0))) * bs
                 if fam == "spiral" or int(lyr.get("strand_count", 1)) > 1:
                     ext += float(m.get("spiral_radius", 0.0)) * 2.7
                 ext += float(m.get("wave_amplitude", 0.0)) * 2.0
@@ -350,7 +356,8 @@ class TrailEngine:
                         * (1.0 + float(pc.get("size_variation", 0.35)))
                         * scale * 3.0)
             elif fam == "echo":
-                ext += 60.0 * scale  # afterimage body silhouette
+                # afterimage silhouette — bound scales with the stored body
+                ext += 60.0 * scale * bs
 
             if g.get("enabled", True):
                 ext += float(g.get("radius_px", 16.0)) * 1.5
@@ -573,6 +580,11 @@ class TrailEngine:
         )
 
         now_t = float(snap.get("t", 0.0))
+        if self.match_body:
+            s = snap.get("size_scale")
+            self.body_scale = float(np.clip(s, 0.25, 3.5)) \
+                if s is not None else float(self.body_scale)
+        self.renderer.body_scale = self.body_scale if self.match_body else 1.0
         g_int = float(self.cfg.get("global_intensity", 0.85)) * float(
             self.active_preset.get("default_intensity", 0.85)
         )

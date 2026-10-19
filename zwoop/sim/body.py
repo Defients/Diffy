@@ -11,6 +11,7 @@ numpy.random.Generator, so seeded replays reproduce exactly.
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 
@@ -42,11 +43,20 @@ class BodyParams:
 
 
 class SoftBody:
-    """One creature. Deterministic given the injected rng."""
+    """One creature. Deterministic given the injected rng.
+
+    `self.p` holds *effective* (scaled) geometry. `_p_base` is the canonical
+    unscaled baseline; `set_scale` re-derives effective params and rescales
+    positions around the centre of mass — never compounds (no drift)."""
+
+    SIZE_MIN = 0.35            # hard floor — below this cohesion destabilizes
+    SIZE_MAX = 3.0             # hard cap (UI normal range is 0.5-2.0)
+    RESIZE_DURATION = 0.28     # s, smoothstep transition
 
     def __init__(self, params: BodyParams | None = None,
                  center=(960.0, 540.0), rng: np.random.Generator | None = None):
         self.p = params or BodyParams()
+        self._p_base = copy.deepcopy(self.p)
         self.rng = rng or np.random.default_rng()
         n = self.p.n_outer + 1
         self.n = n
@@ -86,6 +96,14 @@ class SoftBody:
         self.edge_hit = None       # set after step: "left"|"right"|"top"|"bottom"
         self._spawn_center = np.array(center, dtype=np.float64)
 
+        # --- live body scale ------------------------------------------
+        self.size_scale = 1.0        # currently applied scale
+        self.size_target = 1.0       # destination of a smooth transition
+        self._applied_scale = 1.0    # scale baked into `pos` right now
+        self._scale_from = 1.0
+        self._scale_t = 1.0          # transition progress; >=1 => settled
+        self._spring_rest_base = self.springs[:, 2].copy()
+
     # ---- queries ------------------------------------------------------
     @property
     def center(self):
@@ -112,6 +130,55 @@ class SoftBody:
     def kinetic_energy(self):
         return float(0.5 * np.sum(self.mass * np.sum(self.vel ** 2, axis=1)))
 
+    # ---- live body scaling ---------------------------------------------
+    def set_scale(self, target: float, instant: bool = False) -> None:
+        """Request a new body size. `instant` snaps immediately (tests,
+        initial spawn); otherwise a ~280 ms smoothstep transition plays."""
+        target = float(np.clip(target, self.SIZE_MIN, self.SIZE_MAX))
+        if not math.isfinite(target):
+            return
+        if instant:
+            self._scale_from = target
+            self.size_target = target
+            self._scale_t = 1.0
+            self._rescale_now(target)
+            return
+        if self._scale_t >= 1.0 and abs(target - self.size_target) < 1e-4:
+            return
+        self._scale_from = self._applied_scale
+        self.size_target = target
+        self._scale_t = 0.0
+
+    def _rescale_now(self, s: float) -> None:
+        """Apply absolute scale `s` to geometry; rescale positions/velocities
+        around the centre of mass by the *ratio* s/applied — so repeatedly
+        hitting 100% restores exact canonical geometry (no drift)."""
+        ratio = s / self._applied_scale
+        if abs(ratio - 1.0) > 1e-9:
+            c = self.pos.mean(axis=0)
+            self.pos[:] = c + (self.pos - c) * ratio
+            vc = self.vel.mean(axis=0)
+            self.vel[:] = vc + (self.vel - vc) * ratio
+        self._applied_scale = s
+        self.size_scale = s
+        self._apply_geometry(s)
+
+    def _apply_geometry(self, s: float) -> None:
+        """Derive effective geometry from canonical baseline * s."""
+        p, b = self.p, self._p_base
+        p.ring_radius = b.ring_radius * s
+        p.core_radius = b.core_radius * s
+        p.outer_radius = b.outer_radius * s
+        self.springs[:, 2] = self._spring_rest_base * s
+        self.radius[0] = p.core_radius
+        self.radius[1:] = p.outer_radius
+        # Stiffness/mass/speed stay absolute: the creature keeps the same
+        # responsiveness and personality at any size (V1.2 §8.5).
+
+    @property
+    def resizing(self) -> bool:
+        return self._scale_t < 1.0
+
     # ---- stepping -----------------------------------------------------
     def step(self, dt: float, drive: np.ndarray | None = None,
              region: Region | None = None, edge_margin=90.0,
@@ -124,6 +191,14 @@ class SoftBody:
         p = self.p
         self.force.fill(0.0)
         self.noise_t += dt
+
+        # --- in-flight resize transition -------------------------------
+        if self._scale_t < 1.0:
+            self._scale_t = min(1.0, self._scale_t + dt / self.RESIZE_DURATION)
+            u = self._scale_t
+            u = u * u * (3.0 - 2.0 * u)          # smoothstep
+            self._rescale_now(
+                self._scale_from + (self.size_target - self._scale_from) * u)
 
         # --- springs ---------------------------------------------------
         si = self.springs[:, 0].astype(int)

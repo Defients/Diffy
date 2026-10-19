@@ -167,6 +167,9 @@ class LayerRenderer:
         # C-contiguous views (strided capacity slices would slow kernels).
         self._lw_cap = 0
         self._lws: dict[str, np.ndarray] = {}
+        # Creature body scale applied to stroke widths / particle sizes.
+        # The engine sets it per frame (0 when trails should ignore size).
+        self.body_scale = 1.0
 
     def _layer_bufs(self, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
         need = h * w
@@ -372,7 +375,8 @@ class LayerRenderer:
         drift_y = float(mcfg.get("drift_y", -8.0))
         curl = float(mcfg.get("curl_noise", 4.0)) * (0.25 if reduced_motion else 1.0)
 
-        scale = float(layer.get("size_scale", 1.0)) * mod.width_mult
+        scale = float(layer.get("size_scale", 1.0)) * mod.width_mult \
+            * self.body_scale
         head_w = float(layer.get("head_width_px", layer.get("width_px", 18.0))) * scale
         tail_w = float(layer.get("tail_width_px", 2.0)) * scale
         taper = float(layer.get("taper", 0.85))
@@ -444,7 +448,7 @@ class LayerRenderer:
 
             for s_idx in range(n_strands):
                 strand_phase = wave_phase + (2.0 * math.pi * s_idx / max(1, n_strands))
-                pts = base_pos + norm * offset_px
+                pts = base_pos + norm * (offset_px * self.body_scale)
 
                 if fam == "spiral":
                     r_hel = spiral_rad * np.clip(u_arc * 2.5, 0.15, 1.0) * (1.0 - 0.35 * u_age)
@@ -665,7 +669,8 @@ class LayerRenderer:
         if not strokes:
             return
 
-        scale = float(layer.get("size_scale", 1.0)) * mod.width_mult
+        scale = float(layer.get("size_scale", 1.0)) * mod.width_mult \
+            * self.body_scale
         base_r = max(2.5, float(layer.get("width_px", 14.0)) * 0.65 * scale)
         taper = float(layer.get("taper", 0.75))
         shape = layer.get("particles", {}).get("shape", "diamond")
@@ -767,7 +772,12 @@ class LayerRenderer:
             if a_echo < 0.015:
                 continue
             echo_scale = scale * (1.0 - 0.35 * taper * float(u_ages[k]))
-            r_outer = 38.0 * echo_scale
+            # bound the crop by the stored body silhouette (scales with
+            # live creature size) instead of a fixed 38px radius
+            if s.body_rel is not None and len(s.body_rel) > 1:
+                r_outer = float(np.abs(s.body_rel).max()) * echo_scale + 16.0
+            else:
+                r_outer = 38.0 * echo_scale
             ix0 = max(0, int((s.x - r_outer - ox) * inv_rs))
             ix1 = min(w, int((s.x + r_outer - ox) * inv_rs) + 2)
             iy0 = max(0, int((s.y - r_outer - oy) * inv_rs))
@@ -782,11 +792,16 @@ class LayerRenderer:
             if s.body_rel is not None and len(s.body_rel) > 1:
                 # Sample core + every 2nd outer particle for fast silhouette fidelity
                 rel = s.body_rel[::2] * echo_scale
+                # kernel radius tracks the stored body size so the ghost
+                # silhouette stays proportional at any creature scale
+                krad = float(s.body_rad[0]) / 30.0 \
+                    if s.body_rad is not None and len(s.body_rad) else 1.0
+                kk = echo_scale * max(0.5, krad)
                 fld = np.zeros_like(sgx)
                 for p in rel:
                     dx = sgx - p[0]
                     dy = sgy - p[1]
-                    fld += 190.0 * (echo_scale ** 2) / (dx * dx + dy * dy + 220.0 * (echo_scale ** 2))
+                    fld += 190.0 * (kk ** 2) / (dx * dx + dy * dy + 220.0 * (kk ** 2))
                 sil = np.clip((fld - 0.65) / 0.85, 0.0, 1.0)
                 # Hollow-ish ghostly rim + soft core
                 rim = sil * (1.15 - 0.45 * np.clip((fld - 1.3) / 1.2, 0.0, 1.0))
@@ -854,9 +869,11 @@ class LayerRenderer:
         if fam == "smoke":
             alphas *= 0.55  # soft translucent vapor
 
+        psizes = psys.size if self.body_scale == 1.0 else \
+            psys.size * self.body_scale
         self._splat_marks(
             gx, gy, ox, oy, rs, layer_rgb, layer_a,
-            psys.pos, psys.size, cols, alphas, psys.rot,
+            psys.pos, psizes, cols, alphas, psys.rot,
             shape=shape, vel=psys.vel, is_smoke=(fam == "smoke"),
             now_t=now_t,
         )

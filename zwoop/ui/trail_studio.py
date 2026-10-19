@@ -279,6 +279,9 @@ class TrailStudio:
         on_clear_trails: Callable[[], None] | None = None,
         theme_name: str = "cosmos",
         on_commit: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        body_state: dict[str, Any] | None = None,
+        on_body_apply: Callable[[dict[str, Any]], None] | None = None,
+        on_body_commit: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.store = preset_store or PresetStore()
         # on_apply  -> live preview only: update the running desktop engine.
@@ -287,6 +290,21 @@ class TrailStudio:
         self.on_commit = on_commit or self.on_apply
         self.on_clear_trails = on_clear_trails or (lambda: None)
         self.theme_name = theme_name
+        # Body/appearance callbacks mirror the same preview-vs-commit split.
+        self.on_body_apply = on_body_apply or (lambda body: None)
+        self.on_body_commit = on_body_commit or self.on_body_apply
+
+        # Creature appearance state — same working/committed transaction as
+        # trail state: edits preview live, Apply persists, Revert restores.
+        self.working_body: dict[str, Any] = {
+            "size": 1.0, "match_trails": True,
+            "theme": theme_name, "opacity": 0.92,
+        }
+        if isinstance(body_state, dict):
+            self.working_body.update(
+                {k: v for k, v in body_state.items() if k in self.working_body})
+        self.committed_body = copy.deepcopy(self.working_body)
+        self._body_syncing = False
 
         # Committed state (for Revert) vs Working state
         self.committed_cfg = copy.deepcopy(trails_cfg)
@@ -422,8 +440,10 @@ class TrailStudio:
         """Commit working state: adopt as committed + persist to disk."""
         self.committed_cfg = copy.deepcopy(self.working_cfg)
         self.committed_preset = copy.deepcopy(self.working_preset)
+        self.committed_body = copy.deepcopy(self.working_body)
         self.unsaved_changes = False
         self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
+        self.on_body_commit(copy.deepcopy(self.committed_body))
         self._refresh_status_bar()
 
     def revert_changes(self) -> None:
@@ -431,11 +451,13 @@ class TrailStudio:
         self._record_undo()
         self.working_cfg = copy.deepcopy(self.committed_cfg)
         self.working_preset = copy.deepcopy(self.committed_preset)
+        self.working_body = copy.deepcopy(self.committed_body)
         self.unsaved_changes = False
         self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
         self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=True)
         # Commit path so the desktop engine AND disk return to committed state
         self.on_commit(copy.deepcopy(self.committed_cfg), copy.deepcopy(self.committed_preset))
+        self.on_body_commit(copy.deepcopy(self.committed_body))
         self._sync_all_widgets()
 
     def reset_to_bundled(self) -> None:
@@ -493,6 +515,89 @@ class TrailStudio:
 
         if self.is_open:
             self._sync_all_widgets()
+
+    # ---- Creature body / appearance ----------------------------------------
+    BODY_PRESETS = (("Tiny", 0.5), ("Small", 0.75), ("Normal", 1.0),
+                    ("Large", 1.5), ("Giant", 2.0))
+    BODY_SLIDER_MIN, BODY_SLIDER_MAX = 0.5, 2.0
+
+    def _body_changed(self, sync_desktop: bool = True) -> None:
+        """A working_body field changed: preview live, flag unsaved state."""
+        self.unsaved_changes = True
+        if self._is_open:
+            self._sync_body_widgets()
+        if sync_desktop and self.live_desktop_apply:
+            self.on_body_apply(copy.deepcopy(self.working_body))
+
+    def set_body_size_ui(self, scale: float, preview: bool = True) -> None:
+        """Slider/preset path — clamps to the UI range and previews."""
+        s = float(np.clip(scale, self.BODY_SLIDER_MIN, self.BODY_SLIDER_MAX))
+        if self._body_syncing or abs(s - float(self.working_body["size"])) < 1e-4:
+            return
+        self.working_body["size"] = s
+        self._body_changed(sync_desktop=preview)
+
+    def set_body_preset(self, name: str) -> None:
+        for label, val in self.BODY_PRESETS:
+            if label == name:
+                self.set_body_size_ui(val)
+                return
+
+    def set_match_trails(self, on: bool) -> None:
+        self.working_body["match_trails"] = bool(on)
+        self._body_changed()
+
+    def set_body_theme(self, name: str) -> None:
+        self.working_body["theme"] = name
+        self.theme_name = name
+        self.preview_creature.set_theme(name)
+        self._body_changed()
+
+    def set_body_opacity(self, opacity: float) -> None:
+        self.working_body["opacity"] = float(np.clip(opacity, 0.25, 1.0))
+        self._body_changed()
+
+    def sync_body_size(self, scale: float) -> None:
+        """Adopt an externally-committed size (tray menu) — no dirty flag."""
+        self.working_body["size"] = float(scale)
+        self.committed_body["size"] = float(scale)
+        if self._is_open:
+            self._sync_body_widgets()
+
+    def _sync_body_widgets(self) -> None:
+        """Push working_body into the Appearance tab widgets."""
+        if not self._is_open or self.win is None or \
+                not hasattr(self, "var_body_size"):
+            return
+        self._body_syncing = True
+        try:
+            s = float(self.working_body["size"])
+            self.var_body_size.set(s)
+            self.lbl_body_size_val.configure(
+                text=f"{int(round(s * 100))}%")
+            # ~150px silhouette diameter at 100% (measured at radius ~20)
+            self.lbl_body_diameter.configure(
+                text=f"≈ {int(round(150 * s))} px body")
+            self.var_match_trails.set(bool(self.working_body["match_trails"]))
+            self.var_body_theme.set(str(self.working_body["theme"]))
+            self.var_body_opacity.set(float(self.working_body["opacity"]))
+        finally:
+            self._body_syncing = False
+
+    def _on_body_slider(self, *_args) -> None:
+        self.set_body_size_ui(self.var_body_size.get())
+
+    def _on_match_trails_toggle(self) -> None:
+        if not self._body_syncing:
+            self.set_match_trails(self.var_match_trails.get())
+
+    def _on_body_theme_changed(self, *_args) -> None:
+        if not self._body_syncing:
+            self.set_body_theme(self.var_body_theme.get())
+
+    def _on_body_opacity_slider(self, *_args) -> None:
+        if not self._body_syncing:
+            self.set_body_opacity(self.var_body_opacity.get())
 
     # ---- Layer operations (Section 5.1) ------------------------------------
     def add_layer(self, family: str = "particles") -> dict[str, Any]:
@@ -714,12 +819,14 @@ class TrailStudio:
     def is_open(self) -> bool:
         return bool(self._is_open and self.win is not None)
 
-    def open_window(self) -> None:
+    def open_window(self, focus_tab: str | None = None) -> None:
         """Open or bring Trail Studio to front without blocking Zwoop's loop."""
         if self.is_open:
             try:
                 self.win.deiconify()
                 self.win.lift()
+                if focus_tab == "appearance" and hasattr(self, "tab_appearance"):
+                    self.notebook.select(self.tab_appearance)
                 return
             except tk.TclError:
                 self._is_open = False
@@ -738,6 +845,8 @@ class TrailStudio:
         self._configure_ttk_styles()
         self._build_ui()
         self._is_open = True
+        if focus_tab == "appearance" and hasattr(self, "tab_appearance"):
+            self.notebook.select(self.tab_appearance)
         self._warm_preview_engine()
         self.win.update_idletasks()
         self._sync_all_widgets()
@@ -780,10 +889,12 @@ class TrailStudio:
         disk already holds committed state)."""
         self.working_cfg = copy.deepcopy(self.committed_cfg)
         self.working_preset = copy.deepcopy(self.committed_preset)
+        self.working_body = copy.deepcopy(self.committed_body)
         self.unsaved_changes = False
         self.on_apply(
             copy.deepcopy(self.committed_cfg),
             copy.deepcopy(self.committed_preset))
+        self.on_body_apply(copy.deepcopy(self.committed_body))
 
     def pump(self, now: float | None = None) -> None:
         """Non-blocking GUI + preview pump called from ZwoopApp's main loop."""
@@ -932,18 +1043,21 @@ class TrailStudio:
         self.notebook = ttk.Notebook(left_col)
         self.notebook.pack(fill="both", expand=True)
 
+        self.tab_appearance = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_presets = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_basic = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_advanced = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_preview = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_manage = ttk.Frame(self.notebook, style="Panel.TFrame")
 
+        self.notebook.add(self.tab_appearance, text="  Appearance  ")
         self.notebook.add(self.tab_presets, text="  Presets (25)  ")
         self.notebook.add(self.tab_basic, text="  Basic  ")
         self.notebook.add(self.tab_advanced, text="  Advanced & Layers  ")
         self.notebook.add(self.tab_preview, text="  Preview & Reactivity  ")
         self.notebook.add(self.tab_manage, text="  Manage & Randomize  ")
 
+        self._build_appearance_tab()
         self._build_presets_tab()
         self._build_basic_tab()
         self._build_advanced_tab()
@@ -972,6 +1086,82 @@ class TrailStudio:
         ttk.Button(bar, text="Save As Preset...", command=self._prompt_save_as).pack(side="right", padx=4)
         ttk.Button(bar, text="Revert", command=self.revert_changes).pack(side="right", padx=4)
         ttk.Button(bar, text="Reset to Bundled", command=self.reset_to_bundled).pack(side="right", padx=4)
+
+    # ------------------------------------------------------- 0. Appearance
+    def _build_appearance_tab(self) -> None:
+        f = tk.Frame(self.tab_appearance, bg=C_PANEL, padx=18, pady=14)
+        f.pack(fill="both", expand=True)
+
+        ttk.Label(f, text="Creature Size", style="SubHeader.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        ttk.Label(f, text="Body size:", style="Panel.TLabel").grid(
+            row=1, column=0, sticky="w", pady=5)
+        self.var_body_size = tk.DoubleVar(
+            value=float(self.working_body["size"]))
+        ttk.Scale(
+            f, from_=self.BODY_SLIDER_MIN, to=self.BODY_SLIDER_MAX,
+            variable=self.var_body_size, orient="horizontal", length=240,
+            command=self._on_body_slider,
+        ).grid(row=1, column=1, columnspan=2, sticky="ew", pady=5)
+        self.lbl_body_size_val = ttk.Label(f, text="100%",
+                                           style="Muted.TLabel", width=8)
+        self.lbl_body_size_val.grid(row=1, column=3, sticky="w", padx=6)
+        self.lbl_body_diameter = ttk.Label(f, text="≈ 150 px body",
+                                           style="Muted.TLabel")
+        self.lbl_body_diameter.grid(row=2, column=1, columnspan=2,
+                                    sticky="w", pady=(0, 6))
+
+        presets = tk.Frame(f, bg=C_PANEL)
+        presets.grid(row=3, column=0, columnspan=4, sticky="w", pady=4)
+        for label, _val in self.BODY_PRESETS:
+            ttk.Button(
+                presets, text=label,
+                command=lambda n=label: self.set_body_preset(n),
+            ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            presets, text="Reset 100%",
+            command=lambda: self.set_body_size_ui(1.0),
+        ).pack(side="left", padx=(12, 0))
+
+        self.var_match_trails = tk.BooleanVar(
+            value=bool(self.working_body["match_trails"]))
+        ttk.Checkbutton(
+            f, text="Scale trails with the creature",
+            variable=self.var_match_trails,
+            command=self._on_match_trails_toggle,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
+
+        ttk.Separator(f, orient="horizontal").grid(
+            row=5, column=0, columnspan=4, sticky="ew", pady=10)
+        ttk.Label(f, text="Look", style="SubHeader.TLabel").grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        ttk.Label(f, text="Theme:", style="Panel.TLabel").grid(
+            row=7, column=0, sticky="w", pady=5)
+        self.var_body_theme = tk.StringVar(
+            value=str(self.working_body["theme"]))
+        cb_theme = ttk.Combobox(
+            f, textvariable=self.var_body_theme, state="readonly",
+            values=["cosmos", "orchid", "lagoon", "ember"], width=16)
+        cb_theme.grid(row=7, column=1, sticky="w", pady=5)
+        cb_theme.bind("<<ComboboxSelected>>", self._on_body_theme_changed)
+
+        ttk.Label(f, text="Opacity:", style="Panel.TLabel").grid(
+            row=8, column=0, sticky="w", pady=5)
+        self.var_body_opacity = tk.DoubleVar(
+            value=float(self.working_body["opacity"]))
+        ttk.Scale(
+            f, from_=0.25, to=1.0, variable=self.var_body_opacity,
+            orient="horizontal", length=240,
+            command=self._on_body_opacity_slider,
+        ).grid(row=8, column=1, columnspan=2, sticky="ew", pady=5)
+
+        tk.Label(
+            f,
+            text="Size changes preview live. Apply saves them to config.",
+            bg=C_PANEL, fg=C_MUTED, font=("Segoe UI", 8), anchor="w",
+        ).grid(row=9, column=0, columnspan=4, sticky="w", pady=(14, 0))
 
     # -------------------------------------------------------- 1. Presets Tab
     def _build_presets_tab(self) -> None:
@@ -1569,6 +1759,11 @@ class TrailStudio:
             self.var_react_toggle.set(bool(p.get("behavior", {}).get("enabled", True)))
             self.var_red_motion.set(bool(self.working_cfg.get("quality", {}).get("reduced_motion", False)))
             self.var_red_flash.set(bool(self.working_cfg.get("quality", {}).get("reduced_flashing", False)))
+            self._body_syncing = True
+            try:
+                self._sync_body_widgets()
+            finally:
+                self._body_syncing = False
 
             # Rebuild layer selector bar
             for ch in self.layer_btn_frame.winfo_children():

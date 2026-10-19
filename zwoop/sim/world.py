@@ -25,15 +25,16 @@ class Sim:
         self.rng = np.random.default_rng(seed)
         self.region = region
         self.p = params or Params()
-        bp = body_params or BodyParams()
-        if self.p.size_scale != 1.0:
-            bp.ring_radius *= self.p.size_scale
-            bp.core_radius *= self.p.size_scale
-            bp.outer_radius *= self.p.size_scale
         if center is None:
             host = region.rects[0]
             center = (host.cx, host.cy)
-        self.body = SoftBody(bp, center=center, rng=self.rng)
+        # BodyParams are the *canonical* unscaled baseline — SoftBody keeps a
+        # deep copy and derives effective geometry via set_scale(), so runtime
+        # resizing never compounds (no double-scaling, no drift).
+        self.body = SoftBody(body_params or BodyParams(), center=center,
+                             rng=self.rng)
+        if self.p.size_scale != 1.0:
+            self.body.set_scale(self.p.size_scale, instant=True)
         self.brain = Brain(region, self.p, rng=self.rng)
         self.tracker = CursorTracker()
         self.cursor_ok = True
@@ -56,6 +57,15 @@ class Sim:
 
     def set_user_idle(self, seconds: float):
         self.last_percept.user_idle_s = seconds
+
+    def set_size_scale(self, s: float, instant: bool = False) -> float:
+        """Runtime body-size control. Updates `Params.size_scale` (brain
+        maneuver geometry reads it live) and drives a smooth, drift-free
+        soft-body resize. Returns the applied target after clamping."""
+        s = float(np.clip(s, SoftBody.SIZE_MIN, SoftBody.SIZE_MAX))
+        self.p.size_scale = s
+        self.body.set_scale(s, instant=instant)
+        return s
 
     def step(self, dt):
         out = self.brain.update(dt, self.body, self.last_percept)
@@ -83,4 +93,7 @@ class Sim:
                         self.brain.waypoint.copy(),
             "edge_hit": self.body.edge_hit,
             "t": self.t,
+            "size_scale": self.body.size_scale,
+            "size_target": self.body.size_target,
+            "body_radius": float(self.body.radius[0]),
         }

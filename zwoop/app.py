@@ -14,6 +14,8 @@ import subprocess
 import time
 import traceback
 
+import numpy as np
+
 from .config import Config
 from .sim.brain import Params
 from .sim.body import BodyParams
@@ -56,12 +58,18 @@ CMD_MON = 600
 CMD_TRAIL_QUAL = 700
 CMD_TRAIL_INT = 720
 CMD_TRAIL_PRESET = 800
+CMD_SIZE = 900
+CMD_SIZE_SETTINGS = 910
 
 PERS_NAMES = ["chill", "playful", "hyper", "shy"]
 THEME_NAMES = ["cosmos", "orchid", "lagoon", "ember"]
 FPS_NAMES = [30, 60, 120]
 FX_NAMES = [0, 1, 2]
 INTENSITY_LEVELS = [("Low", 0.45), ("Medium", 0.85), ("High", 1.25)]
+SIZE_PRESETS = [("Tiny", 0.5), ("Small", 0.75), ("Normal", 1.0),
+                ("Large", 1.5), ("Giant", 2.0)]
+# Creature overlay sizes (px). All divisible by the rasterizer res_scale (4).
+VIEWPORT_BUCKETS = (192, 256, 320, 448, 576, 704, 880)
 PRESET_IDS_ORDERED = list(BUNDLED_PRESETS.keys())
 
 
@@ -97,6 +105,7 @@ class ZwoopApp:
         self._hidden_since = None
         self._trail_error_count = 0
         self._shutdown_done = False
+        self._last_vp_change = 0.0
 
     # ------------------------------------------------------------ setup
     def _build_params(self) -> Params:
@@ -135,10 +144,14 @@ class ZwoopApp:
         self.trail_engine = TrailEngine(
             self.cfg.get("render.trails"), preset_store=self.preset_store
         )
+        self.trail_engine.match_body = bool(
+            self.cfg.get("creature.match_trails", True))
         self.trail_overlay = TrailOverlayWindow(max_w=1600, max_h=1200)
         self.trail_overlay.create()
 
-        win = int(self.cfg.get("render.window_size", 320))
+        # Creature viewport starts at the bucket the configured size needs;
+        # it adapts at runtime on bucket transitions (hysteresis + cooldown).
+        win = self._viewport_bucket(self._needed_viewport_diameter())
         self.overlay = OverlayWindow(win)
         self.overlay.create()
 
@@ -151,6 +164,8 @@ class ZwoopApp:
             effects=int(self.cfg.get("render.effects_level", 2)),
             opacity=float(self.cfg.get("render.opacity", 0.92)),
             trail=is_legacy_preset)
+        log.info("creature viewport: %dpx (size %.2f)",
+                 win, self.sim.body.size_scale)
 
         self.studio = TrailStudio(
             self.trail_engine.cfg,
@@ -159,6 +174,14 @@ class ZwoopApp:
             on_commit=self._on_studio_commit,
             on_clear_trails=self._on_clear_trails,
             theme_name=self.cfg.get("render.theme", "cosmos"),
+            body_state={
+                "size": self.sim.body.size_scale,
+                "match_trails": self.trail_engine.match_body,
+                "theme": self.cfg.get("render.theme", "cosmos"),
+                "opacity": self.raster.opacity,
+            },
+            on_body_apply=self._on_body_apply,
+            on_body_commit=self._on_body_commit,
         )
         self.awareness = Awareness(
             enabled=bool(self.cfg.get("platform.hide_on_fullscreen", True)))
@@ -180,6 +203,52 @@ class ZwoopApp:
         if self.studio is not None:
             self.studio.open_window()
 
+    # ------------------------------------------------------ body size
+    def set_body_size(self, scale: float, instant: bool = False,
+                      persist: bool = True) -> float:
+        """Single entry point for runtime body-size changes (tray, studio,
+        config). Smooth transition by default; persists when asked."""
+        s = self.sim.set_size_scale(scale, instant=instant)
+        if persist:
+            self.cfg.set("creature.size", round(s, 3))
+            self.cfg.save()
+        if self.studio is not None:
+            self.studio.sync_body_size(s)
+        return s
+
+    def _needed_viewport_diameter(self) -> float:
+        """Px diameter the overlay needs for the current body. Worst case =
+        ring at max_stretch + outer halo + metaball tail pad."""
+        p = self.sim.body.p
+        return (p.ring_radius * p.max_stretch
+                + p.outer_radius * 1.4) * 2.0 + 40.0
+
+    def _viewport_bucket(self, needed: float) -> int:
+        for b in VIEWPORT_BUCKETS:
+            if needed <= b:
+                return b
+        return VIEWPORT_BUCKETS[-1]
+
+    def _maybe_resize_viewport(self) -> None:
+        """Bucketed dynamic viewport with asymmetric hysteresis: grows as
+        soon as the body outgrows the surface; shrinks only with ample
+        slack; cooldown prevents churn during smooth transitions."""
+        now = time.perf_counter()
+        if now - self._last_vp_change < 0.3 or self.overlay is None:
+            return
+        needed = self._needed_viewport_diameter()
+        cur = self.overlay.size
+        if not (needed > cur or needed < cur * 0.62):
+            return
+        bucket = self._viewport_bucket(needed)
+        if bucket == cur:
+            return
+        if self.overlay.resize(bucket):
+            self.raster.resize(bucket)
+            self._last_vp_change = now
+            log.info("creature viewport %d -> %d (need %.0f px)",
+                     cur, bucket, needed)
+
     def _on_studio_apply(self, new_trails_cfg: dict, new_preset: dict):
         """Live preview apply — updates the running engine only, no disk I/O.
 
@@ -200,6 +269,32 @@ class ZwoopApp:
         self._on_studio_apply(new_trails_cfg, new_preset)
         self.cfg.data["render"]["trails"] = copy.deepcopy(new_trails_cfg)
         self.cfg.data["render"]["trail"] = bool(new_trails_cfg.get("enabled", True))
+        self.cfg.save()
+
+    def _on_body_apply(self, body: dict):
+        """Live appearance preview — no disk write."""
+        try:
+            s = float(body.get("size", self.sim.body.size_scale))
+            self.sim.set_size_scale(s)
+            self.raster.opacity = float(
+                np.clip(body.get("opacity", self.raster.opacity), 0.25, 1.0))
+            theme = str(body.get("theme", self.cfg.get("render.theme")))
+            if theme != self.cfg.get("render.theme"):
+                self.raster.set_theme(theme)
+            self.trail_engine.match_body = bool(body.get("match_trails", True))
+        except Exception as e:
+            log.warning("body preview failed: %s", e)
+
+    def _on_body_commit(self, body: dict):
+        """Appearance commit — apply live AND persist atomically."""
+        self._on_body_apply(body)
+        self.cfg.set("creature.size",
+                     round(float(self.sim.body.size_target), 3))
+        self.cfg.set("creature.match_trails",
+                     bool(self.trail_engine.match_body))
+        self.cfg.set("render.theme", str(body.get("theme", "cosmos")))
+        self.cfg.set("render.opacity",
+                     float(np.clip(body.get("opacity", 0.92), 0.25, 1.0)))
         self.cfg.save()
 
     def _on_clear_trails(self):
@@ -283,6 +378,8 @@ class ZwoopApp:
                     log.error("render failed:\n%s", traceback.format_exc())
                     time.sleep(0.1)
 
+                # Grow/shrink the creature surface on bucket transitions
+                self._maybe_resize_viewport()
                 self._tick_bench()
 
                 # ---- pacing ------------------------------------------
@@ -419,6 +516,18 @@ class ZwoopApp:
             ("Clear current trails", CMD_TRAIL_CLEAR, False),
         ]
 
+    def _build_size_submenu(self) -> list:
+        cur = float(self.sim.body.size_target) if self.sim else 1.0
+        items = [
+            (f"{name} ({int(val * 100)}%)", CMD_SIZE + i,
+             abs(cur - val) < 0.03)
+            for i, (name, val) in enumerate(SIZE_PRESETS)
+        ]
+        items.append(SEP)
+        items.append((f"Current: {int(round(cur * 100))}%  —  Studio…",
+                      CMD_SIZE_SETTINGS, False))
+        return items
+
     def menu_spec(self):
         cfg = self.cfg
         spec = [
@@ -438,6 +547,7 @@ class ZwoopApp:
                 (n.capitalize(), CMD_PERS + i,
                  cfg.get("personality") == n) for i, n in
                 enumerate(PERS_NAMES)], None),
+            ("Zwoop Size", self._build_size_submenu(), None),
             ("Theme", [(n.capitalize(), CMD_THEME + i,
                         cfg.get("render.theme") == n) for i, n in
                        enumerate(THEME_NAMES)], None),
@@ -516,6 +626,11 @@ class ZwoopApp:
             if self.studio:
                 self.studio.sync_from_app(self.trail_engine.cfg, preset=p)
             cfg.save()
+        elif CMD_SIZE <= cid < CMD_SIZE + len(SIZE_PRESETS):
+            self.set_body_size(SIZE_PRESETS[cid - CMD_SIZE][1])
+        elif cid == CMD_SIZE_SETTINGS:
+            if self.studio is not None:
+                self.studio.open_window("appearance")
         elif CMD_PERS <= cid < CMD_PERS + len(PERS_NAMES):
             name = PERS_NAMES[cid - CMD_PERS]
             cfg.apply_personality(name)
@@ -529,6 +644,8 @@ class ZwoopApp:
             if self.studio:
                 self.studio.theme_name = name
                 self.studio.preview_creature.set_theme(name)
+                self.studio.working_body["theme"] = name
+                self.studio.committed_body["theme"] = name
             cfg.save()
         elif CMD_FPS <= cid < CMD_FPS + len(FPS_NAMES):
             self._fps_target = FPS_NAMES[cid - CMD_FPS]

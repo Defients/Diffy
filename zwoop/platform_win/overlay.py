@@ -81,7 +81,10 @@ class OverlayWindow:
     def _create_dib(self):
         hdc_screen = user32.GetDC(None)
         self.dc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        self._alloc_dib(hdc_screen)
+        user32.ReleaseDC(None, hdc_screen)
 
+    def _alloc_dib(self, hdc_screen):
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFO().bmiHeader)
         bmi.bmiHeader.biWidth = self.size
@@ -97,7 +100,6 @@ class OverlayWindow:
         if not self.dib:
             raise OSError("CreateDIBSection failed")
         self.old_bmp = gdi32.SelectObject(self.dc_mem, self.dib)
-        user32.ReleaseDC(None, hdc_screen)
 
         self.dib_bits = bits
         self.frame = np.ctypeslib.as_array(
@@ -105,6 +107,24 @@ class OverlayWindow:
              ).from_address(bits.value))
         self.frame = self.frame.reshape(self.size, self.size, 4)
         self.frame[:] = 0
+
+    def resize(self, new_size: int) -> bool:
+        """Reallocate the backing DIB at a new square size. The HWND is kept;
+        only the surface changes (window extent is set per present())."""
+        new_size = int(new_size)
+        if new_size == self.size or self.dc_mem is None:
+            return new_size == self.size
+        self.size = new_size
+        gdi32.SelectObject(self.dc_mem, self.old_bmp)
+        gdi32.DeleteObject(self.dib)
+        self.dib = None
+        self.frame = None
+        hdc_screen = user32.GetDC(None)
+        try:
+            self._alloc_dib(hdc_screen)
+        finally:
+            user32.ReleaseDC(None, hdc_screen)
+        return True
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_DESTROY:

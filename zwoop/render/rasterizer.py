@@ -46,6 +46,7 @@ class Rasterizer:
         self.effects = effects
         self.opacity = opacity
         self.trail_on = trail
+        self._res_scale = res_scale
 
         # internal : output resolution ratio
         self.rs = res_scale if size % res_scale == 0 else 1
@@ -63,6 +64,22 @@ class Rasterizer:
 
         # flowing interior texture clock
         self.t = 0.0
+
+    def resize(self, size: int) -> bool:
+        """Rebuild viewport-sized buffers at a new square size. Called only
+        on bucket transitions — never per-frame (no render-path allocs)."""
+        size = int(size)
+        if size == self.size:
+            return False
+        self.size = size
+        self.rs = self._res_scale if size % self._res_scale == 0 else 1
+        self.isize = size // self.rs
+        g = np.arange(self.isize, dtype=np.float32) * self.rs + self.rs * 0.5
+        self.gy, self.gx = np.meshgrid(g, g, indexing="ij")
+        self.field = np.zeros((self.isize, self.isize), np.float32)
+        self.obuf = np.zeros((self.isize, self.isize, 4), np.uint8)
+        self.trail.clear()
+        return True
 
     def set_theme(self, name):
         th = THEMES.get(name, THEMES["cosmos"])

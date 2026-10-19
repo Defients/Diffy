@@ -19,9 +19,10 @@ DEFAULTS = {
     "version": "1.1.0",
     "personality": "playful",          # chill | playful | hyper | shy | custom
     "creature": {
-        "size": 1.0,                   # scale factor on body radius
+        "size": 1.0,                   # live body scale (0.5–2.0 normal)
         "particle_count": 13,          # 1 core + ring
         "base_radius": 31.0,           # px, creature body radius at size=1
+        "match_trails": True,          # trails follow body scale
     },
     "behavior": {
         "activity": 0.6,               # autonomous activity level 0..1
@@ -121,6 +122,22 @@ class Config:
 
         preset = PERSONALITIES.get(self.get("personality", "playful"), {})
         self.data["behavior"] = _deep_merge(self.data["behavior"], preset)
+        self._normalize()
+
+    # Body-size bounds (mirrors SoftBody.SIZE_MIN/MAX; kept local so config
+    # stays dependency-free).
+    _SIZE_MIN, _SIZE_MAX = 0.35, 3.0
+
+    def _normalize(self):
+        """Coerce migrated/corrupt values into safe ranges."""
+        try:
+            s = float(self.data["creature"]["size"])
+        except (TypeError, ValueError):
+            s = 1.0
+        if not (s == s):  # NaN
+            s = 1.0
+        self.data["creature"]["size"] = min(max(s, self._SIZE_MIN),
+                                            self._SIZE_MAX)
 
     def get(self, dotted: str, default=None):
         node = self.data

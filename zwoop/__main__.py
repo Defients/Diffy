@@ -43,6 +43,8 @@ def main(argv=None):
                     choices=["chill", "playful", "hyper", "shy"])
     ap.add_argument("--fps", type=int, choices=[30, 60, 120])
     ap.add_argument("--monitor", type=str, help="'auto' or display index")
+    ap.add_argument("--size", type=float,
+                    help="creature body scale (0.5-2.0 normal range)")
     ap.add_argument("--no-tray", action="store_true",
                     help="run without tray icon (console only)")
     ap.add_argument("--studio", "-s", action="store_true",
@@ -63,6 +65,8 @@ def main(argv=None):
         overrides.setdefault("render", {})["fps"] = args.fps
     if args.monitor is not None:
         overrides.setdefault("platform", {})["monitor"] = args.monitor
+    if args.size is not None:
+        overrides.setdefault("creature", {})["size"] = args.size
     if args.debug:
         overrides["debug"] = True
     if args.preset:

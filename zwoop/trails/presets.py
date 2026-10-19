@@ -725,7 +725,42 @@ _RAW_BUNDLED: list[dict[str, Any]] = [
         performance_class="moderate",
     ),
 
-    # ------------------------ 7. LEGACY COLLECTION (1) ----------------------
+    # ------------------------ 7. V1.3 CONTEXT SHOWCASE (1) ------------------
+    _mk_preset(
+        "vital_pulse",
+        "Vital Pulse",
+        "experimental",
+        "V1.3 mood ribbon — breathes with arousal, dims when tired, "
+        "settles as it acclimates. Best shows off the Motion Composer.",
+        layers=[
+            _mk_layer(
+                "pulse_ribbon", "Vital Pulse Ribbon", "ribbon",
+                [(0.0, "#FF9E6D", 1.0), (0.5, "#EF476F", 0.85), (1.0, "#7209B7", 0.0)],
+                head_width_px=22.0, tail_width_px=3.0, width_px=20.0,
+                taper=0.72, smoothing=0.70, lifetime_s=2.2, opacity=0.82,
+                soft_edge=0.65, blend_mode="add",
+                glow={"enabled": True, "intensity": 0.95, "radius_px": 24.0, "halo_color": "#EF476F"},
+                motion={"wave_amplitude": 7.0, "wave_frequency": 2.0, "curl_noise": 7.0},
+            ),
+            _mk_layer(
+                "pulse_sparks", "Empathic Sparks", "particles",
+                [(0.0, "#FFD166", 0.95), (0.6, "#EF476F", 0.55), (1.0, "#7209B7", 0.0)],
+                lifetime_s=1.4, opacity=0.62, blend_mode="add",
+                particles={
+                    "spawn_rate": 22.0, "max_particles": 70, "shape": "star",
+                    "size_px": 6.0, "sparkle": 0.55, "turbulence": 40.0, "gravity": -8.0,
+                },
+            ),
+        ],
+        default_intensity=0.85,
+        performance_class="light",
+        behavior_overrides={
+            "arousal_to_glow": 1.4, "energy_to_dim": 0.85,
+            "engagement_to_swell": 1.1, "habituation_to_fade": 0.6,
+        },
+    ),
+
+    # ------------------------ 8. LEGACY COLLECTION (1) ----------------------
     _mk_preset(
         "legacy_zwoop",
         "Legacy Zwoop",

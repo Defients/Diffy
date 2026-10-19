@@ -52,6 +52,9 @@ CMD_BENCH = 7
 CMD_TRAIL_TOGGLE = 10
 CMD_TRAIL_STUDIO = 11
 CMD_TRAIL_CLEAR = 12
+CMD_ADAPTIVE = 13
+CMD_SPATIAL = 14
+CMD_SPATIAL_AVOID = 15
 CMD_PERS = 200
 CMD_THEME = 300
 CMD_FPS = 400
@@ -191,6 +194,8 @@ class ZwoopApp:
             on_body_apply=self._on_body_apply,
             on_body_commit=self._on_body_commit,
             stats_provider=self._live_stats,
+            expert_mode=bool(self.cfg.get("studio.expert_mode", True)),
+            on_mode_change=self._on_studio_mode,
         )
         self.awareness = Awareness(
             enabled=bool(self.cfg.get("platform.hide_on_fullscreen", True)))
@@ -221,6 +226,11 @@ class ZwoopApp:
     def open_trail_studio(self):
         if self.studio is not None:
             self.studio.open_window()
+
+    def _on_studio_mode(self, expert: bool) -> None:
+        """Studio Simple/Expert toggle -> persist the preference."""
+        self.cfg.set("studio.expert_mode", bool(expert))
+        self.cfg.save()
 
     # ------------------------------------------------------ body size
     def set_body_size(self, scale: float, instant: bool = False,
@@ -662,6 +672,14 @@ class ZwoopApp:
              CMD_HIDDEN, self.hidden),
             ("Pause" if not self.paused else "Resume", CMD_PAUSE, self.paused),
             SEP,
+            ("Senses", [
+                ("Adaptive behavior", CMD_ADAPTIVE,
+                 bool(cfg.get("behavior.adaptive", True))),
+                ("Desktop awareness", CMD_SPATIAL,
+                 bool(cfg.get("spatial.enabled", True))),
+                ("Avoid windows", CMD_SPATIAL_AVOID,
+                 bool(cfg.get("spatial.avoid_windows", True))),
+            ], None),
             ("Personality", [
                 (n.capitalize(), CMD_PERS + i,
                  cfg.get("personality") == n) for i, n in
@@ -710,6 +728,29 @@ class ZwoopApp:
             subprocess.Popen(["explorer", folder])
         elif cid == CMD_TRAIL_STUDIO:
             self.open_trail_studio()
+        elif cid == CMD_ADAPTIVE:
+            v = not bool(cfg.get("behavior.adaptive", True))
+            cfg.set("behavior.adaptive", v)
+            cfg.save()
+            self.sim.p.adaptive = v
+            self.sim.brain.ctx.enabled = v
+            log.info("adaptive context %s", v)
+        elif cid == CMD_SPATIAL:
+            v = not bool(cfg.get("spatial.enabled", True))
+            cfg.set("spatial.enabled", v)
+            cfg.save()
+            if self.spatial is not None:
+                self.spatial.enabled = v
+            self.sim.spatial.enabled = v
+            if not v:
+                self.sim.spatial.clear()
+            log.info("spatial awareness %s", v)
+        elif cid == CMD_SPATIAL_AVOID:
+            v = not bool(cfg.get("spatial.avoid_windows", True))
+            cfg.set("spatial.avoid_windows", v)
+            cfg.save()
+            self.sim.p.spatial_avoid = v
+            log.info("avoid windows %s", v)
         elif cid == CMD_TRAIL_TOGGLE:
             new_on = not self.trail_engine.enabled
             self.trail_engine.set_enabled(new_on)

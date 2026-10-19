@@ -220,19 +220,19 @@ class TestParticles(unittest.TestCase):
 
 
 class TestPresetsAndRandomizer(unittest.TestCase):
-    """Section 16.4 — 25 Presets, immutability, CRUD, import/export, Randomizer."""
+    """Section 16.4 — 26 Presets, immutability, CRUD, import/export, Randomizer."""
 
-    def test_all_25_bundled_presets_valid_and_immutable(self):
-        self.assertEqual(len(BUNDLED_PRESETS), 25)
+    def test_all_26_bundled_presets_valid_and_immutable(self):
+        self.assertEqual(len(BUNDLED_PRESETS), 26)
         self.assertIn("legacy_zwoop", BUNDLED_PRESETS)
         self.assertGreaterEqual(len(PARAM_SCHEMA), 80)
 
         with tempfile.TemporaryDirectory() as tmp:
             store = PresetStore(user_dir=tmp)
             all_p = store.list_all()
-            self.assertEqual(len(all_p), 25)
+            self.assertEqual(len(all_p), 26)
             ids = {p["id"] for p in all_p}
-            self.assertEqual(len(ids), 25)
+            self.assertEqual(len(ids), 26)
 
             # Mutating returned dict must not mutate bundled definition
             neb = store.get("nebula_silk")

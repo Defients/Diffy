@@ -284,6 +284,8 @@ class TrailStudio:
         on_body_apply: Callable[[dict[str, Any]], None] | None = None,
         on_body_commit: Callable[[dict[str, Any]], None] | None = None,
         stats_provider: Callable[[], dict[str, Any]] | None = None,
+        expert_mode: bool = True,
+        on_mode_change: Callable[[bool], None] | None = None,
     ):
         self.store = preset_store or PresetStore()
         # on_apply  -> live preview only: update the running desktop engine.
@@ -296,6 +298,10 @@ class TrailStudio:
         self.on_body_apply = on_body_apply or (lambda body: None)
         self.on_body_commit = on_body_commit or self.on_body_apply
         self.stats_provider = stats_provider
+        # Simple/Expert: Simple hides the Advanced & Manage tabs so casual
+        # editing stays uncluttered. Persisted via on_mode_change callback.
+        self.expert_mode: bool = bool(expert_mode)
+        self.on_mode_change = on_mode_change or (lambda expert: None)
 
         # Creature appearance state — same working/committed transaction as
         # trail state: edits preview live, Apply persists, Revert restores.
@@ -1097,6 +1103,14 @@ class TrailStudio:
             command=self._on_toggle_live_apply,
         ).pack(side="right", padx=12)
 
+        self.var_expert = tk.BooleanVar(value=self.expert_mode)
+        ttk.Checkbutton(
+            hdr,
+            text="Expert Mode",
+            variable=self.var_expert,
+            command=lambda: self.set_mode(bool(self.var_expert.get())),
+        ).pack(side="right", padx=6)
+
         # ---- Main Split Body: Left Notebook + Right Persistent Preview -----
         body = tk.Frame(self.win, bg=C_BG, padx=12, pady=2)
         body.pack(fill="both", expand=True)
@@ -1120,7 +1134,7 @@ class TrailStudio:
         self.tab_manage = ttk.Frame(self.notebook, style="Panel.TFrame")
 
         self.notebook.add(self.tab_appearance, text="  Appearance  ")
-        self.notebook.add(self.tab_presets, text="  Presets (25)  ")
+        self.notebook.add(self.tab_presets, text=f"  Presets ({len(BUNDLED_PRESETS)})  ")
         self.notebook.add(self.tab_basic, text="  Basic  ")
         self.notebook.add(self.tab_advanced, text="  Advanced & Layers  ")
         self.notebook.add(self.tab_preview, text="  Preview & Reactivity  ")
@@ -1133,6 +1147,8 @@ class TrailStudio:
         self._build_preview_tab()
         self._build_manage_tab()
         self._build_right_preview_dock(right_col)
+        if not self.expert_mode:
+            self._apply_mode_to_notebook()
 
         # ---- Bottom Action & Status Bar ------------------------------------
         bar = tk.Frame(self.win, bg=C_PANEL, padx=14, pady=8, highlightthickness=1, highlightbackground=C_BORDER)
@@ -1155,6 +1171,32 @@ class TrailStudio:
         ttk.Button(bar, text="Save As Preset...", command=self._prompt_save_as).pack(side="right", padx=4)
         ttk.Button(bar, text="Revert", command=self.revert_changes).pack(side="right", padx=4)
         ttk.Button(bar, text="Reset to Bundled", command=self.reset_to_bundled).pack(side="right", padx=4)
+
+    # ------------------------------------------------- Simple/Expert mode
+    # (attr name, tab label, position when restored)
+    _EXPERT_TABS = (("tab_advanced", "  Advanced & Layers  ", 3),
+                    ("tab_manage", "  Manage & Randomize  ", 5))
+
+    def set_mode(self, expert: bool) -> None:
+        expert = bool(expert)
+        if expert == self.expert_mode:
+            return
+        self.expert_mode = expert
+        if self._is_open and self.win is not None:
+            self._apply_mode_to_notebook()
+            self._sync_all_widgets()
+        self.on_mode_change(expert)
+
+    def _apply_mode_to_notebook(self) -> None:
+        nb = self.notebook
+        present = set(nb.tabs())
+        for attr, text, idx in self._EXPERT_TABS:
+            tab = getattr(self, attr)
+            if self.expert_mode:
+                if str(tab) not in present:
+                    nb.insert(min(idx, len(nb.tabs())), tab, text=text)
+            elif str(tab) in present:
+                nb.forget(tab)
 
     # ------------------------------------------------------- 0. Appearance
     def _build_appearance_tab(self) -> None:

@@ -16,7 +16,7 @@ from .trails.schema import default_trails_config, migrate_legacy_config
 log = logging.getLogger("zwoop.config")
 
 DEFAULTS = {
-    "version": "1.2.0",
+    "version": "1.3.0",
     "personality": "playful",          # chill | playful | hyper | shy | custom
     "creature": {
         "size": 1.0,                   # live body scale (0.5–2.0 normal)
@@ -60,6 +60,9 @@ DEFAULTS = {
         "enabled": True,               # V1.3 desktop awareness (geometry only)
         "poll_interval": 0.5,          # s between window observations
         "avoid_windows": True,         # prefer uncovered desktop for roaming
+    },
+    "studio": {
+        "expert_mode": True,           # False hides Advanced/Manage tabs
     },
     "autostart": False,                # launch on login — strictly opt-in
     "debug": False,
@@ -127,6 +130,9 @@ class Config:
         migrated_input = migrate_legacy_config(raw_loaded) if raw_loaded else {}
         self.data = _deep_merge(DEFAULTS, migrated_input)
         self.data = migrate_legacy_config(self.data)
+        # Migration stamp: the in-memory/persisted version always reflects
+        # the running schema, regardless of what the loaded file said.
+        self.data["version"] = DEFAULTS["version"]
 
         preset = PERSONALITIES.get(self.get("personality", "playful"), {})
         self.data["behavior"] = _deep_merge(self.data["behavior"], preset)
@@ -146,6 +152,27 @@ class Config:
             s = 1.0
         self.data["creature"]["size"] = min(max(s, self._SIZE_MIN),
                                             self._SIZE_MAX)
+
+        # V1.3 additions — clamp/coerce so hand-edited values stay sane.
+        sp = self.data.setdefault("spatial", {})
+        if not isinstance(sp, dict):
+            sp = {}
+            self.data["spatial"] = sp
+        try:
+            sp["poll_interval"] = min(
+                max(float(sp.get("poll_interval", 0.5)), 0.2), 5.0)
+        except (TypeError, ValueError):
+            sp["poll_interval"] = 0.5
+        for k in ("enabled", "avoid_windows"):
+            sp[k] = bool(sp.get(k, True))
+        b = self.data.get("behavior", {})
+        if isinstance(b, dict) and "adaptive" in b:
+            b["adaptive"] = bool(b["adaptive"])
+        st = self.data.setdefault("studio", {})
+        if not isinstance(st, dict):
+            st = {}
+            self.data["studio"] = st
+        st["expert_mode"] = bool(st.get("expert_mode", True))
 
     def get(self, dotted: str, default=None):
         node = self.data

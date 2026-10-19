@@ -98,6 +98,7 @@ class ZwoopApp:
         self._last_frame_t = None
         self._fps_target = int(config.get("render.fps", 60))
         self._sim_h = 1.0 / int(config.get("sim.hz", 120))
+        self._interpolate = bool(config.get("render.interpolate", True))
         self._click_prev = False
         self._monitor_sig = None
         self._monitor_next = 0.0
@@ -363,7 +364,17 @@ class ZwoopApp:
                         self.trail_engine.notify_discontinuity()
 
                 # ---- render trails + creature ------------------------
+                # Render pose = lerp(prev_step, cur_step, acc/h) — reads one
+                # sim-step in the past but eliminates 8ms positional
+                # quantization at render rates below the sim rate.
                 snap = self.sim.snapshot()
+                if self._interpolate and self._prev_snap is not None:
+                    a = float(np.clip(self._acc / self._sim_h, 0.0, 1.0))
+                    if 0.0 < a < 1.0:
+                        snap = dict(snap)
+                        prev = self._prev_snap
+                        for k in ("pos", "vel", "center", "radius"):
+                            snap[k] = prev[k] + (snap[k] - prev[k]) * a
                 self._step_and_render_trails(dt_frame, snap)
 
                 frame = self.overlay.frame

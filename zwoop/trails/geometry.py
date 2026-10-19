@@ -192,8 +192,20 @@ class LayerRenderer:
         return (self._lws["rgb"][: px * 3].reshape(h, w, 3),
                 self._lws["a"][:px].reshape(h, w))
 
+    @staticmethod
+    def _active_bbox(a: np.ndarray, thr: float = 1e-3,
+                     pad: int = 0) -> tuple[int, int, int, int] | None:
+        """(y0, y1, x0, x1) of pixels above `thr`, padded. Two axis-wise
+        reductions — far cheaper than processing the whole surface."""
+        rows = np.nonzero(np.any(a > thr, axis=1))[0]
+        if rows.size == 0:
+            return None
+        cols = np.nonzero(np.any(a > thr, axis=0))[0]
+        h, w = a.shape
+        return (max(0, int(rows[0]) - pad), min(h, int(rows[-1]) + pad + 1),
+                max(0, int(cols[0]) - pad), min(w, int(cols[-1]) + pad + 1))
+
     def _halo_buf(self, shape: tuple[int, int]) -> np.ndarray:
-        """Contiguous halo scratch with the same shape as layer_a."""
         n = shape[0] * shape[1]
         halo = self._lws.get("halo")
         if halo is None or n > halo.size:
@@ -252,7 +264,8 @@ class LayerRenderer:
                 layer, history, mod, snap, now_t, quality_cfg, theme_name,
             )
 
-        if not np.any(layer_a > 1e-3):
+        bbox = self._active_bbox(layer_a)
+        if bbox is None:
             return
 
         # Apply layer glow halo if enabled
@@ -261,23 +274,40 @@ class LayerRenderer:
             self._apply_glow(
                 layer_rgb, layer_a, layer, mod, now_t, rs, quality_cfg
             )
+            # Glow grows alpha outward by its halo pad — refresh the bbox
+            bbox = self._active_bbox(layer_a)
+            if bbox is None:
+                return
 
-        # Master opacity & intensity scaling
+        # Master opacity & intensity scaling (only where the layer lives)
         master_op = (
             float(layer.get("opacity", 0.78))
             * float(global_opacity)
             * float(np.clip(global_intensity * mod.intensity_mult, 0.0, 2.2))
         )
-        layer_a *= min(1.0, master_op)
+        y0, y1, x0, x1 = bbox
+        layer_a[y0:y1, x0:x1] *= min(1.0, master_op)
 
-        composite_layer(
-            dst_rgb_pre,
-            dst_a,
-            layer_rgb,
-            layer_a,
-            blend_mode=layer.get("blend_mode", "add"),
-            overlap_intensity=float(layer.get("overlap_intensity", 0.85)),
-        )
+        # Composite restricted to the layer's active region — a full-frame
+        # blend over mostly-empty surface is the dominant per-layer cost.
+        if (y1 - y0) * (x1 - x0) < layer_a.size * 0.85:
+            composite_layer(
+                dst_rgb_pre[y0:y1, x0:x1],
+                dst_a[y0:y1, x0:x1],
+                layer_rgb[y0:y1, x0:x1],
+                layer_a[y0:y1, x0:x1],
+                blend_mode=layer.get("blend_mode", "add"),
+                overlap_intensity=float(layer.get("overlap_intensity", 0.85)),
+            )
+        else:
+            composite_layer(
+                dst_rgb_pre,
+                dst_a,
+                layer_rgb,
+                layer_a,
+                blend_mode=layer.get("blend_mode", "add"),
+                overlap_intensity=float(layer.get("overlap_intensity", 0.85)),
+            )
 
     def _apply_glow(
         self,
@@ -307,28 +337,36 @@ class LayerRenderer:
             int(gcfg.get("bloom_quality", 2)),
             max(1, int(round(g_rad / max(rs * 3.0, 4.0)))),
         )
-        halo_a = self._halo_buf(layer_a.shape)
-        np.copyto(halo_a, layer_a)
+        # Restrict glow work to the layer's active region + halo reach —
+        # a box-blur diffuses alpha at most `passes` px outward.
+        bbox = self._active_bbox(layer_a, pad=passes + 4)
+        if bbox is None:
+            return
+        y0, y1, x0, x1 = bbox
+        la = layer_a[y0:y1, x0:x1]
+        lrgb = layer_rgb[y0:y1, x0:x1]
+        halo_a = self._halo_buf(la.shape)
+        np.copyto(halo_a, la)
         _box_blur_2d(halo_a, passes=passes)
         falloff = float(gcfg.get("falloff", 1.5))
         halo_a = np.clip(halo_a * g_int * (1.25 / max(0.5, falloff)), 0.0, 0.85)
 
         # Core hot highlight where layer_a is strong
         if core_int > 0.05:
-            core_mask = np.clip((layer_a - 0.45) / 0.55, 0.0, 1.0) ** 1.5
+            core_mask = np.clip((la - 0.45) / 0.55, 0.0, 1.0) ** 1.5
             white_tint = np.array([0.96, 0.94, 1.0], dtype=np.float32)
-            layer_rgb[:] = layer_rgb + (white_tint - layer_rgb) * (
+            lrgb[:] = lrgb + (white_tint - lrgb) * (
                 core_mask[..., None] * min(0.85, core_int * 0.5)
             )
 
         # Blend halo underneath core
-        comb_a = np.maximum(layer_a, halo_a)
-        halo_only = np.clip(comb_a - layer_a, 0.0, 1.0)
+        comb_a = np.maximum(la, halo_a)
+        halo_only = np.clip(comb_a - la, 0.0, 1.0)
         denom = np.maximum(comb_a, 1e-5)[..., None]
-        layer_rgb[:] = (
-            layer_rgb * layer_a[..., None] + halo_col[None, None, :] * halo_only[..., None]
+        lrgb[:] = (
+            lrgb * la[..., None] + halo_col[None, None, :] * halo_only[..., None]
         ) / denom
-        layer_a[:] = comb_a
+        la[:] = comb_a
 
     # ----------------------------------------------------------------- paths
     def _render_path_family(
@@ -967,13 +1005,14 @@ class LayerRenderer:
 
             pa = kern * ai
             cur_a = layer_a[iy0:iy1, ix0:ix1]
-            mask = pa > 0.008
-            if not np.any(mask):
-                continue
 
             c = cols[i]
             sub_rgb = layer_rgb[iy0:iy1, ix0:ix1]
-            # Additive-friendly color accumulation within particle layer
-            w_new = np.clip(pa / np.maximum(cur_a + pa, 1e-5), 0.0, 1.0)[..., None]
-            sub_rgb[:] = sub_rgb * (1.0 - w_new) + c[None, None, :] * w_new
-            cur_a[:] = np.clip(cur_a + pa * (1.0 - cur_a * 0.65), 0.0, 1.0)
+            # Additive-friendly color accumulation within particle layer.
+            # pa <= denom and all terms >= 0, so w_new is already in [0,1].
+            denom = cur_a + pa
+            np.maximum(denom, 1e-5, out=denom)
+            w_new = (pa / denom)[..., None]
+            sub_rgb[:] += (c[None, None, :] - sub_rgb) * w_new
+            cur_a += pa * (1.0 - cur_a * 0.65)
+            np.minimum(cur_a, 1.0, out=cur_a)

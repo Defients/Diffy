@@ -42,6 +42,7 @@ DEFAULTS = {
         "opacity": 0.92,
         "trail": True,
         "window_size": 320,            # overlay box; must comfortably hold the body
+        "interpolate": True,           # lerp render pose between sim steps
         "trails": default_trails_config(),
     },
     "sim": {

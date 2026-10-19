@@ -19,6 +19,7 @@ every method is O(n_windows) with n_windows <= 24.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -62,8 +63,16 @@ class SpatialModel:
         self.focused = None
         self.obs_t = -1e9
 
-    def is_stale(self, t: float) -> bool:
+    def is_stale(self, t: float | None = None) -> bool:
+        """Stale if disabled or the last observation is older than
+        `stale_after`. `t` is in the same clock domain as the snapshot
+        stamps (perf_counter); defaults to time.perf_counter()."""
+        if t is None:
+            t = time.perf_counter()
         return (not self.enabled) or (t - self.obs_t > self.stale_after)
+
+    def fresh(self, t: float | None = None) -> bool:
+        return not self.is_stale(t)
 
     # ---------------------------------------------------------- queries
     def covered(self, x: float, y: float, margin: float = 0.0) -> bool:

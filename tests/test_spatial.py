@@ -6,6 +6,7 @@ SpatialObserver (with an injected enumerator — no real desktop needed).
 
 import os
 import sys
+import time
 import unittest
 
 import numpy as np
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from zwoop.sim.region import Rect, Region
 from zwoop.sim.spatial import SpatialModel, SpatialSnapshot
 from zwoop.sim.world import Sim
+from zwoop.sim.brain import Params, Percept, State
 
 
 WIN_A = Rect(200, 200, 700, 500)     # a 500x300 app window
@@ -172,13 +174,174 @@ class TestSimWiring(unittest.TestCase):
         sim = Sim(Region([Rect(0, 0, 800, 600)]), seed=1)
         sim.spatial.enabled = True
         sim.spatial.update(SpatialSnapshot(
-            t=sim.t, windows=(Rect(0, 0, 800, 600),)))
+            t=time.perf_counter(), windows=(Rect(0, 0, 800, 600),)))
         snap = sim.snapshot()
         assert "spatial" in snap
         assert snap["spatial"]["enabled"] is True
         assert snap["spatial"]["windows"] == 1
         assert snap["spatial"]["covered"] is True
         assert snap["spatial"]["stale"] is False
+
+
+# --------------------------------------------- M7: brain x space integration
+class _FixedRng:
+    """Minimal np-Generator stand-in for deterministic steer tests."""
+    def __init__(self, v=0.1):
+        self.v = v
+    def random(self, *a, **k):
+        return self.v
+    def uniform(self, a, b=None):
+        return a if b is None else (a + b) / 2
+    def choice(self, seq, p=None):
+        return seq[0]
+    def integers(self, n):
+        return 0
+
+
+class TestBrainSpatial(unittest.TestCase):
+    def make_sim(self, windows, seed=5, **params_kw):
+        p = Params(spatial_avoid=True, **params_kw)
+        sim = Sim(Region([Rect(0, 0, 1920, 1080)]), p, seed=seed)
+        sim.spatial.enabled = True
+        sim.spatial.update(SpatialSnapshot(
+            t=time.perf_counter(), windows=tuple(windows)))
+        return sim
+
+    def _count_covered_waypoints(self, windows, avoid, seed=5):
+        sim = self.make_sim(windows, seed=seed)
+        sim.p.spatial_avoid = avoid
+        covered = 0
+        for _ in range(40):
+            sim.brain.waypoint = None
+            sim.brain._new_waypoint(sim.body.center)
+            wp = sim.brain.waypoint
+            if windows[0].contains(wp[0], wp[1]):
+                covered += 1
+        return covered
+
+    def test_wander_waypoints_avoid_windows(self):
+        # window covers everything below y=300; free band is ~13% of region
+        win = Rect(0, 300, 1920, 1080)
+        with_avoid = self._count_covered_waypoints([win], True, seed=5)
+        without = self._count_covered_waypoints([win], False, seed=5)
+        # best-of-7 bias should cut window-covered waypoints dramatically
+        self.assertLess(with_avoid, without)
+        self.assertGreater(without, 10)      # sanity: baseline really roams in
+
+    def test_avoid_flag_disables_spatial_sampling(self):
+        sim = self.make_sim([Rect(0, 300, 1920, 1080)])
+        sim.p.spatial_avoid = False
+        calls = []
+        orig = sim.spatial.sample_waypoint
+        def spy(*a, **k):
+            calls.append(1)
+            return orig(*a, **k)
+        sim.spatial.sample_waypoint = spy
+        for _ in range(10):
+            sim.brain.waypoint = None
+            sim.brain._new_waypoint(sim.body.center)
+        self.assertEqual(calls, [])          # pure V1.2 region sampling
+
+    def test_stale_model_not_consulted(self):
+        sim = self.make_sim([Rect(0, 300, 1920, 1080)])
+        sim.spatial.obs_t = time.perf_counter() - 999
+        calls = []
+        orig = sim.spatial.sample_waypoint
+        def spy(*a, **k):
+            calls.append(1)
+            return orig(*a, **k)
+        sim.spatial.sample_waypoint = spy
+        for _ in range(10):
+            sim.brain.waypoint = None
+            sim.brain._new_waypoint(sim.body.center)
+        self.assertEqual(calls, [])
+
+    def test_rest_perches_on_window_top(self):
+        win = Rect(400, 400, 900, 800)
+        sim = self.make_sim([win])
+        # body at (960,540): perch = (860, win.top-34) — 200px away
+        sim.brain._enter(State.REST)
+        sim.brain.t_state = 0.05
+        sim.brain._steer(0.01, sim.body, Percept(), sim.body.center)
+        wp = sim.brain.waypoint
+        self.assertIsNotNone(wp)
+        self.assertAlmostEqual(wp[1], win.top - 34.0, places=1)
+        self.assertTrue(win.left <= wp[0] <= win.right)
+
+    def test_evade_target_pushed_off_window(self):
+        win = Rect(700, 200, 1200, 700)
+        sim = self.make_sim([win])
+        sim.brain._enter(State.EVADE)
+        sim.brain.t_state = 1.0
+        calls = []
+        orig = sim.spatial.nearest_free
+        def spy(x, y, radius=0.0):
+            calls.append((x, y))
+            return orig(x, y, radius)
+        sim.spatial.nearest_free = spy
+        perc = Percept(cursor_pos=np.array([960.0, 1000.0]),
+                       cursor_vel=np.zeros(2), cursor_speed=1200.0,
+                       dist_cursor=100.0)
+        out = sim.brain._steer(0.01, sim.body, perc, sim.body.center)
+        self.assertTrue(calls)                       # spatial consulted
+        # flee direction is away (+x perp, -y) and the corrected target is
+        # pushed out the window's top edge — drive heads up-and-away
+        self.assertLess(out.drive[1], -1.0)
+        self.assertGreater(out.drive[0], 0.0)
+
+    def test_curious_peek_uses_window_edge(self):
+        win = Rect(600, 200, 1100, 600)
+        sim = self.make_sim([win], shyness=0.9)
+        sim.brain._enter(State.CURIOUS)
+        sim.brain.t_state = 1.0
+        sim.brain.rng = _FixedRng(0.1)   # always takes the peek branch
+        fixed_edge = {"side": "left", "point": (560.0, 400.0), "rect": win}
+        calls = []
+        def spy(x, y, max_dist=300.0, out_offset=26.0):
+            calls.append((x, y))
+            return fixed_edge
+        sim.spatial.nearest_window_edge = spy
+        # cursor parked next to the window's left edge
+        perc = Percept(cursor_pos=np.array([560.0, 400.0]),
+                       cursor_vel=np.zeros(2), cursor_speed=60.0,
+                       dist_cursor=400.0)
+        pos = sim.body.center
+        out = sim.brain._steer(0.01, sim.body, perc, pos)
+        self.assertTrue(calls)
+        # drive should head for the peek anchor (560,400) — left and up
+        self.assertLess(out.drive[0], 0.0)
+        self.assertLess(out.drive[1], 0.0)
+
+    def test_curious_without_peek_uses_nearest_free(self):
+        # standoff target lands inside the window -> pushed out
+        win = Rect(800, 400, 1400, 900)
+        sim = self.make_sim([win], shyness=0.0)
+        sim.brain._enter(State.CURIOUS)
+        sim.brain.t_state = 1.0
+        sim.brain.rng = _FixedRng(0.99)  # never takes the peek branch
+        calls = []
+        orig = sim.spatial.nearest_free
+        def spy(x, y, radius=0.0):
+            calls.append((x, y))
+            return orig(x, y, radius)
+        sim.spatial.nearest_free = spy
+        # cursor to the right, creature to the left -> standoff inside win
+        perc = Percept(cursor_pos=np.array([600.0, 540.0]),
+                       cursor_vel=np.zeros(2), cursor_speed=60.0,
+                       dist_cursor=360.0)
+        sim.brain._steer(0.01, sim.body, perc, sim.body.center)
+        self.assertTrue(calls)
+
+    def test_disabled_spatial_keeps_v12_steering(self):
+        sim = Sim(Region([Rect(0, 0, 1920, 1080)]),
+                  Params(spatial_avoid=True), seed=5)
+        # sim.spatial stays disabled -> _sp() returns None -> pure V1.2
+        self.assertIsNone(sim.brain._sp())
+        sim.brain._enter(State.REST)
+        sim.brain.t_state = 0.05
+        pos = sim.body.center
+        sim.brain._steer(0.01, sim.body, Percept(), pos)
+        np.testing.assert_allclose(sim.brain.waypoint, pos)  # rest in place
 
 
 if __name__ == "__main__":

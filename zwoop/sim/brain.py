@@ -56,6 +56,9 @@ class Params:
     # V1.3: continuous behavioral context (energy/comfort/arousal/
     # engagement/habituation). False -> pure V1.2 decision math.
     adaptive: bool = True
+    # V1.3: desktop spatial awareness — when a fresh SpatialModel is
+    # attached, roam around app windows, peek from edges, perch to rest.
+    spatial_avoid: bool = True
 
 
 @dataclass
@@ -394,9 +397,23 @@ class Brain:
     def _new_waypoint(self, pos):
         near_r = self.rng.uniform(380, 1100) * (0.7 + self.p.activity) * \
             self.ctx.roam_scale()
-        self.waypoint = np.array(self.region.random_point(
-            self.rng, margin=130, near=pos, radius=near_r))
+        sp = self._sp()
+        if sp is not None and self.p.spatial_avoid:
+            # spatial roam: best-of-N sampling biased to uncovered desktop —
+            # soft avoidance (window flyovers still happen, they're just
+            # not chosen resting spots)
+            self.waypoint = np.array(sp.sample_waypoint(
+                self.rng, self.region, margin=130, near=pos,
+                radius=near_r, avoid=True))
+        else:
+            self.waypoint = np.array(self.region.random_point(
+                self.rng, margin=130, near=pos, radius=near_r))
         self.wp_deadline = self.t + self.rng.uniform(7, 13)
+
+    def _sp(self):
+        """Fresh spatial model or None — None means V1.2 behavior."""
+        s = self.spatial
+        return s if s is not None and s.fresh() else None
 
     # ---- steering ------------------------------------------------------
     def _steer(self, dt, body, perc, pos) -> Output:
@@ -420,6 +437,16 @@ class Brain:
             out.drive = st.arrive(pos, body.vel[0], self.waypoint,
                                   cruise=cruise_base,
                                   slow_radius=220, gain=4.2, max_accel=3200)
+            # spatial drift: while wandering, ease off deep window coverage
+            # so casual flight doesn't loiter on user content
+            sp = self._sp()
+            if sp is not None and self.p.spatial_avoid and \
+                    sp.covered(pos[0], pos[1], margin=-18):
+                fx, fy = sp.nearest_free(pos[0], pos[1], radius=70)
+                toward = np.array([fx - pos[0], fy - pos[1]])
+                n = np.linalg.norm(toward)
+                if n > 4:
+                    out.drive += toward / n * 900.0
 
         elif self.state == State.CURIOUS and perc.cursor_pos is not None:
             # standoff target: beside/behind cursor, biased by its motion,
@@ -433,6 +460,22 @@ class Brain:
             lead = perc.cursor_vel * 0.38 if perc.cursor_vel is not None else 0
             target = perc.cursor_pos + lead + \
                 to_c / d * p.preferred_distance + side * 55
+            # spatial curiosity: shy/uneasy Zwoop peeks from behind a
+            # window edge when one is handy; otherwise it simply avoids
+            # settling on top of user windows while inspecting the cursor.
+            sp = self._sp()
+            if sp is not None:
+                edge = None
+                if p.shyness > 0.35 or self.ctx.fear_factor() > 1.1:
+                    if self.rng.random() < (0.25 + p.shyness * 0.5):
+                        edge = sp.nearest_window_edge(
+                            perc.cursor_pos[0], perc.cursor_pos[1],
+                            max_dist=p.interest_radius * 0.7)
+                if edge is not None:
+                    target = np.array(edge["point"], dtype=float)
+                elif self.p.spatial_avoid:
+                    fx, fy = sp.nearest_free(target[0], target[1], radius=60)
+                    target = np.array([fx, fy], dtype=float)
             eagerness = 1.0 + p.curiosity * 0.9
             out.drive = st.arrive(pos, body.vel[0], target,
                                   cruise=340 * eagerness + perc.cursor_speed * 0.5,
@@ -447,6 +490,11 @@ class Brain:
             perp = np.array([-away[1], away[0]]) / d * self.orbit_side * 0.6
             target = pos + (away / d + perp) * 260
             target = np.array(self.region.project_inside(*target, 90))
+            # fleeing shouldn't land ON user windows — flee to open desktop
+            sp = self._sp()
+            if sp is not None and self.p.spatial_avoid:
+                fx, fy = sp.nearest_free(target[0], target[1], radius=80)
+                target = np.array([fx, fy], dtype=float)
             out.drive = st.arrive(pos, body.vel[0], target,
                                   cruise=760, slow_radius=400,
                                   gain=7.0, max_accel=6800)
@@ -480,7 +528,13 @@ class Brain:
 
         elif self.state == State.REST:
             if self.waypoint is None or self.t_state < 0.1:
-                self.waypoint = pos.copy()
+                # spatial perch: nap above a window's top edge (or the
+                # taskbar) when one is reachable — else settle in place.
+                sp = self._sp()
+                perch = sp.perch_point(pos[0], pos[1]) \
+                    if sp is not None else None
+                self.waypoint = np.array(perch, dtype=float) \
+                    if perch is not None else pos.copy()
             out.drive = st.arrive(pos, body.vel[0], self.waypoint,
                                   cruise=45, slow_radius=60,
                                   gain=2.4, max_accel=900)

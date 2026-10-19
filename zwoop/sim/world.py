@@ -108,7 +108,7 @@ class Sim:
             # creature's center + observed topology for diagnostics/M7+.
             "spatial": {
                 "enabled": self.spatial.enabled,
-                "stale": self.spatial.is_stale(self.t),
+                "stale": self.spatial.is_stale(),
                 "windows": len(self.spatial.windows),
                 "covered": self.spatial.covered(
                     self.body.center[0], self.body.center[1]),

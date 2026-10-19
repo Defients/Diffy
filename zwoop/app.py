@@ -124,7 +124,9 @@ class ZwoopApp:
             rest_after_idle=b["rest_after_idle"],
             maneuver_cooldown=b["maneuver_cooldown"],
             size_scale=self.cfg.get("creature.size", 1.0),
-            adaptive=bool(b.get("adaptive", True)))
+            adaptive=bool(b.get("adaptive", True)),
+            spatial_avoid=bool(
+                self.cfg.data.get("spatial", {}).get("avoid_windows", True)))
 
     def _build_region(self):
         pref = self.cfg.get("platform.monitor", "auto")

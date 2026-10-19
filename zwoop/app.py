@@ -22,7 +22,8 @@ from .sim.body import BodyParams
 from .sim.telemetry import FrameProfiler
 from .sim.world import Sim
 from .render.rasterizer import Rasterizer
-from .render.theme import normalize_hex_palette, set_custom_palette
+from .render.theme import (THEMES, normalize_hex_palette, random_palette,
+                           set_custom_palette)
 from .trails.engine import TrailEngine
 from .trails.presets import BUNDLED_PRESETS, PresetStore
 from .trails.schema import QUALITY_BUDGETS, QUALITY_LEVELS
@@ -67,9 +68,10 @@ CMD_TRAIL_INT = 720
 CMD_TRAIL_PRESET = 800
 CMD_SIZE = 900
 CMD_SIZE_SETTINGS = 910
+CMD_THEME_RANDOM = 960
 
 PERS_NAMES = ["chill", "playful", "hyper", "shy"]
-THEME_NAMES = ["cosmos", "orchid", "lagoon", "ember", "custom"]
+THEME_NAMES = list(THEMES)   # menu order = palette declaration order
 FPS_NAMES = [30, 60, 120]
 FX_NAMES = [0, 1, 2]
 INTENSITY_LEVELS = [("Low", 0.45), ("Medium", 0.85), ("High", 1.25)]
@@ -733,7 +735,9 @@ class ZwoopApp:
             ("Theme", [(n.capitalize(), CMD_THEME + i,
                         cfg.get("render.theme") == n) for i, n in
                        enumerate(THEME_NAMES)]
-                      + [SEP, ("Customize colors…", CMD_SIZE_SETTINGS, False)],
+                      + [SEP,
+                         ("Randomize colors", CMD_THEME_RANDOM, False),
+                         ("Customize colors…", CMD_SIZE_SETTINGS, False)],
              None),
             ("Frame rate", [(f"{f} fps", CMD_FPS + i,
                              self._fps_target == f) for i, f in
@@ -849,6 +853,21 @@ class ZwoopApp:
             self.sim.brain.ctx.enabled = p_new.adaptive
             cfg.save()
             log.info("personality=%s", name)
+        elif cid == CMD_THEME_RANDOM:
+            pal = random_palette()
+            set_custom_palette(pal)
+            cfg.set("render.custom_theme", pal)
+            cfg.set("render.theme", "custom")
+            self.raster.set_theme("custom")
+            if self.studio:
+                self.studio.theme_name = "custom"
+                self.studio.preview_creature.set_theme("custom")
+                self.studio.working_body["theme"] = "custom"
+                self.studio.committed_body["theme"] = "custom"
+                self.studio.working_body["palette"] = dict(pal)
+                self.studio.committed_body["palette"] = dict(pal)
+            cfg.save()
+            log.info("randomized custom palette: %s", pal)
         elif CMD_THEME <= cid < CMD_THEME + len(THEME_NAMES):
             name = THEME_NAMES[cid - CMD_THEME]
             cfg.set("render.theme", name)

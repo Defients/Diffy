@@ -10,6 +10,9 @@ consumer — the creature rasterizer and theme-synced trail layers alike —
 resolves colors through ``THEMES``, one registration repaints all of them.
 """
 
+import colorsys
+import random as _random
+
 THEME_KEYS = ("deep", "mid", "core", "rim", "spark")
 
 THEMES = {
@@ -41,9 +44,50 @@ THEMES = {
         "rim":     (1.00, 0.82, 0.65),
         "spark":   (0.40, 0.90, 1.00),
     },
-    "custom": {},  # populated at startup / by set_custom_palette
+    "solar": {    # amber sun-gold
+        "deep":    (0.50, 0.20, 0.02),
+        "mid":     (0.95, 0.55, 0.10),
+        "core":    (1.00, 0.85, 0.45),
+        "rim":     (1.00, 0.90, 0.60),
+        "spark":   (1.00, 0.95, 0.40),
+    },
+    "verdant": {  # lush green
+        "deep":    (0.04, 0.28, 0.10),
+        "mid":     (0.15, 0.72, 0.30),
+        "core":    (0.65, 1.00, 0.60),
+        "rim":     (0.55, 0.95, 0.70),
+        "spark":   (0.55, 1.00, 0.80),
+    },
+    "crimson": {  # deep red
+        "deep":    (0.38, 0.03, 0.08),
+        "mid":     (0.82, 0.10, 0.20),
+        "core":    (1.00, 0.55, 0.60),
+        "rim":     (1.00, 0.68, 0.70),
+        "spark":   (1.00, 0.75, 0.35),
+    },
+    "arctic": {   # ice blue -> white
+        "deep":    (0.05, 0.16, 0.45),
+        "mid":     (0.35, 0.65, 1.00),
+        "core":    (0.85, 0.97, 1.00),
+        "rim":     (0.80, 0.95, 1.00),
+        "spark":   (0.55, 0.90, 1.00),
+    },
+    "sakura": {   # cherry pink
+        "deep":    (0.48, 0.10, 0.28),
+        "mid":     (0.95, 0.40, 0.58),
+        "core":    (1.00, 0.80, 0.88),
+        "rim":     (1.00, 0.85, 0.92),
+        "spark":   (0.85, 0.65, 1.00),
+    },
+    "prism": {    # violet base, rainbow accents
+        "deep":    (0.15, 0.08, 0.42),
+        "mid":     (0.55, 0.25, 0.95),
+        "core":    (1.00, 0.85, 0.95),
+        "rim":     (1.00, 0.80, 0.50),
+        "spark":   (0.35, 1.00, 0.75),
+    },
 }
-THEMES["custom"] = dict(THEMES["cosmos"])
+THEMES["custom"] = dict(THEMES["cosmos"])   # runtime slot, registered last
 
 
 def hex_to_rgb01(s) -> tuple[float, float, float]:
@@ -98,3 +142,28 @@ def set_custom_palette(pal) -> dict:
         resolved[k] = tuple(max(0.0, min(1.0, float(c))) for c in t)
     THEMES["custom"] = resolved
     return resolved
+
+
+def random_palette(rng=None) -> dict[str, str]:
+    """Roll a coherent custom palette as {role: '#RRGGBB'}.
+
+    All roles share one hue family with a small inter-role drift — deep is
+    dark/saturated, mid brighter, core/rim pale-luminous — while spark jumps
+    to a near-complementary accent. Structured like the bundled themes, so
+    results read as *a* palette instead of five unrelated colors."""
+    r = rng or _random
+    h = r.random()
+    tilt = r.uniform(-0.06, 0.06)
+
+    def _l(hh, ll, ss):
+        return rgb01_to_hex(colorsys.hls_to_rgb(
+            hh % 1.0, min(max(ll, 0.0), 1.0), min(max(ss, 0.0), 1.0)))
+
+    return {
+        "deep":  _l(h,            r.uniform(0.18, 0.30), r.uniform(0.70, 0.90)),
+        "mid":   _l(h + tilt,     r.uniform(0.45, 0.60), r.uniform(0.75, 0.95)),
+        "core":  _l(h + 2 * tilt, r.uniform(0.80, 0.92), r.uniform(0.35, 0.60)),
+        "rim":   _l(h + 3 * tilt, r.uniform(0.80, 0.90), r.uniform(0.30, 0.50)),
+        "spark": _l(h + r.uniform(0.35, 0.55),
+                    r.uniform(0.65, 0.80), r.uniform(0.75, 1.00)),
+    }

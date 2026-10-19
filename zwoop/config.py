@@ -41,7 +41,7 @@ DEFAULTS = {
     "render": {
         "fps": 60,                     # 30 | 60 | 120
         "effects_level": 2,            # 0 flat, 1 +gradient/rim, 2 +inner glow/trail
-        "theme": "cosmos",             # cosmos | orchid | lagoon | ember | custom
+        "theme": "cosmos",             # key into render.theme.THEMES
         "custom_theme": {              # used when theme == "custom"
             "deep": "#4C149E", "mid": "#9E2EF2", "core": "#ED8CFF",
             "rim": "#B8CCFF", "spark": "#4CF2FF",

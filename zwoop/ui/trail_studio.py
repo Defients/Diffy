@@ -29,7 +29,7 @@ import numpy as np
 from ..icons import icon_path
 from ..render.rasterizer import Rasterizer
 from ..render.theme import (THEME_KEYS, THEMES, normalize_hex_palette,
-                            rgb01_to_hex, set_custom_palette)
+                            random_palette, rgb01_to_hex, set_custom_palette)
 from ..trails.engine import TrailEngine
 from ..trails.presets import BUNDLED_PRESETS, PresetStore
 from ..trails.randomizer import LOCK_KEYS, RANDOMIZER_MODES, TrailRandomizer
@@ -636,16 +636,19 @@ class TrailStudio:
         self.preview_creature.set_theme(name)
         self._body_changed()
 
-    def _set_palette(self, pal: dict) -> None:
-        """Replace the custom palette (normalized), preview + flag dirty."""
+    def _apply_custom_palette(self, pal: dict) -> None:
+        """One undo step: write the normalized palette AND switch the
+        working theme to 'custom' so the edit is immediately visible."""
         norm = normalize_hex_palette(pal)
-        if norm == self.working_body.get("palette"):
+        if norm == self.working_body.get("palette") and \
+                self.working_body.get("theme") == "custom":
             return
         self._record_undo()   # discrete action — one undo step per pick
         self.working_body["palette"] = norm
-        if self.working_body.get("theme") == "custom":
-            set_custom_palette(norm)
-            self.preview_creature.set_theme("custom")
+        self.working_body["theme"] = "custom"
+        self.theme_name = "custom"
+        set_custom_palette(norm)
+        self.preview_creature.set_theme("custom")
         self._body_changed()
 
     def set_palette_color(self, role: str, hexstr: str) -> None:
@@ -653,14 +656,18 @@ class TrailStudio:
             return
         pal = dict(self.working_body.get("palette") or {})
         pal[role] = hexstr
-        self._set_palette(pal)
+        self._apply_custom_palette(pal)
 
     def seed_palette_from_theme(self, name: str) -> None:
         """Copy a bundled theme's colors into the custom palette."""
         if name not in THEMES or name == "custom":
             return
-        self._set_palette({k: rgb01_to_hex(THEMES[name][k])
-                           for k in THEME_KEYS})
+        self._apply_custom_palette({k: rgb01_to_hex(THEMES[name][k])
+                                    for k in THEME_KEYS})
+
+    def randomize_body_colors(self) -> None:
+        """Roll a coherent random palette and switch to custom."""
+        self._apply_custom_palette(random_palette())
 
     def pick_palette_color(self, role: str) -> None:
         cur = (self.working_body.get("palette") or {}).get(role, "#FFFFFF")
@@ -729,6 +736,14 @@ class TrailStudio:
     def _on_body_theme_changed(self, *_args) -> None:
         if not self._body_syncing:
             self.set_body_theme(self.var_body_theme.get())
+
+    def _on_seed_theme_changed(self, *_args) -> None:
+        # Clear the combo after seeding so picking the same theme again
+        # still fires a selection event.
+        if not self._body_syncing:
+            name = self.var_seed_theme.get()
+            self.var_seed_theme.set("")
+            self.seed_palette_from_theme(name)
 
     def _on_body_opacity_slider(self, *_args) -> None:
         if not self._body_syncing:
@@ -1562,8 +1577,7 @@ class TrailStudio:
             value=str(self.working_body["theme"]))
         cb_theme = ttk.Combobox(
             f, textvariable=self.var_body_theme, state="readonly",
-            values=["cosmos", "orchid", "lagoon", "ember", "custom"],
-            width=16)
+            values=list(THEMES), width=16)
         cb_theme.grid(row=7, column=1, sticky="w", pady=5)
         cb_theme.bind("<<ComboboxSelected>>", self._on_body_theme_changed)
 
@@ -1606,14 +1620,16 @@ class TrailStudio:
         tk.Label(f, text="Load palette from:", bg=C_PANEL, fg=C_MUTED,
                  font=("Segoe UI", 8), anchor="w").grid(
             row=seed_row, column=0, sticky="w", pady=(8, 0))
-        seeds = tk.Frame(f, bg=C_PANEL)
-        seeds.grid(row=seed_row, column=1, columnspan=3, sticky="w",
-                   pady=(8, 0))
-        for name in ("cosmos", "orchid", "lagoon", "ember"):
-            ttk.Button(
-                seeds, text=name,
-                command=lambda n=name: self.seed_palette_from_theme(n),
-            ).pack(side="left", padx=(0, 6))
+        self.var_seed_theme = tk.StringVar(value="")
+        cb_seed = ttk.Combobox(
+            f, textvariable=self.var_seed_theme, state="readonly",
+            values=[n for n in THEMES if n != "custom"], width=12)
+        cb_seed.grid(row=seed_row, column=1, sticky="w", pady=(8, 0))
+        cb_seed.bind("<<ComboboxSelected>>", self._on_seed_theme_changed)
+        ttk.Button(
+            f, text="Randomize colors",
+            command=self.randomize_body_colors,
+        ).grid(row=seed_row, column=2, sticky="w", pady=(8, 0))
 
         tk.Label(
             f,

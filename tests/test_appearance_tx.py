@@ -15,11 +15,13 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 
 from zwoop.app import ZwoopApp
 from zwoop.config import Config
 from zwoop.render.rasterizer import Rasterizer
+from zwoop.render.theme import normalize_hex_palette, random_palette
 from zwoop.sim.brain import Params
 from zwoop.sim.region import Rect, Region
 from zwoop.sim.world import Sim
@@ -75,6 +77,72 @@ class TestLiveThemeTracking(unittest.TestCase):
             app._on_body_apply({"theme": "lagoon"})
             app._on_body_apply({"size": 1.2, "opacity": 0.9})
             self.assertEqual(app.raster.theme_name, "lagoon")
+
+
+class TestCustomPalette(unittest.TestCase):
+    """Custom color identity: runtime THEMES['custom'] slot, random
+    palettes, and the Studio palette transaction."""
+
+    def _studio(self, tmp: str):
+        applied_body: list[dict] = []
+        s = TrailStudio(
+            default_trails_config(),
+            preset_store=PresetStore(user_dir=tmp),
+            on_apply=lambda c, p: None,
+            body_state={"size": 1.0, "match_trails": True,
+                        "theme": "cosmos", "opacity": 0.92,
+                        "palette": normalize_hex_palette(None)},
+            on_body_apply=lambda b: applied_body.append(dict(b)),
+        )
+        return s, applied_body
+
+    def test_random_palette_is_structured_and_deterministic(self):
+        import random
+        from zwoop.render.theme import THEME_KEYS, hex_to_rgb01, THEMES
+        p1 = random_palette(random.Random(7))
+        p2 = random_palette(random.Random(7))
+        self.assertEqual(p1, p2)                       # seeded -> repeatable
+        self.assertEqual(set(p1), set(THEME_KEYS))     # all five roles
+        for hx in p1.values():
+            r, g, b = hex_to_rgb01(hx)
+            self.assertTrue(0.0 <= r <= 1.0)
+        # deep is always the darkest role, core/rim the lightest —
+        # structure mirrors the bundled themes.
+        lum = {k: sum(hex_to_rgb01(v)) for k, v in p1.items()}
+        self.assertLess(lum["deep"], lum["mid"])
+        self.assertGreater(lum["core"], lum["mid"])
+        self.assertGreater(lum["rim"], lum["mid"])
+
+    def test_randomize_switches_to_custom_and_undoes(self):
+        import random as _r
+        from zwoop.render.theme import THEMES
+        with tempfile.TemporaryDirectory() as tmp:
+            s, ap = self._studio(tmp)
+            with unittest.mock.patch(
+                    "zwoop.ui.trail_studio.random_palette",
+                    wraps=lambda: random_palette(_r.Random(3))):
+                s.randomize_body_colors()
+            self.assertEqual(s.working_body["theme"], "custom")
+            self.assertEqual(s.preview_creature.theme_name, "custom")
+            self.assertEqual(ap[-1]["theme"], "custom")
+            self.assertTrue(s.unsaved_changes)
+            s.undo()
+            self.assertEqual(s.working_body["theme"], "cosmos")
+            self.assertEqual(ap[-1]["theme"], "cosmos")
+
+    def test_app_apply_and_commit_custom_palette(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _bare_app(tmp, theme="cosmos")
+            pal = {"deep": "#102030", "mid": "#204060",
+                   "core": "#80C0FF", "rim": "#C0E0FF", "spark": "#FFE080"}
+            app._on_body_apply({"theme": "custom", "palette": pal})
+            self.assertEqual(app.raster.theme_name, "custom")
+            self.assertAlmostEqual(app.raster.c_deep[0], 0x10 / 255, places=4)
+            app._on_body_commit({"theme": "custom", "palette": pal,
+                                 "size": 1.0, "opacity": 0.9,
+                                 "match_trails": True})
+            self.assertEqual(app.cfg.get("render.theme"), "custom")
+            self.assertEqual(app.cfg.get("render.custom_theme"), pal)
 
 
 class TestUnifiedUndoRedo(unittest.TestCase):

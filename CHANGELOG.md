@@ -2,6 +2,59 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [1.3.0] — Living Context (Behavioral Intelligence V2 + Spatial Awareness)
+
+*Zwoop feels more alive because its behavior has context, not merely
+because it has more animations.*
+
+### Added
+- **Continuous behavioral context** (`sim/context.py`): arousal, comfort,
+  engagement, energy, and stimulus habituation with bounded event memory.
+  The context *modulates* the existing state machine — curiosity pull,
+  startle/evade sensitivity, energy-gated performances, rest — and is
+  fully neutral when `behavior.adaptive` is off (pure V1.2 decisions).
+- **Desktop spatial awareness** (`platform_win/spatial.py` +
+  `sim/spatial.py`): read-only window-geometry observation at ~2 Hz
+  (window rects, per-monitor work areas, taskbar, focused window).
+  Bounded to the topmost 24 windows; cloaked/minimized/own windows
+  filtered. **Privacy:** geometry only — no titles, text, pixels, input
+  hooks, or elevation.
+- **Spatial intent**: waypoints prefer uncovered desktop, shy Zwoop
+  peeks from behind window edges, evades flee to open space, and rest
+  perches above a window's or the taskbar's top edge. Disabled or stale
+  observation == V1.2 steering.
+- **Context-linked trails** (`trails/reactive.py`): four new response
+  links — `arousal_to_glow`, `energy_to_dim`, `engagement_to_swell`,
+  `habituation_to_fade` — folded into the bounded modulation targets.
+- **Controls**: tray "Senses" submenu (adaptive behavior / desktop
+  awareness / avoid windows — live + persisted); Trail Studio
+  Simple/Expert modes (`studio.expert_mode`, persisted); "Motion
+  Composer" sliders on the Studio Basic tab; new bundled preset
+  **Vital Pulse** (26 presets) tuned for the context links.
+
+### Fixed
+- Preset store: path-traversal and payload-abuse hardening (strict IDs,
+  realpath containment, bounded JSON, symlink skips).
+- Appearance transaction: Apply/Revert now correct when the preview
+  theme differs from the saved one; body appearance participates in the
+  same unified undo/redo history as trail edits.
+- Telemetry: dashboard FPS is real frame-rate, not `1000/busy_ms`.
+- Viewport: asymmetric grow/shrink cooldowns; GDI alloc failures keep
+  the old surface instead of wedging the overlay.
+- `behavior_modifiers` user overrides now actually merge over preset
+  behavior (was dead code) without flattening preset custom values.
+
+### Compatibility
+- V1.2 `config.json` files load unchanged — new `spatial`/`studio`
+  sections materialize via deep-merge; version stamps `1.3.0`.
+- All personality presets honored; exactly one creature; click-through
+  overlays unchanged; Windows 10/11 (Win10 1607+ API floor).
+
+### Validation
+- 189 automated tests pass (1 skipped — symlink privilege); see
+  `docs/V1_3_RELEASE.md` for the full evidence matrix, benchmark
+  numbers, and soak results.
+
 ## [1.2.0] — Live Body Size + Render Velocity
 
 ### Added

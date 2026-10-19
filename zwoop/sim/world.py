@@ -16,6 +16,7 @@ from .body import SoftBody, BodyParams
 from .brain import Brain, Params, Percept, State
 from .region import Region
 from .perception import CursorTracker
+from .spatial import SpatialModel
 
 
 class Sim:
@@ -36,6 +37,10 @@ class Sim:
         if self.p.size_scale != 1.0:
             self.body.set_scale(self.p.size_scale, instant=True)
         self.brain = Brain(region, self.p, rng=self.rng)
+        # V1.3 spatial awareness: platform-free model fed by the app's
+        # Win32 observer. The brain shares it for spatial intent (M7).
+        self.spatial = SpatialModel(enabled=False)
+        self.brain.spatial = self.spatial
         self.tracker = CursorTracker()
         self.cursor_ok = True
         self.last_percept = Percept()
@@ -99,4 +104,13 @@ class Sim:
             # V1.3: continuous behavioral context for trails reactivity and
             # diagnostics — {} when the adaptive layer is disabled.
             "behavior": self.brain.ctx.as_dict(),
+            # V1.3: desktop spatial awareness — window coverage at the
+            # creature's center + observed topology for diagnostics/M7+.
+            "spatial": {
+                "enabled": self.spatial.enabled,
+                "stale": self.spatial.is_stale(self.t),
+                "windows": len(self.spatial.windows),
+                "covered": self.spatial.covered(
+                    self.body.center[0], self.body.center[1]),
+            },
         }

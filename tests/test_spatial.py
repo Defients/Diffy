@@ -1,0 +1,185 @@
+"""M6: Desktop Spatial Awareness.
+
+Pure-geometry tests for SpatialModel + cadence/cap tests for the Win32
+SpatialObserver (with an injected enumerator — no real desktop needed).
+"""
+
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from zwoop.sim.region import Rect, Region
+from zwoop.sim.spatial import SpatialModel, SpatialSnapshot
+from zwoop.sim.world import Sim
+
+
+WIN_A = Rect(200, 200, 700, 500)     # a 500x300 app window
+WIN_B = Rect(1200, 100, 1600, 600)   # a 400x500 app window
+TASKBAR = Rect(0, 1040, 1920, 1080)
+
+
+def make_model(windows=(WIN_A, WIN_B), taskbar=TASKBAR, t=100.0):
+    m = SpatialModel(enabled=True)
+    m.update(SpatialSnapshot(t=t, windows=tuple(windows),
+                             work_areas=(Rect(0, 0, 1920, 1040),),
+                             taskbar=taskbar,
+                             focused=None))
+    return m
+
+
+class TestSpatialModel(unittest.TestCase):
+    def test_covered(self):
+        m = make_model()
+        assert m.covered(400, 300)           # inside WIN_A
+        assert m.covered(1400, 200)          # inside WIN_B
+        assert not m.covered(50, 50)         # free desktop
+        assert not m.covered(400, 700)       # below window, free
+
+    def test_coverage_around(self):
+        m = make_model()
+        assert m.coverage_around(450, 350, 50) == 1.0    # deep inside WIN_A
+        assert m.coverage_around(50, 50, 50) == 0.0      # open desktop
+        # straddling the left edge of WIN_A: center/E inside, W outside
+        frac = m.coverage_around(200, 350, 60)
+        assert 0.0 < frac < 1.0
+
+    def test_nearest_free_pushes_out(self):
+        m = make_model()
+        x, y = m.nearest_free(400, 300, radius=40)
+        assert not m.covered(x, y)
+        # should exit via the cheapest edge (top: y=300 is 100 from top=200,
+        # left: 200 from left=200, bottom: 200 from bottom=500)
+        assert y < 200
+        # already-free points pass through untouched
+        assert m.nearest_free(50, 50) == (50, 50)
+
+    def test_sample_waypoint_avoids_windows(self):
+        rng = np.random.default_rng(7)
+        m = make_model()
+        region = Region([Rect(0, 0, 1920, 1040)])
+        hits_covered = 0
+        for _ in range(30):
+            p = m.sample_waypoint(rng, region, margin=80,
+                                  near=(960, 500), radius=900,
+                                  avoid=True)
+            if m.covered(p[0], p[1]):
+                hits_covered += 1
+        # best-of-7 sampling should almost always find an uncovered point
+        assert hits_covered <= 3
+        # with avoid=False it's plain region sampling
+        rng2 = np.random.default_rng(7)
+        pts = [m.sample_waypoint(rng2, region, margin=80, near=(960, 500),
+                                 radius=900, avoid=False) for _ in range(5)]
+        assert all(region.contains(p[0], p[1], 40) for p in pts)
+
+    def test_nearest_window_edge(self):
+        m = make_model()
+        e = m.nearest_window_edge(180, 350, max_dist=300)
+        assert e is not None
+        assert e["side"] == "left"
+        px, py = e["point"]
+        assert px < WIN_A.left            # anchored just OUTSIDE the window
+        # too far -> None (candidate is ~6px out, so nothing within 3px)
+        assert m.nearest_window_edge(180, 350, max_dist=3) is None
+
+    def test_perch_point(self):
+        m = make_model()
+        p = m.perch_point(450, 100, max_dist=600)
+        assert p is not None
+        # nearest perch = above WIN_A's top edge (dist ~66) vs taskbar (~906)
+        assert abs(p[1] - (WIN_A.top - 34.0)) < 1.0
+        assert WIN_A.left <= p[0] <= WIN_A.right
+        # no windows -> taskbar top edge becomes the perch
+        m2 = make_model(windows=())
+        p2 = m2.perch_point(960, 500)
+        assert p2 is not None
+        assert abs(p2[1] - (TASKBAR.top - 34.0)) < 1.0
+        # nothing reachable -> None
+        m3 = make_model(windows=(), taskbar=None)
+        assert m3.perch_point(960, 500) is None
+
+    def test_staleness(self):
+        m = make_model(t=100.0)
+        assert not m.is_stale(101.0)
+        assert m.is_stale(105.0)          # > stale_after (3s)
+        m2 = SpatialModel(enabled=False)
+        assert m2.is_stale(0.0)           # disabled reads as stale
+
+    def test_disabled_model_is_inert(self):
+        m = SpatialModel(enabled=False)
+        assert m.covered(0, 0) is False
+        assert m.coverage_around(0, 0, 10) == 0.0
+        assert m.nearest_free(1, 2) == (1, 2)
+        assert m.perch_point(0, 0) is None
+
+
+# ----------------------------------------------------------- Win32 observer
+from zwoop.platform_win.spatial import SpatialObserver
+
+
+class TestSpatialObserver(unittest.TestCase):
+    def test_cadence_gate(self):
+        obs = SpatialObserver(enabled=True, interval=0.5)
+        obs._enum_fn = lambda: [WIN_A]
+        s1 = obs.poll(now=1000.0)
+        assert s1 is not None and s1.windows == (WIN_A,)
+        assert obs.poll(now=1000.2) is None        # inside cadence
+        obs._enum_fn = lambda: [WIN_A, WIN_B]
+        s2 = obs.poll(now=1001.0)
+        assert s2 is not None and s2.windows == (WIN_A, WIN_B)
+
+    def test_disabled_polls_nothing(self):
+        obs = SpatialObserver(enabled=False, interval=0.2)
+        called = []
+        obs._enum_fn = lambda: called.append(1) or []
+        assert obs.poll(now=1.0) is None
+        assert obs.poll(now=10.0) is None
+        assert called == []
+
+    def test_observer_failure_is_isolated(self):
+        obs = SpatialObserver(enabled=True, interval=0.2)
+        def boom():
+            raise RuntimeError("enum blew up")
+        obs._enum_fn = boom
+        # poll()'s outer try must absorb a bad enumerator
+        snap = obs.poll(now=5.0)
+        assert snap is None or snap.windows == ()
+
+    def test_model_update_from_snapshot(self):
+        obs = SpatialObserver(enabled=True, interval=0.2)
+        obs._enum_fn = lambda: [WIN_A, WIN_B]
+        model = SpatialModel(enabled=True)
+        snap = obs.poll(now=42.0)
+        model.update(snap)
+        assert model.windows == (WIN_A, WIN_B)
+        assert model.obs_t == 42.0
+        assert model.covered(400, 300)
+
+
+# --------------------------------------------------------------- Sim wiring
+class TestSimWiring(unittest.TestCase):
+    def test_sim_has_spatial_model_shared_with_brain(self):
+        sim = Sim(Region([Rect(0, 0, 800, 600)]), seed=1)
+        assert sim.spatial is not None
+        assert sim.brain.spatial is sim.spatial
+        assert sim.spatial.enabled is False   # off until the app enables it
+
+    def test_snapshot_exposes_spatial(self):
+        sim = Sim(Region([Rect(0, 0, 800, 600)]), seed=1)
+        sim.spatial.enabled = True
+        sim.spatial.update(SpatialSnapshot(
+            t=sim.t, windows=(Rect(0, 0, 800, 600),)))
+        snap = sim.snapshot()
+        assert "spatial" in snap
+        assert snap["spatial"]["enabled"] is True
+        assert snap["spatial"]["windows"] == 1
+        assert snap["spatial"]["covered"] is True
+        assert snap["spatial"]["stale"] is False
+
+
+if __name__ == "__main__":
+    unittest.main()

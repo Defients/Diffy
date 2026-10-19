@@ -28,6 +28,7 @@ from .trails.schema import QUALITY_BUDGETS, QUALITY_LEVELS
 from .ui.trail_studio import TrailStudio
 from .platform_win.defs import set_dpi_awareness
 from .platform_win.monitors import build_region, Awareness, enum_monitors
+from .platform_win.spatial import SpatialObserver
 from .platform_win.overlay import (
     OverlayWindow,
     TrailOverlayWindow,
@@ -94,6 +95,7 @@ class ZwoopApp:
         self.studio = None
         self.tray = None
         self.awareness = None
+        self.spatial = None                 # Win32 observer (V1.3)
         self._prev_snap = None
         self._acc = 0.0
         self._last_frame_t = None
@@ -190,6 +192,16 @@ class ZwoopApp:
         )
         self.awareness = Awareness(
             enabled=bool(self.cfg.get("platform.hide_on_fullscreen", True)))
+        # V1.3 spatial awareness: read-only geometry observer feeding the
+        # pure sim-side SpatialModel (no titles/text/pixels — rects only).
+        spatial_cfg = self.cfg.data.get("spatial", {})
+        self.spatial = SpatialObserver(
+            enabled=bool(spatial_cfg.get("enabled", True)),
+            interval=float(spatial_cfg.get("poll_interval", 0.5)),
+            own_hwnds=(self.overlay.hwnd, self.trail_overlay.hwnd),
+            monitor_rects=tuple(self.region.rects))
+        self.sim.spatial.enabled = bool(spatial_cfg.get("enabled", True))
+        self._spatial_avoid = bool(spatial_cfg.get("avoid_windows", True))
         if self.use_tray:
             self.tray = TrayIcon(
                 "Zwoop",
@@ -387,6 +399,8 @@ class ZwoopApp:
                         self.sim.region = self.region
                         self.sim.brain.region = self.region
                         self.sim.brain.waypoint = None
+                        if self.spatial is not None:
+                            self.spatial._monitor_rects = tuple(self.region.rects)
                         if self.trail_engine:
                             self.trail_engine.notify_discontinuity()
 
@@ -408,6 +422,12 @@ class ZwoopApp:
                     self.sim.last_percept.cursor_sudden = True   # click = jab
                     self.sim.last_percept.user_clicked = True    # poke event
                 self._click_prev = down
+
+                # V1.3: cadence-gated desktop observation -> spatial model
+                if self.spatial is not None:
+                    snap_sp = self.spatial.poll(now)
+                    if snap_sp is not None:
+                        self.sim.spatial.update(snap_sp)
 
                 self._acc += dt_frame
                 n_steps = 0

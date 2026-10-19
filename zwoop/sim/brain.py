@@ -114,6 +114,11 @@ class Brain:
         self.ctx = BehavioralContext(enabled=bool(getattr(params, "adaptive", True)))
         self._was_near = False           # approach rising-edge detector
         self._cursor_angle = None        # circle detector (rad)
+        # V1.3: desktop spatial model — assigned by Sim (or a test) after
+        # construction. Disabled/empty model => pure V1.2 spatial-agnostic
+        # behavior; M7 consults it for waypoint sampling and perch/peek.
+        from .spatial import SpatialModel
+        self.spatial = SpatialModel(enabled=False)
 
     # ================= transitions =====================================
     def _enter(self, s: State, **kw):

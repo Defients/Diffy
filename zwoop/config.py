@@ -56,6 +56,11 @@ DEFAULTS = {
         "hide_on_fullscreen": True,
         "start_minimized_log": False,
     },
+    "spatial": {
+        "enabled": True,               # V1.3 desktop awareness (geometry only)
+        "poll_interval": 0.5,          # s between window observations
+        "avoid_windows": True,         # prefer uncovered desktop for roaming
+    },
     "autostart": False,                # launch on login — strictly opt-in
     "debug": False,
 }

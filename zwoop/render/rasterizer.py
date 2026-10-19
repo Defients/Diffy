@@ -82,7 +82,12 @@ class Rasterizer:
         return True
 
     def set_theme(self, name):
-        th = THEMES.get(name, THEMES["cosmos"])
+        if name not in THEMES:
+            name = "cosmos"
+        # Track the resolved name so callers can compare against the LIVE
+        # theme (not saved config) — required for correct preview/revert.
+        self.theme_name = name
+        th = THEMES[name]
         self.c_deep = np.array(th["deep"], np.float32)
         self.c_mid = np.array(th["mid"], np.float32)
         self.c_core = np.array(th["core"], np.float32)

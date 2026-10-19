@@ -19,6 +19,7 @@ import copy
 import logging
 import math
 import os
+import time
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from typing import Any, Callable
@@ -321,9 +322,12 @@ class TrailStudio:
         self.clipboard_layer: dict[str, Any] | None = None
         self.unsaved_changes: bool = False
 
-        # Session Undo / Redo stacks
-        self.undo_stack: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        self.redo_stack: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        # Session Undo / Redo stacks — unified snapshots of the FULL editor
+        # transaction state (trails config, preset, appearance/body) so a
+        # single undo restores the whole editing surface consistently.
+        self.undo_stack: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        self.redo_stack: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        self._last_body_undo_ts = 0.0
         self.randomizer = TrailRandomizer()
 
         # Dedicated preview engine & creature rasterizer
@@ -377,10 +381,17 @@ class TrailStudio:
         return layers[self.selected_layer_idx]
 
     def _record_undo(self) -> None:
-        self.undo_stack.append((copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset)))
+        self.undo_stack.append((
+            copy.deepcopy(self.working_cfg),
+            copy.deepcopy(self.working_preset),
+            copy.deepcopy(self.working_body),
+        ))
         if len(self.undo_stack) > 40:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
+        # Any non-body edit ends the body-gesture coalescing window so the
+        # next body change starts a fresh undo step.
+        self._last_body_undo_ts = 0.0
 
     def _mark_modified(self, sync_desktop: bool = True) -> None:
         self.unsaved_changes = True
@@ -420,28 +431,43 @@ class TrailStudio:
             snap = generate_demo_snapshot(self.preview_path, self.preview_t, w=w, h=h, body_radius=17.0)
             self.preview_engine.step(dt * self.preview_speed, snap)
 
+    def _restore_snapshot(self, snap: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
+        self.working_cfg, self.working_preset, self.working_body = (
+            copy.deepcopy(snap[0]), copy.deepcopy(snap[1]), copy.deepcopy(snap[2]))
+        self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
+        self.preview_engine.load_preset(
+            copy.deepcopy(self.working_preset), clear_existing=False)
+        self.theme_name = self.working_body.get("theme", self.theme_name)
+        self.preview_creature.set_theme(self.theme_name)
+        self.unsaved_changes = (
+            self.working_cfg != self.committed_cfg
+            or self.working_preset != self.committed_preset
+            or self.working_body != self.committed_body)
+        self._preview_dirty = True
+        if self.live_desktop_apply:
+            self.on_apply(copy.deepcopy(self.working_cfg),
+                          copy.deepcopy(self.working_preset))
+            self.on_body_apply(copy.deepcopy(self.working_body))
+        self._sync_all_widgets()
+
     def undo(self) -> bool:
         if not self.undo_stack:
             return False
-        self.redo_stack.append((copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset)))
-        self.working_cfg, self.working_preset = self.undo_stack.pop()
-        self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
-        self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=False)
-        if self.live_desktop_apply:
-            self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
-        self._sync_all_widgets()
+        self.redo_stack.append((
+            copy.deepcopy(self.working_cfg),
+            copy.deepcopy(self.working_preset),
+            copy.deepcopy(self.working_body)))
+        self._restore_snapshot(self.undo_stack.pop())
         return True
 
     def redo(self) -> bool:
         if not self.redo_stack:
             return False
-        self.undo_stack.append((copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset)))
-        self.working_cfg, self.working_preset = self.redo_stack.pop()
-        self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
-        self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=False)
-        if self.live_desktop_apply:
-            self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
-        self._sync_all_widgets()
+        self.undo_stack.append((
+            copy.deepcopy(self.working_cfg),
+            copy.deepcopy(self.working_preset),
+            copy.deepcopy(self.working_body)))
+        self._restore_snapshot(self.redo_stack.pop())
         return True
 
     def apply_changes(self) -> None:
@@ -450,6 +476,7 @@ class TrailStudio:
         self.committed_preset = copy.deepcopy(self.working_preset)
         self.committed_body = copy.deepcopy(self.working_body)
         self.unsaved_changes = False
+        self._last_body_undo_ts = 0.0   # commit is a gesture boundary
         self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self.on_body_commit(copy.deepcopy(self.committed_body))
         self._refresh_status_bar()
@@ -529,6 +556,19 @@ class TrailStudio:
                     ("Large", 1.5), ("Giant", 2.0))
     BODY_SLIDER_MIN, BODY_SLIDER_MAX = 0.5, 2.0
 
+    def _record_body_undo(self) -> None:
+        """Snapshot editor state BEFORE a body mutation.
+
+        Slider drags fire continuously — coalesce bursts into a single undo
+        step so one drag = one undo. Discrete changes made more than 0.6s
+        apart still get separate steps. MUST be called before working_body
+        is mutated so the snapshot captures the pre-edit state.
+        """
+        now = time.monotonic()
+        if now - self._last_body_undo_ts > 0.6:
+            self._record_undo()
+            self._last_body_undo_ts = now
+
     def _body_changed(self, sync_desktop: bool = True) -> None:
         """A working_body field changed: preview live, flag unsaved state."""
         self.unsaved_changes = True
@@ -543,6 +583,7 @@ class TrailStudio:
         s = float(np.clip(scale, self.BODY_SLIDER_MIN, self.BODY_SLIDER_MAX))
         if self._body_syncing or abs(s - float(self.working_body["size"])) < 1e-4:
             return
+        self._record_body_undo()
         self.working_body["size"] = s
         self._body_changed(sync_desktop=preview)
 
@@ -553,17 +594,27 @@ class TrailStudio:
                 return
 
     def set_match_trails(self, on: bool) -> None:
+        if bool(self.working_body["match_trails"]) == bool(on):
+            return
+        self._record_body_undo()
         self.working_body["match_trails"] = bool(on)
         self._body_changed()
 
     def set_body_theme(self, name: str) -> None:
+        if name == self.working_body.get("theme"):
+            return
+        self._record_body_undo()
         self.working_body["theme"] = name
         self.theme_name = name
         self.preview_creature.set_theme(name)
         self._body_changed()
 
     def set_body_opacity(self, opacity: float) -> None:
-        self.working_body["opacity"] = float(np.clip(opacity, 0.25, 1.0))
+        o = float(np.clip(opacity, 0.25, 1.0))
+        if abs(o - float(self.working_body["opacity"])) < 1e-4:
+            return
+        self._record_body_undo()
+        self.working_body["opacity"] = o
         self._body_changed()
 
     def sync_body_size(self, scale: float) -> None:
@@ -694,6 +745,7 @@ class TrailStudio:
     def toggle_solo_layer(self, index: int | None = None) -> bool:
         idx = self.selected_layer_idx if index is None else int(index)
         lyr = self.working_preset["layers"][idx]
+        self._record_undo()
         new_solo = not bool(lyr.get("solo", False))
         for i, l in enumerate(self.working_preset["layers"]):
             l["solo"] = new_solo if i == idx else False

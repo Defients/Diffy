@@ -296,8 +296,11 @@ class ZwoopApp:
             self.sim.set_size_scale(s)
             self.raster.opacity = float(
                 np.clip(body.get("opacity", self.raster.opacity), 0.25, 1.0))
-            theme = str(body.get("theme", self.cfg.get("render.theme")))
-            if theme != self.cfg.get("render.theme"):
+            # Compare against the rasterizer's LIVE theme, not saved config —
+            # after previewing theme B, reverting to saved theme A must
+            # still re-apply A (cfg was never written during preview).
+            theme = str(body.get("theme", self.raster.theme_name))
+            if theme != self.raster.theme_name:
                 self.raster.set_theme(theme)
             self.trail_engine.match_body = bool(body.get("match_trails", True))
         except Exception as e:

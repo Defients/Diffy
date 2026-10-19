@@ -26,6 +26,70 @@ SCHEMA_VERSION = 1
 MAX_LAYERS = 4
 MAX_GRADIENT_STOPS = 12
 MAX_PAYLOAD_BYTES = 262_144
+# Bound on nested JSON containers inside a preset payload. A preset is a
+# shallow structure (preset -> layers -> param dicts); anything deeper than
+# ~48 levels is adversarial input that would only waste parser/stack time.
+MAX_JSON_DEPTH = 48
+
+# ---- Preset identity -------------------------------------------------------
+# Preset IDs are the ONLY externally-controlled value that reaches filesystem
+# paths (PresetStore writes "<id>.json"). IDs are therefore restricted to a
+# portable filename-safe charset: lowercase snake/kebab, no separators, no
+# drive letters, no NTFS stream syntax, no leading dot, bounded length.
+PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+
+# Windows device-name basenames are reserved regardless of extension —
+# "con.json" is as unwritable as "con". Kept lowercase; check is
+# case-insensitive via .lower() at the call site.
+WINDOWS_RESERVED_BASENAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def is_valid_preset_id(pid: Any) -> bool:
+    """True iff `pid` is already a safe, portable preset ID / filename stem."""
+    if not isinstance(pid, str):
+        return False
+    if not PRESET_ID_RE.match(pid):
+        return False
+    return pid.split(".", 1)[0].lower() not in WINDOWS_RESERVED_BASENAMES
+
+
+def normalize_preset_id(raw: Any, fallback: str = "custom_preset") -> str:
+    """Deterministically coerce arbitrary text into a valid preset ID.
+
+    Safe-by-construction: the output always satisfies is_valid_preset_id().
+    Non-strict validation uses this so hand-edited or hostile IDs degrade to
+    a deterministic slug instead of reaching the filesystem.
+    """
+    s = re.sub(r"[^a-z0-9_\-]+", "_", str(raw).strip().lower())
+    s = re.sub(r"_+", "_", s).strip("_-. ")
+    s = s.lstrip("-")
+    if not s or not s[0].isalnum():
+        s = fallback
+    if s.split(".", 1)[0] in WINDOWS_RESERVED_BASENAMES:
+        s = f"z_{s}"
+    s = s[:64]
+    return s if is_valid_preset_id(s) else "custom_preset"
+
+
+def ensure_json_depth(obj: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON payloads (parser/validator DoS guard).
+
+    Iterative so this function itself cannot hit the recursion limit.
+    """
+    stack = [(obj, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValidationError(
+                f"JSON nesting exceeds the {max_depth}-level limit")
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((v, depth + 1) for v in node)
 
 GEOMETRY_FAMILIES = (
     "ribbon",
@@ -1158,8 +1222,17 @@ def validate_preset_dict(data: Any, strict: bool = False) -> dict[str, Any]:
     name = str(data.get("name", "")).strip()
     if not pid or not name:
         raise ValidationError("Preset requires non-empty 'id' and 'name'")
-    if len(pid) > 80 or len(name) > 100:
-        raise ValidationError("Preset 'id' or 'name' exceeds maximum length")
+    if len(name) > 100:
+        raise ValidationError("Preset 'name' exceeds maximum length")
+    if len(pid) > 80:
+        if strict:
+            raise ValidationError("Preset 'id' exceeds maximum length")
+        pid = pid[:80]
+    if strict and not is_valid_preset_id(pid):
+        raise ValidationError(
+            f"Preset id {pid!r} is not a safe identifier "
+            "(expected ^[a-z0-9][a-z0-9_-]{0,63}$, non-reserved)")
+    pid = normalize_preset_id(pid)
 
     cat = str(data.get("category", "custom")).lower()
     if cat not in PRESET_CATEGORIES:
@@ -1249,12 +1322,17 @@ def validate_trails_config(raw: Any) -> dict[str, Any]:
     base["enabled"] = bool(raw.get("enabled", True))
     ap = raw.get("active_preset", base["active_preset"])
     if isinstance(ap, str) and ap.strip():
-        base["active_preset"] = ap.strip()
+        base["active_preset"] = normalize_preset_id(ap)
 
+    # Normalize stored IDs through the same slugifier the store uses so a
+    # hand-edited config resolves to the same on-disk name the store
+    # will produce when it rewrites the preset.
     if isinstance(raw.get("favorites"), list):
-        base["favorites"] = [str(x) for x in raw["favorites"] if isinstance(x, str)][:50]
+        base["favorites"] = [normalize_preset_id(x) for x in raw["favorites"]
+                             if isinstance(x, str) and x.strip()][:50]
     if isinstance(raw.get("recent_presets"), list):
-        base["recent_presets"] = [str(x) for x in raw["recent_presets"] if isinstance(x, str)][:12]
+        base["recent_presets"] = [normalize_preset_id(x) for x in raw["recent_presets"]
+                                  if isinstance(x, str) and x.strip()][:12]
 
     for k, lo, hi in (
         ("global_intensity", 0.0, 2.0),

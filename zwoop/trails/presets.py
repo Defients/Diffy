@@ -16,6 +16,9 @@ from .schema import (
     ValidationError,
     default_behavior_modifiers,
     default_layer,
+    ensure_json_depth,
+    is_valid_preset_id,
+    normalize_preset_id,
     validate_preset_dict,
 )
 
@@ -749,8 +752,8 @@ BUNDLED_PRESETS: dict[str, dict[str, Any]] = {p["id"]: p for p in _RAW_BUNDLED}
 
 
 def _slugify(text: str) -> str:
-    s = re.sub(r"[^a-zA-Z0-9_]+", "_", text.strip().lower()).strip("_")
-    return s[:48] or "custom_preset"
+    """Alias for normalize_preset_id — single source of truth for ID slugs."""
+    return normalize_preset_id(text)
 
 
 class PresetStore:
@@ -769,6 +772,21 @@ class PresetStore:
         self._user_presets: dict[str, dict[str, Any]] = {}
         self.reload_user_presets()
 
+    def _preset_path(self, preset_id: str) -> str:
+        """Filesystem path for a stored preset, provably inside user_dir.
+
+        Defense in depth: even if a hostile ID reaches the store through a
+        bug or a future API, no filesystem operation can escape user_dir.
+        """
+        if not is_valid_preset_id(preset_id):
+            raise ValidationError(f"Unsafe preset id {preset_id!r}")
+        root = os.path.realpath(self.user_dir)
+        target = os.path.realpath(os.path.join(root, f"{preset_id}.json"))
+        if os.path.commonpath((root, target)) != root:
+            raise ValidationError(
+                f"Preset id {preset_id!r} resolves outside the preset store")
+        return target
+
     def reload_user_presets(self) -> None:
         self._user_presets.clear()
         if not os.path.isdir(self.user_dir):
@@ -779,13 +797,21 @@ class PresetStore:
                     continue
                 fpath = os.path.join(self.user_dir, fname)
                 try:
-                    if os.path.getsize(fpath) > MAX_PAYLOAD_BYTES:
+                    # Never follow links/reparse points out of the store, and
+                    # bound the read so a swapped-in huge file can't stall us.
+                    if os.path.islink(fpath) or not os.path.isfile(fpath):
                         continue
-                    with open(fpath, "r", encoding="utf-8") as f:
-                        raw = json.load(f)
+                    with open(fpath, "rb") as f:
+                        blob = f.read(MAX_PAYLOAD_BYTES + 1)
+                    if len(blob) > MAX_PAYLOAD_BYTES:
+                        continue
+                    raw = json.loads(blob.decode("utf-8"))
+                    ensure_json_depth(raw)
                     p = validate_preset_dict(raw, strict=False)
                     if p["id"] in BUNDLED_PRESETS:
                         p["id"] = f"{p['id']}_user"
+                    if not is_valid_preset_id(p["id"]):
+                        continue
                     p["builtin"] = False
                     self._user_presets[p["id"]] = p
                 except Exception as e:
@@ -852,6 +878,8 @@ class PresetStore:
     def save_custom(self, preset_data: dict[str, Any], allow_overwrite: bool = True) -> dict[str, Any]:
         """Validate and atomically persist a user preset. Never overwrites bundled presets."""
         p = validate_preset_dict(copy.deepcopy(preset_data), strict=False)
+        if not is_valid_preset_id(p["id"]):
+            p["id"] = self.unique_id(p.get("name") or "custom")
         if p["id"] in BUNDLED_PRESETS or not allow_overwrite:
             p["id"] = self.unique_id(p["name"])
         p["builtin"] = False
@@ -859,7 +887,7 @@ class PresetStore:
             p["category"] = "custom"
 
         os.makedirs(self.user_dir, exist_ok=True)
-        target = os.path.join(self.user_dir, f"{p['id']}.json")
+        target = self._preset_path(p["id"])
         self._atomic_write_json(target, p)
         self._user_presets[p["id"]] = copy.deepcopy(p)
         return copy.deepcopy(p)
@@ -886,12 +914,16 @@ class PresetStore:
     def delete_custom(self, preset_id: str) -> bool:
         if preset_id in BUNDLED_PRESETS:
             raise ValidationError("Bundled presets are immutable and cannot be deleted.")
+        if not is_valid_preset_id(preset_id):
+            # Fail loudly on unsafe ids instead of silently returning False —
+            # a hostile id reaching this method is itself a bug signal.
+            raise ValidationError(f"Unsafe preset id {preset_id!r}")
         if preset_id not in self._user_presets:
             return False
         del self._user_presets[preset_id]
-        fpath = os.path.join(self.user_dir, f"{preset_id}.json")
         try:
-            if os.path.exists(fpath):
+            fpath = self._preset_path(preset_id)
+            if os.path.isfile(fpath) and not os.path.islink(fpath):
                 os.remove(fpath)
         except OSError:
             pass
@@ -909,10 +941,18 @@ class PresetStore:
         if os.path.getsize(file_path) > MAX_PAYLOAD_BYTES:
             raise ValidationError("Preset file exceeds maximum allowed size (256 KB)")
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            # Bounded read: authoritative size check happens on bytes read,
+            # not on metadata inspected before opening (no getsize/open TOCTOU).
+            with open(file_path, "rb") as f:
+                blob = f.read(MAX_PAYLOAD_BYTES + 1)
+            if len(blob) > MAX_PAYLOAD_BYTES:
+                raise ValidationError("Preset file exceeds maximum allowed size (256 KB)")
+            raw = json.loads(blob.decode("utf-8"))
+        except ValidationError:
+            raise
         except Exception as e:
             raise ValidationError(f"Malformed JSON file: {e}") from e
+        ensure_json_depth(raw)
 
         p = validate_preset_dict(raw, strict=True)
         if p["id"] in BUNDLED_PRESETS or p["id"] in self._user_presets:

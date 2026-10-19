@@ -2013,9 +2013,15 @@ class TrailStudio:
             return
         self.lbl_live_stats.configure(
             text=(
-                f"Desktop  frame {st.get('frame_ms', 0.0):5.1f} ms "
-                f"({st.get('fps', 0):3.0f} fps) · trails {st.get('trail_ms', 0.0):5.2f} ms "
-                f"p95 {st.get('trail_p95', 0.0):5.2f} ms · tier {st.get('tier', '—')}\n"
+                f"Desktop  {st.get('fps', 0):3.0f} fps measured · busy "
+                f"{st.get('busy_ms', st.get('frame_ms', 0.0)):5.1f} ms "
+                f"(p95 {st.get('busy_p95_ms', 0.0):4.1f}) · trails "
+                f"{st.get('trail_ms', 0.0):5.2f} ms p95 "
+                f"{st.get('trail_p95', 0.0):5.2f} · tier {st.get('tier', '—')}\n"
+                f"sim {st.get('sim_ms', 0.0):4.2f} · raster "
+                f"{st.get('raster_ms', 0.0):4.2f} · present "
+                f"{st.get('present_ms', 0.0):4.2f} ms · overruns "
+                f"{st.get('overruns', 0)} · catch-up {st.get('catchup_drops', 0)}\n"
                 f"Body {int(round(st.get('size', 1.0) * 100))}% · viewport "
                 f"{st.get('viewport', 0)}px · samples {st.get('samples', 0)} "
                 f"· particles {st.get('particles', 0)}"

@@ -19,6 +19,7 @@ import numpy as np
 from .config import Config
 from .sim.brain import Params
 from .sim.body import BodyParams
+from .sim.telemetry import FrameProfiler
 from .sim.world import Sim
 from .render.rasterizer import Rasterizer
 from .trails.engine import TrailEngine
@@ -107,7 +108,7 @@ class ZwoopApp:
         self._trail_error_count = 0
         self._shutdown_done = False
         self._last_vp_change = 0.0
-        self._frame_ms = 0.0      # EMA of full frame cost (for studio stats)
+        self.frame_prof = FrameProfiler()  # honest frame telemetry (V1.3)
 
     # ------------------------------------------------------------ setup
     def _build_params(self) -> Params:
@@ -275,11 +276,28 @@ class ZwoopApp:
         self.cfg.save()
 
     def _live_stats(self) -> dict:
-        """Snapshot of desktop performance for the Studio dashboard."""
+        """Snapshot of desktop performance for the Studio dashboard.
+
+        Honest labels (V1.3): ``fps`` is the measured present-to-present
+        rate (includes pacing); ``busy_ms`` is the work performed inside a
+        frame. They are NOT the same number.
+        """
         prof = self.trail_engine.profiler if self.trail_engine else None
+        m = self.frame_prof.metrics()
+        sub = m["subsystems_ms"]
         return {
-            "frame_ms": self._frame_ms,
-            "fps": (1000.0 / self._frame_ms) if self._frame_ms > 0.01 else 0.0,
+            "frame_ms": m["busy_ms"],           # kept for back-compat
+            "busy_ms": m["busy_ms"],
+            "busy_p95_ms": m["busy_p95_ms"],
+            "interval_ms": m["interval_ms"],
+            "fps": m["real_fps"],
+            "overruns": m["overruns"],
+            "catchup_drops": m["catchup_drops"],
+            "idle_fraction": m["idle_fraction"],
+            "sim_ms": sub.get("sim", 0.0),
+            "trail_step_ms": sub.get("trail", 0.0),
+            "raster_ms": sub.get("raster", 0.0),
+            "present_ms": sub.get("present", 0.0),
             "trail_ms": getattr(prof, "avg_render_ms", 0.0),
             "trail_p95": getattr(prof, "p95_render_ms", 0.0),
             "tier": getattr(prof, "effective_tier", "—"),
@@ -362,7 +380,9 @@ class ZwoopApp:
                     if self.trail_engine:
                         self.trail_engine.notify_discontinuity()
 
-                # ---- perception --------------------------------------
+                # ---- perception + fixed-step simulation ---------------
+                self.frame_prof.frame_begin(now)
+                t_sim = time.perf_counter()
                 self.sim.feed_cursor(cursor_pos())
                 self.sim.set_user_idle(idle_seconds())
                 down = left_button_down()
@@ -370,7 +390,6 @@ class ZwoopApp:
                     self.sim.last_percept.cursor_sudden = True   # click = jab
                 self._click_prev = down
 
-                # ---- fixed-step simulation ---------------------------
                 self._acc += dt_frame
                 n_steps = 0
                 while self._acc >= self._sim_h and n_steps < 30:
@@ -378,8 +397,12 @@ class ZwoopApp:
                     self.sim.step(self._sim_h)
                     self._acc -= self._sim_h
                     n_steps += 1
+                self.frame_prof.record_subsystem(
+                    "sim", (time.perf_counter() - t_sim) * 1000.0)
                 if self._acc > self._sim_h * 30:
-                    self._acc = 0.0       # long stall: drop backlog
+                    # long stall: drop backlog (counted as catch-up loss)
+                    self.frame_prof.record_catchup(int(self._acc / self._sim_h))
+                    self._acc = 0.0
                     if self.trail_engine:
                         self.trail_engine.notify_discontinuity()
 
@@ -395,16 +418,25 @@ class ZwoopApp:
                         prev = self._prev_snap
                         for k in ("pos", "vel", "center", "radius"):
                             snap[k] = prev[k] + (snap[k] - prev[k]) * a
+                t_tr = time.perf_counter()
                 self._step_and_render_trails(dt_frame, snap)
+                self.frame_prof.record_subsystem(
+                    "trail", (time.perf_counter() - t_tr) * 1000.0)
 
                 frame = self.overlay.frame
                 w = self.overlay.size
                 cx, cy = snap["center"]
                 origin = (cx - w / 2, cy - w / 2)
                 try:
+                    t_r = time.perf_counter()
                     self.raster.render(frame, snap, origin,
                                        dt=dt_frame, debug=self.debug)
+                    self.frame_prof.record_subsystem(
+                        "raster", (time.perf_counter() - t_r) * 1000.0)
+                    t_p = time.perf_counter()
                     self.overlay.present(cx, cy)
+                    self.frame_prof.record_subsystem(
+                        "present", (time.perf_counter() - t_p) * 1000.0)
                 except Exception:
                     log.error("render failed:\n%s", traceback.format_exc())
                     time.sleep(0.1)
@@ -414,9 +446,12 @@ class ZwoopApp:
                 self._tick_bench()
 
                 # ---- pacing ------------------------------------------
+                # Close the frame: busy = work measured since frame_begin;
+                # presented marks the cadence point for the real-FPS window.
                 spent = time.perf_counter() - now
-                self._frame_ms = self._frame_ms * 0.9 + spent * 1000.0 * 0.1
                 budget = 1.0 / self._fps_target
+                self.frame_prof.frame_end(time.perf_counter(), budget)
+                self.frame_prof.presented(time.perf_counter())
                 wait_ms = max(1, int((budget - spent) * 1000))
                 if not wait_or_messages(wait_ms):
                     break
@@ -478,6 +513,9 @@ class ZwoopApp:
             self.trail_engine.clear()
         # keep the cursor tracker warm so resuming doesn't fake a "jerk"
         self.sim.feed_cursor(cursor_pos())
+        # Sleep periods are not "slow frames" — drop them from the
+        # rate/cadence windows entirely.
+        self.frame_prof.reset()
         wait_or_messages(120)
 
     # ------------------------------------------------------------- tray

@@ -17,6 +17,7 @@ from .presets import BUNDLED_PRESETS, PresetStore
 from .reactive import ReactiveController, ReactiveModulation
 from .schema import (
     QUALITY_BUDGETS,
+    default_behavior_modifiers,
     default_trails_config,
     validate_preset_dict,
     validate_trails_config,
@@ -394,10 +395,17 @@ class TrailEngine:
         reduced_motion = bool(q_cfg.get("reduced_motion", False))
         disable_bursts = bool(q_cfg.get("disable_bursts", False))
 
-        # Merge preset behavior rules with user behavior overrides
+        # Merge preset behavior rules with user behavior overrides:
+        # `behavior_modifiers` (the global, preset-independent block) wins
+        # over the active preset's own values. Keys still equal to the
+        # shipped default are treated as "not overridden" — the defaults
+        # block is materialized into every loaded config, so comparing
+        # against it is what makes an unset value distinguishable.
         beh_cfg = copy.deepcopy(self.active_preset.get("behavior", {}))
-        if not beh_cfg.get("enabled", True):
-            pass
+        _beh_defaults = default_behavior_modifiers()
+        for bk, bv in (self.cfg.get("behavior_modifiers") or {}).items():
+            if bk == "enabled" or _beh_defaults.get(bk) != bv:
+                beh_cfg[bk] = bv
         mod = self.reactive.update(
             dt,
             snap,

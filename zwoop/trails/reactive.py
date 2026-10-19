@@ -25,6 +25,8 @@ class ReactiveModulation:
     norm_curvature: float = 0.0
     state: str = "WANDER"
     maneuver: str = ""
+    # V1.3: continuous behavioral context driving this frame ({} = off)
+    context: dict | None = None
 
 
 class ReactiveController:
@@ -106,6 +108,7 @@ class ReactiveController:
                 norm_curvature=norm_curv,
                 state=state,
                 maneuver=maneuver,
+                context=snap.get("behavior") or {},
             )
 
         idle_em = float(beh_cfg.get("idle_emission", 0.35))
@@ -122,6 +125,25 @@ class ReactiveController:
         acc_to_burst = float(beh_cfg.get("accel_to_burst", 0.70))
         curv_to_spir = float(beh_cfg.get("curvature_to_spiral", 0.60))
         state_to_glow = float(beh_cfg.get("state_to_glow", 0.75))
+
+        # V1.3 context links — the continuous BehavioralContext (arousal,
+        # energy, engagement, habituation) gently dims/boosts trails so
+        # they read as *felt* state, not just state-machine labels.
+        # Empty dict (adaptive layer off) leaves everything untouched.
+        bctx = snap.get("behavior") or {}
+        if bctx:
+            ar_glow = float(beh_cfg.get("arousal_to_glow", 0.50))
+            en_dim = float(beh_cfg.get("energy_to_dim", 0.50))
+            eg_swl = float(beh_cfg.get("engagement_to_swell", 0.40))
+            hb_fade = float(beh_cfg.get("habituation_to_fade", 0.35))
+            arousal = float(np.clip(bctx.get("arousal", 0.5), 0.0, 1.0))
+            energy = float(np.clip(bctx.get("energy", 1.0), 0.0, 1.0))
+            engaged = float(np.clip(bctx.get("engagement", 0.5), 0.0, 1.0))
+            # habit(): 1.0 = novel stimulus, floor = fully habituated
+            familiar = 1.0 - float(np.clip(bctx.get("habit_approach", 1.0), 0.0, 1.0))
+        else:
+            ar_glow = en_dim = eg_swl = hb_fade = 0.0
+            arousal = energy = engaged = familiar = 0.0
 
         # Target state intensity
         if state == "REST":
@@ -185,8 +207,18 @@ class ReactiveController:
         t_int = idle_em + (t_int - idle_em) * (0.25 + 0.75 * move_blend)
 
         # Apply continuous motion couplings (additive / bounded, never runaway)
-        t_len = float(np.clip(t_len + spd_to_len * (norm_speed - 0.35) * 0.55, 0.30, 1.85))
-        t_glow = float(np.clip(1.0 + (t_glow - 1.0) * state_to_glow + 0.25 * norm_speed, 0.35, 1.90))
+        t_len += spd_to_len * (norm_speed - 0.35) * 0.55
+        t_glow = 1.0 + (t_glow - 1.0) * state_to_glow + 0.25 * norm_speed
+        if bctx:
+            # context terms folded in before the clamps so bounds still hold
+            t_glow += ar_glow * (arousal - 0.5) * 0.6          # +-0.3
+            t_int *= 1.0 - en_dim * (1.0 - energy) * 0.6     # -30% drained
+            t_int *= 1.0 - hb_fade * familiar * 0.5          # familiar -> calm
+            t_wid *= 1.0 + eg_swl * (engaged - 0.5) * 0.35   # +-7%
+            t_len *= 1.0 + eg_swl * (engaged - 0.5) * 0.25   # +-5%
+            t_prate *= 1.0 - en_dim * (1.0 - energy) * 0.4   # -20% drained
+        t_len = float(np.clip(t_len, 0.30, 1.85))
+        t_glow = float(np.clip(t_glow, 0.35, 1.90))
         t_spiral = float(np.clip(1.0 + curv_to_spir * norm_curv * 0.65, 0.5, 2.0))
         t_prate = float(
             np.clip(t_prate + acc_to_burst * norm_accel * 0.65 + 0.35 * norm_speed, 0.0, 2.2)
@@ -247,4 +279,5 @@ class ReactiveController:
             norm_curvature=norm_curv,
             state=state,
             maneuver=maneuver,
+            context=bctx,
         )

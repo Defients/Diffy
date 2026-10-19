@@ -1421,12 +1421,13 @@ class TrailStudio:
             ("glow_intensity", "Glow Luminance", 0.0, 2.0),
             ("speed_reactivity", "Speed Reactivity", 0.0, 2.0),
         ]
-        for idx, (k, label, lo, hi) in enumerate(basic_sliders, start=4):
-            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=idx, column=0, sticky="w", pady=5)
+        row_i = 4
+        for k, label, lo, hi in basic_sliders:
+            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=5)
             v = tk.DoubleVar(value=1.0)
             self._basic_vars[k] = v
             lbl_val = ttk.Label(f, text="1.00", style="Muted.TLabel", width=8)
-            lbl_val.grid(row=idx, column=2, sticky="w", padx=6)
+            lbl_val.grid(row=row_i, column=2, sticky="w", padx=6)
             sc = ttk.Scale(
                 f,
                 from_=lo,
@@ -1436,10 +1437,40 @@ class TrailStudio:
                 length=240,
                 command=lambda _val, key=k, lv=lbl_val: self._on_basic_slider(key, lv),
             )
-            sc.grid(row=idx, column=1, sticky="ew", pady=5)
+            sc.grid(row=row_i, column=1, sticky="ew", pady=5)
+            row_i += 1
+
+        # ---- Motion Composer Lite (V1.3): how trails feel Zwoop's mood --
+        row_i += 1
+        ttk.Label(f, text="Motion Composer", style="SubHeader.TLabel").grid(
+            row=row_i, column=0, columnspan=3, sticky="w", pady=(8, 6))
+        row_i += 1
+        composer_sliders = [
+            ("energy_to_dim", "Tired -> Dim Trails", 0.0, 1.0),
+            ("arousal_to_glow", "Excited -> Glow", 0.0, 2.0),
+            ("engagement_to_swell", "Engaged -> Swell", 0.0, 2.0),
+            ("habituation_to_fade", "Bored -> Fade", 0.0, 1.0),
+        ]
+        for k, label, lo, hi in composer_sliders:
+            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=5)
+            v = tk.DoubleVar(value=0.5)
+            self._basic_vars[k] = v
+            lbl_val = ttk.Label(f, text="0.50", style="Muted.TLabel", width=8)
+            lbl_val.grid(row=row_i, column=2, sticky="w", padx=6)
+            sc = ttk.Scale(
+                f,
+                from_=lo,
+                to=hi,
+                variable=v,
+                orient="horizontal",
+                length=240,
+                command=lambda _val, key=k, lv=lbl_val: self._on_basic_slider(key, lv),
+            )
+            sc.grid(row=row_i, column=1, sticky="ew", pady=5)
+            row_i += 1
 
         # Quality preset & Accessibility toggles
-        row_q = 10
+        row_q = row_i + 1
         ttk.Label(f, text="Performance Quality:", style="Panel.TLabel").grid(row=row_q, column=0, sticky="w", pady=8)
         self.var_basic_quality = tk.StringVar(value="balanced")
         cb_q = ttk.Combobox(f, textvariable=self.var_basic_quality, values=list(QUALITY_LEVELS), state="readonly", width=18)
@@ -1837,6 +1868,14 @@ class TrailStudio:
             self._basic_vars["width_px"].set(float(lyr.get("width_px", 18.0)))
             self._basic_vars["glow_intensity"].set(float(lyr.get("glow", {}).get("intensity", 0.65)))
             self._basic_vars["speed_reactivity"].set(float(self.working_cfg.get("speed_reactivity", 0.80)))
+            # Motion Composer (V1.3 context links) — preset behavior block
+            for bkey, bdef in (("energy_to_dim", 0.50),
+                               ("arousal_to_glow", 0.50),
+                               ("engagement_to_swell", 0.40),
+                               ("habituation_to_fade", 0.35)):
+                if bkey in self._basic_vars:
+                    self._basic_vars[bkey].set(float(
+                        p.get("behavior", {}).get(bkey, bdef)))
             self.var_basic_quality.set(str(self.working_cfg.get("quality", {}).get("preset", "balanced")))
             self.var_react_toggle.set(bool(p.get("behavior", {}).get("enabled", True)))
             self.var_red_motion.set(bool(self.working_cfg.get("quality", {}).get("reduced_motion", False)))
@@ -2085,6 +2124,9 @@ class TrailStudio:
         lbl.configure(text=f"{val:.2f}")
         if key in ("global_intensity", "global_opacity", "speed_reactivity"):
             self.working_cfg[key] = val
+        elif key in ("energy_to_dim", "arousal_to_glow",
+                     "engagement_to_swell", "habituation_to_fade"):
+            self.working_preset.setdefault("behavior", {})[key] = val
         elif key == "glow_intensity":
             self.active_layer.setdefault("glow", {})["intensity"] = val
         elif key == "width_px":

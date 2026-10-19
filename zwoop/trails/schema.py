@@ -772,6 +772,30 @@ PARAM_SCHEMA: dict[str, dict[str, Any]] = {
         "families": _ALL_FAMILIES,
         "desc": "Modulates halo luminance with active behavioral state.",
     },
+    "behavior.arousal_to_glow": {
+        "group": "behavior", "type": "float", "min": 0.0, "max": 2.0, "step": 0.05,
+        "default": 0.50, "unit": "", "label": "Arousal -> Glow",
+        "families": _ALL_FAMILIES,
+        "desc": "V1.3: excited Zwoop's trails glow hotter; calm Zwoop's cool down.",
+    },
+    "behavior.energy_to_dim": {
+        "group": "behavior", "type": "float", "min": 0.0, "max": 1.0, "step": 0.05,
+        "default": 0.50, "unit": "", "label": "Energy -> Dim",
+        "families": _ALL_FAMILIES,
+        "desc": "V1.3: tired Zwoop's trails visibly dim as energy drains.",
+    },
+    "behavior.engagement_to_swell": {
+        "group": "behavior", "type": "float", "min": 0.0, "max": 2.0, "step": 0.05,
+        "default": 0.40, "unit": "", "label": "Engagement -> Swell",
+        "families": _ALL_FAMILIES,
+        "desc": "V1.3: sustained interaction swells trail width and reach.",
+    },
+    "behavior.habituation_to_fade": {
+        "group": "behavior", "type": "float", "min": 0.0, "max": 1.0, "step": 0.05,
+        "default": 0.35, "unit": "", "label": "Familiarity -> Fade",
+        "families": _ALL_FAMILIES,
+        "desc": "V1.3: trails calm as Zwoop gets used to repeated stimuli.",
+    },
 
     # ---- 6.9 Quality / Performance & Accessibility (10) ---------------------
     "quality.preset": {
@@ -1065,6 +1089,11 @@ def default_behavior_modifiers() -> dict[str, Any]:
         "accel_to_burst": 0.70,
         "curvature_to_spiral": 0.60,
         "state_to_glow": 0.75,
+        # V1.3 context links (continuous BehavioralContext -> trails)
+        "arousal_to_glow": 0.50,
+        "energy_to_dim": 0.50,
+        "engagement_to_swell": 0.40,
+        "habituation_to_fade": 0.35,
     }
 
 

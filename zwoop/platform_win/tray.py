@@ -93,16 +93,12 @@ class TrayIcon:
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = self.hwnd
         nid.uID = 1
-        nid.uFlags = NIF_MESSAGE | NIF_SHOWTIP
+        nid.uFlags = NIF_MESSAGE | NIF_SHOWTIP | NIF_TIP
         nid.uCallbackMessage = WM_TRAY
         if self.hicon:
             nid.uFlags |= NIF_ICON
             nid.hIcon = self.hicon
         nid.szTip = (tip or self.tooltip)[:127]
-        if tip is not None:
-            nid.uFlags |= NIF_TIP
-        else:
-            nid.uFlags |= NIF_TIP
         if not shell32.Shell_NotifyIconW(op, ctypes.byref(nid)):
             log.warning("Shell_NotifyIconW op=%d failed", op)
 

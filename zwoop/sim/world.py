@@ -44,6 +44,7 @@ class Sim:
         self.tracker = CursorTracker()
         self.cursor_ok = True
         self.last_percept = Percept()
+        self.last_out = None            # most recent brain Output
         self.t = 0.0
 
     def feed_cursor(self, pos):
@@ -77,7 +78,7 @@ class Sim:
         self.body.step(dt, drive=out.drive, region=self.region,
                        extra_damping=out.extra_damping, brace=out.brace)
         self.t += dt
-        self._last_out = out
+        self.last_out = out
         return out
 
     def snapshot(self):
@@ -92,8 +93,7 @@ class Sim:
             "deform": self.body.deformation(),
             "energy": self.body.kinetic_energy(),
             "state": self.brain.state.name,
-            "maneuver": getattr(self, "_last_out", None) and
-                        self._last_out.maneuver,
+            "maneuver": self.last_out.maneuver if self.last_out else None,
             "waypoint": None if self.brain.waypoint is None else
                         self.brain.waypoint.copy(),
             "edge_hit": self.body.edge_hit,

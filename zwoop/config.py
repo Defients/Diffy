@@ -80,6 +80,10 @@ PERSONALITIES = {
                  "preferred_distance": 230.0, "scare_radius": 230.0},
 }
 
+# Every key a personality preset can set — the union of PERSONALITIES
+# keys. Used by apply_personality to leave untouched keys alone.
+_PERS_KNOBS = frozenset(k for pers in PERSONALITIES.values() for k in pers)
+
 DEFAULT_PATH = None
 
 
@@ -133,6 +137,14 @@ class Config:
         # Migration stamp: the in-memory/persisted version always reflects
         # the running schema, regardless of what the loaded file said.
         self.data["version"] = DEFAULTS["version"]
+
+        # A hand-edited file can replace a whole section with a scalar
+        # ({"creature": 5}); coerce non-dict top-level sections back to
+        # defaults instead of crashing on downstream subscripts.
+        for key, default in DEFAULTS.items():
+            if isinstance(default, dict) and \
+                    not isinstance(self.data.get(key), dict):
+                self.data[key] = copy.deepcopy(default)
 
         preset = PERSONALITIES.get(self.get("personality", "playful"), {})
         self.data["behavior"] = _deep_merge(self.data["behavior"], preset)
@@ -194,10 +206,20 @@ class Config:
             self.data.setdefault("render", {})["trail"] = bool(value)
 
     def apply_personality(self, name: str):
-        if name in PERSONALITIES:
-            self.set("personality", name)
-            self.data["behavior"] = _deep_merge(
-                copy.deepcopy(DEFAULTS["behavior"]), PERSONALITIES[name])
+        if name not in PERSONALITIES:
+            return
+        self.set("personality", name)
+        merged = _deep_merge(
+            copy.deepcopy(DEFAULTS["behavior"]), PERSONALITIES[name])
+        # Keys no preset owns (feature toggles like `adaptive`, tunables
+        # like `interest_radius`) survive the switch — a personality
+        # preset only rewrites the knobs it actually defines.
+        prev = self.data.get("behavior")
+        if isinstance(prev, dict):
+            for k, v in prev.items():
+                if k in DEFAULTS["behavior"] and k not in _PERS_KNOBS:
+                    merged[k] = copy.deepcopy(v)
+        self.data["behavior"] = merged
 
     def save(self):
         try:

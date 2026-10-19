@@ -33,7 +33,6 @@ WS_MINIMIZE = 0x20000000
 GWL_STYLE = -16
 DWMWA_CLOAKED = 14
 ABM_GETTASKBARPOS = 0x00000005
-SPI_GETWORKAREA = 0x0030
 MAX_WINDOWS = 24                 # bounded: topmost N windows only
 MIN_WIN_DIM = 40                 # px — ignore tooltip-sized floaters
 
@@ -42,7 +41,6 @@ dwmapi = getattr(ctypes.windll, "dwmapi", None)
 user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
 user32.EnumWindows.restype = wintypes.BOOL
 user32.GetWindowLongW.restype = wintypes.LONG
-user32.IsIconic = getattr(user32, "IsIconic", None)
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -128,6 +126,13 @@ class SpatialObserver:
 
     def set_own_windows(self, *hwnds) -> None:
         self._own = {int(h) for h in hwnds if h}
+
+    def set_monitor_rects(self, rects) -> None:
+        """Refresh the monitor layout used for work-area queries.
+
+        Called on display-topology changes and on a tray monitor switch —
+        without it, work areas go stale for the rest of the session."""
+        self._monitor_rects = tuple(rects)
 
     # ------------------------------------------------------ enumeration
     def _enum_windows(self) -> list:

@@ -43,6 +43,16 @@ because it has more animations.*
   the old surface instead of wedging the overlay.
 - `behavior_modifiers` user overrides now actually merge over preset
   behavior (was dead code) without flattening preset custom values.
+- Polish pass: personality switches keep `sim.p`/`brain.p` as the same
+  Params object (size/avoid/adaptive writes no longer orphan), preserve
+  non-preset behavior keys (`adaptive`, tunables), and sync the context
+  gate — previously a switch silently re-enabled adaptive behavior.
+- Config load coerces non-dict top-level sections back to defaults
+  instead of crashing on corrupt/hand-edited files; spatial work areas
+  refresh on tray monitor switches; Studio undo now covers Basic-tab
+  sliders/toggles, layer enable, and gradient-stop drags (one gesture =
+  one undo step), and Expert-tab scale sweeps no longer flood the
+  40-entry undo stack; `--version` reports 1.3.0.
 
 ### Compatibility
 - V1.2 `config.json` files load unchanged — new `spatial`/`studio`
@@ -51,7 +61,7 @@ because it has more animations.*
   overlays unchanged; Windows 10/11 (Win10 1607+ API floor).
 
 ### Validation
-- 189 automated tests pass (1 skipped — symlink privilege); see
+- 199 automated tests pass (1 skipped — symlink privilege); see
   `docs/V1_3_RELEASE.md` for the full evidence matrix, benchmark
   numbers, and soak results.
 

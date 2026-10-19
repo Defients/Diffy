@@ -97,8 +97,7 @@ def _fg_covers_monitor() -> bool:
                   rc.right >= m.right - 4 and rc.bottom >= m.bottom - 4)
         # exclude the desktop shell itself from counting as "fullscreen app"
         if covers:
-            import ctypes as _c
-            name = _c.create_unicode_buffer(64)
+            name = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(hwnd, name, 64)
             if name.value in ("Progman", "WorkerW", "Shell_TrayWnd",
                               "Windows.UI.Core.CoreWindow"):

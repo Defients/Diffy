@@ -161,7 +161,7 @@ class BehavioralContext:
             gain = -0.02 - 0.10 * exert
         if state_name == "PERFORM":
             gain -= 0.06
-        self.energy = float(np_clip(self.energy + gain * dt * (0.7 + 0.6 * p.activity)))
+        self.energy = float(_clip(self.energy + gain * dt * (0.7 + 0.6 * p.activity)))
 
         # ---- comfort ---------------------------------------------------
         # personality-anchored baseline: shy creatures cap lower
@@ -180,7 +180,7 @@ class BehavioralContext:
             target = base_comfort
         rate = 0.16 if target > self.comfort else 0.55   # fear is fast, trust slow
         rate *= 1.0 - 0.45 * p.shyness                  # shy warms slower
-        self.comfort = float(np_clip(
+        self.comfort = float(_clip(
             self.comfort + (target - self.comfort) * min(1.0, dt * rate)))
 
         # ---- engagement ------------------------------------------------
@@ -194,5 +194,5 @@ class BehavioralContext:
             self.engagement = max(0.0, self.engagement - dt * 0.08)
 
 
-def np_clip(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
+def _clip(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return lo if v < lo else (hi if v > hi else v)

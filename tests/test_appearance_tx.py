@@ -15,6 +15,7 @@ import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 
 from zwoop.app import ZwoopApp
 from zwoop.config import Config
@@ -94,7 +95,7 @@ class TestUnifiedUndoRedo(unittest.TestCase):
             s, ap = self._studio(tmp)
             s.set_body_size_ui(1.5)                    # gesture -> undo entry
             time.sleep(0.02)
-            s._last_body_undo_ts = 0.0                  # end coalescing window
+            s._gesture_key = None                       # end coalescing window
             s.set_body_theme("ember")
             self.assertAlmostEqual(s.working_body["size"], 1.5)
             self.assertEqual(s.working_body["theme"], "ember")
@@ -135,7 +136,7 @@ class TestUnifiedUndoRedo(unittest.TestCase):
             s.select_preset("nebula_silk")
             s.set_body_size_ui(1.4)                      # body edit
             time.sleep(0.02)
-            s._last_body_undo_ts = 0.0
+            s._gesture_key = None
             s.add_gradient_stop(0.5, "#FFFFFF", 1.0)     # trail edit
             s.undo()                                     # undo trail edit
             s.undo()                                     # undo body edit
@@ -163,6 +164,127 @@ class TestUnifiedUndoRedo(unittest.TestCase):
             self.assertTrue(s.unsaved_changes)
             s.undo()                                     # back to committed
             self.assertFalse(s.unsaved_changes)
+
+
+class _FakeVar:
+    """Headless stand-in for a tk variable."""
+    def __init__(self, v):
+        self._v = v
+    def get(self):
+        return self._v
+    def set(self, v):
+        self._v = v
+
+
+class _FakeLabel:
+    def configure(self, **_kw):
+        pass
+
+
+class TestUiMutationUndo(unittest.TestCase):
+    """Regression: UI handler mutation paths must record undo — the same
+    class of gap M2 fixed for body state. Headless handlers get fake tk
+    vars; coalescing keeps one drag = one undo step."""
+
+    def _studio(self, tmp: str):
+        applied_body: list[dict] = []
+        s = TrailStudio(
+            default_trails_config(),
+            preset_store=PresetStore(user_dir=tmp),
+            on_apply=lambda c, p: None,
+            body_state={"size": 1.0, "match_trails": True,
+                        "theme": "cosmos", "opacity": 0.92},
+            on_body_apply=lambda b: applied_body.append(dict(b)),
+        )
+        return s
+
+    def test_basic_discrete_handlers_record_undo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._studio(tmp)
+            s.var_enabled = _FakeVar(False)
+            s.var_basic_quality = _FakeVar("high")
+            s.var_react_toggle = _FakeVar(False)
+            s.var_red_motion = _FakeVar(True)
+            s.var_red_flash = _FakeVar(False)
+            n0 = len(s.undo_stack)
+            s._on_toggle_enabled()
+            s._on_basic_quality_changed()
+            s._on_basic_toggles_changed()
+            self.assertEqual(len(s.undo_stack), n0 + 3)
+            for _ in range(3):
+                s.undo()
+            self.assertTrue(s.working_cfg["enabled"])
+            self.assertEqual(s.working_cfg["quality"]["preset"], "balanced")
+            self.assertTrue(
+                s.working_preset.get("behavior", {}).get("enabled", True))
+            self.assertFalse(s.working_cfg["quality"]["reduced_motion"])
+
+    def test_basic_slider_drag_coalesces_to_one_undo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._studio(tmp)
+            s._basic_vars = {"global_intensity": _FakeVar(1.4)}
+            for _ in range(8):                           # simulated drag ticks
+                s._on_basic_slider("global_intensity", _FakeLabel())
+            self.assertAlmostEqual(s.working_cfg["global_intensity"], 1.4)
+            self.assertEqual(len(s.undo_stack), 1, "slider drag should coalesce")
+            s.undo()
+            self.assertNotAlmostEqual(s.working_cfg["global_intensity"], 1.4)
+
+    def test_advanced_scale_drag_coalesces_not_floods(self):
+        """Regression: one Scale sweep pushed an undo entry per tick —
+        a 60-tick drag would evict the whole 40-entry undo stack."""
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._studio(tmp)
+            s._param_vars = {"lifetime_s": _FakeVar(2.2)}
+            s._param_val_labels = {}
+            for _ in range(60):
+                s._on_adv_param_changed("lifetime_s")
+            self.assertAlmostEqual(s.active_layer["lifetime_s"], 2.2)
+            self.assertEqual(len(s.undo_stack), 1)
+            s.undo()
+            self.assertNotAlmostEqual(s.active_layer["lifetime_s"], 2.2)
+
+    def test_layer_toggle_and_stop_slider_are_undoable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._studio(tmp)
+            s.select_preset("nebula_silk")
+            n0 = len(s.undo_stack)
+            # clicking the already-selected layer toggles its enabled flag
+            s._on_select_layer(s.selected_layer_idx)
+            self.assertFalse(
+                s.working_preset["layers"][0]["enabled"])
+            # gradient-stop position/opacity sliders
+            s.selected_stop_idx = 0
+            s.var_stop_pos = _FakeVar(0.75)
+            s.var_stop_op = _FakeVar(0.5)
+            s._on_stop_slider_changed()
+            stops = s.active_layer["gradient_stops"]
+            self.assertAlmostEqual(stops[0]["position"], 0.75)
+            self.assertAlmostEqual(stops[0]["opacity"], 0.5)
+            self.assertEqual(len(s.undo_stack), n0 + 2)
+            s.undo(); s.undo()
+            self.assertTrue(s.working_preset["layers"][0]["enabled"])
+            self.assertNotAlmostEqual(
+                s.active_layer["gradient_stops"][0]["position"], 0.75)
+
+    def test_grad_canvas_drag_coalesces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._studio(tmp)
+            s.select_preset("nebula_silk")
+            s.selected_stop_idx = 0
+            s.grad_canvas = SimpleNamespace(winfo_width=lambda: 300)
+            s.var_stop_pos = _FakeVar(0.0)
+            s._draw_gradient_bar = lambda: None           # canvas-free
+            n0 = len(s.undo_stack)
+            old_pos = s.active_layer["gradient_stops"][0]["position"]
+            for _ in range(5):                           # drag ticks
+                s._on_grad_canvas_drag(SimpleNamespace(x=154))
+            new_pos = s.active_layer["gradient_stops"][0]["position"]
+            self.assertAlmostEqual(new_pos, 150 / 292, places=6)
+            self.assertEqual(len(s.undo_stack), n0 + 1)
+            s.undo()
+            self.assertAlmostEqual(
+                s.active_layer["gradient_stops"][0]["position"], old_pos)
 
 
 if __name__ == "__main__":

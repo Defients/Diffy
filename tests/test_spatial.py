@@ -161,6 +161,15 @@ class TestSpatialObserver(unittest.TestCase):
         assert model.obs_t == 42.0
         assert model.covered(400, 300)
 
+    def test_set_monitor_rects_replaces_layout(self):
+        # The app calls this on hotplug / monitor switch instead of
+        # touching the private attribute directly.
+        obs = SpatialObserver(enabled=True, interval=0.2)
+        obs.set_monitor_rects([Rect(0, 0, 800, 600), Rect(800, 0, 800, 600)])
+        assert len(obs._monitor_rects) == 2
+        obs.set_monitor_rects([Rect(0, 0, 1920, 1080)])
+        assert obs._monitor_rects == (Rect(0, 0, 1920, 1080),)
+
 
 # --------------------------------------------------------------- Sim wiring
 class TestSimWiring(unittest.TestCase):

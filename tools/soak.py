@@ -99,9 +99,9 @@ for i in range(steps):
         # bounded-structure checks at each checkpoint
         if len(sim.brain.log) > 400:
             ok = False; failures.append(f"brain.log unbounded: {len(sim.brain.log)}")
-        if len(sim.brain.ctx.events) > 512:
+        if len(sim.brain.ctx.events) > sim.brain.ctx.MAX_EVENT_LOG:
             ok = False; failures.append(f"ctx.events unbounded: {len(sim.brain.ctx.events)}")
-        if len(eng.history.samples) > 2000:
+        if len(eng.history.samples) > eng.history.max_samples:
             ok = False; failures.append(f"history.samples unbounded: {len(eng.history.samples)}")
         if eng.profiler.active_particles > 400:
             ok = False; failures.append(f"particles unbounded: {eng.profiler.active_particles}")

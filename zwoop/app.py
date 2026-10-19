@@ -412,7 +412,7 @@ class ZwoopApp:
                         self.sim.brain.region = self.region
                         self.sim.brain.waypoint = None
                         if self.spatial is not None:
-                            self.spatial._monitor_rects = tuple(self.region.rects)
+                            self.spatial.set_monitor_rects(self.region.rects)
                         if self.trail_engine:
                             self.trail_engine.notify_discontinuity()
 
@@ -498,6 +498,10 @@ class ZwoopApp:
                     self.overlay.present(cx, cy)
                     self.frame_prof.record_subsystem(
                         "present", (time.perf_counter() - t_p) * 1000.0)
+                    # Only a frame that actually reached the screen counts
+                    # toward the presentation rate — a render exception
+                    # must not fake a present into the real-FPS window.
+                    self.frame_prof.presented(time.perf_counter())
                 except Exception:
                     log.error("render failed:\n%s", traceback.format_exc())
                     time.sleep(0.1)
@@ -505,12 +509,10 @@ class ZwoopApp:
                 self._tick_bench()
 
                 # ---- pacing ------------------------------------------
-                # Close the frame: busy = work measured since frame_begin;
-                # presented marks the cadence point for the real-FPS window.
+                # Close the frame: busy = work measured since frame_begin.
                 spent = time.perf_counter() - now
                 budget = 1.0 / self._fps_target
                 self.frame_prof.frame_end(time.perf_counter(), budget)
-                self.frame_prof.presented(time.perf_counter())
                 wait_ms = max(1, int((budget - spent) * 1000))
                 if not wait_or_messages(wait_ms):
                     break
@@ -661,7 +663,7 @@ class ZwoopApp:
         cfg = self.cfg
         spec = [
             (f"Zwoop — {self.sim.brain.state.name}"
-             + (f" ·{self.sim._last_out.maneuver}" if getattr(self.sim, '_last_out', None) and self.sim._last_out.maneuver else "")
+             + (f" ·{self.sim.last_out.maneuver}" if self.sim.last_out and self.sim.last_out.maneuver else "")
              + (" [paused]" if self.paused else ""), None, None),
             SEP,
             ("Open Trail Studio...", CMD_TRAIL_STUDIO,
@@ -794,7 +796,12 @@ class ZwoopApp:
         elif CMD_PERS <= cid < CMD_PERS + len(PERS_NAMES):
             name = PERS_NAMES[cid - CMD_PERS]
             cfg.apply_personality(name)
-            self.sim.brain.p = self._build_params()
+            # sim.p and brain.p must remain the same object — downstream
+            # writes (set_size_scale, spatial_avoid, adaptive) go through
+            # sim.p; rebinding only brain.p silently orphans them.
+            p_new = self._build_params()
+            self.sim.p = self.sim.brain.p = p_new
+            self.sim.brain.ctx.enabled = p_new.adaptive
             cfg.save()
             log.info("personality=%s", name)
         elif CMD_THEME <= cid < CMD_THEME + len(THEME_NAMES):
@@ -824,6 +831,8 @@ class ZwoopApp:
             self.sim.region = self.region
             self.sim.brain.region = self.region
             self.sim.brain.waypoint = None
+            if self.spatial is not None:
+                self.spatial.set_monitor_rects(self.region.rects)
             if self.trail_engine:
                 self.trail_engine.notify_discontinuity()
 

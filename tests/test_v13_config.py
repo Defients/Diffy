@@ -10,8 +10,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from zwoop.config import Config
-from zwoop.app import ZwoopApp, CMD_ADAPTIVE, CMD_SPATIAL, CMD_SPATIAL_AVOID
+from zwoop.config import Config, DEFAULTS
+from zwoop.app import (
+    ZwoopApp, CMD_ADAPTIVE, CMD_PERS, CMD_SPATIAL, CMD_SPATIAL_AVOID)
 from zwoop.platform_win.spatial import SpatialObserver
 from zwoop.sim.region import Rect, Region
 from zwoop.sim.spatial import SpatialSnapshot
@@ -69,6 +70,31 @@ class TestConfigV13(unittest.TestCase):
         self.assertFalse(cfg2.get("studio.expert_mode"))
         os.unlink(cfg2.path)
 
+    def test_personality_switch_preserves_non_knob_flags(self):
+        """A personality preset only rewrites the knobs it defines —
+        feature flags and tunables it doesn't own must survive."""
+        cfg = self._cfg({"behavior": {"adaptive": False,
+                                      "interest_radius": 500.0}})
+        cfg.apply_personality("hyper")
+        self.assertEqual(cfg.get("personality"), "hyper")
+        self.assertAlmostEqual(cfg.get("behavior.activity"), 0.9)   # preset knob
+        self.assertFalse(cfg.get("behavior.adaptive"))              # user flag survives
+        self.assertAlmostEqual(cfg.get("behavior.interest_radius"), 500.0)
+
+    def test_non_dict_sections_coerced_to_defaults(self):
+        """Corrupt file: a section replaced by a scalar must not crash
+        load — it resets to that section's defaults."""
+        cfg = self._cfg({"creature": 5, "behavior": "oops",
+                         "spatial": None, "studio": [1, 2]})
+        self.assertAlmostEqual(cfg.get("creature.size"), 1.0)
+        self.assertTrue(cfg.get("behavior.adaptive"))
+        self.assertTrue(cfg.get("spatial.enabled"))
+        self.assertTrue(cfg.get("studio.expert_mode"))
+
+    def test_package_version_matches_schema_version(self):
+        import zwoop
+        self.assertEqual(zwoop.__version__, DEFAULTS["version"])
+
 
 class TestTraySenseToggles(unittest.TestCase):
     def _app(self) -> ZwoopApp:
@@ -121,6 +147,26 @@ class TestTraySenseToggles(unittest.TestCase):
         app._on_command(CMD_SPATIAL_AVOID)
         cfg2 = Config(app.cfg.path)
         self.assertFalse(cfg2.get("spatial.avoid_windows"))
+
+    def test_personality_switch_keeps_param_identity_and_flags(self):
+        """Regression: the old handler rebound brain.p to a NEW Params,
+        silently orphaning sim.p (set_size_scale, spatial_avoid,
+        adaptive writes landed on a dead object). It also re-enabled
+        ctx because the rebuilt Params always default adaptive=True."""
+        app = self._app()
+        app._on_command(CMD_ADAPTIVE)               # user disables adaptive
+        self.assertFalse(app.sim.brain.ctx.enabled)
+        app._on_command(CMD_PERS + 2)               # -> "hyper"
+        self.assertIs(app.sim.p, app.sim.brain.p)   # still one object
+        self.assertEqual(app.cfg.get("personality"), "hyper")
+        self.assertAlmostEqual(app.sim.brain.p.activity, 0.9)
+        # the user's adaptive-off choice survived the switch end-to-end
+        self.assertFalse(app.cfg.get("behavior.adaptive"))
+        self.assertFalse(app.sim.brain.p.adaptive)
+        self.assertFalse(app.sim.brain.ctx.enabled)
+        # a later sim.p write still reaches the brain
+        app._on_command(CMD_SPATIAL_AVOID)
+        self.assertFalse(app.sim.brain.p.spatial_avoid)
 
 
 class TestStudioModes(unittest.TestCase):

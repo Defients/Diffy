@@ -10,6 +10,7 @@ venv/
 # Zwoop runtime data
 *.log
 .zwoop/
+*.egg-info/
 
 # Build output
 dist/

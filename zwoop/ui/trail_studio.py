@@ -1,4 +1,4 @@
-"""Trail Studio V1.0 — Full CosmoTech Configuration & Live Preview Editor.
+"""Trail Studio V2 — Full CosmoTech Configuration & Live Preview Editor.
 
 Provides:
   - Preset Gallery with cached real-engine thumbnails, search, category filter,
@@ -50,9 +50,11 @@ log = logging.getLogger("zwoop.ui.studio")
 # CosmoTech UI Palette
 C_BG = "#0D0A14"
 C_PANEL = "#151022"
-C_CARD = "#1D1630"
-C_CARD_SEL = "#2B1F4A"
-C_BORDER = "#352856"
+C_CARD = "#1E1733"
+C_CARD_HI = "#261C42"
+C_CARD_SEL = "#2E2250"
+C_RAISED = "#2B2148"
+C_BORDER = "#3A2D5E"
 C_ACCENT = "#8A3FFC"
 C_ACCENT_HI = "#C77DFF"
 C_CYAN = "#48CAE4"
@@ -333,7 +335,10 @@ class TrailStudio:
         # single undo restores the whole editing surface consistently.
         self.undo_stack: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         self.redo_stack: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
-        self._last_body_undo_ts = 0.0
+        # Continuous-gesture coalescing: slider drags fire mutation
+        # callbacks per tick; one gesture key = one undo step.
+        self._gesture_key: str | None = None
+        self._gesture_ts: float = 0.0
         self.randomizer = TrailRandomizer()
 
         # Dedicated preview engine & creature rasterizer
@@ -395,9 +400,22 @@ class TrailStudio:
         if len(self.undo_stack) > 40:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
-        # Any non-body edit ends the body-gesture coalescing window so the
-        # next body change starts a fresh undo step.
-        self._last_body_undo_ts = 0.0
+        # A discrete edit ends any in-flight gesture so the next
+        # continuous burst starts a fresh undo step.
+        self._gesture_key = None
+
+    def _record_undo_coalesced(self, key: str, window_s: float = 0.6) -> None:
+        """Record one undo step per continuous gesture.
+
+        Slider drags fire mutation callbacks per tick; snapshots are
+        coalesced per `key` within `window_s` so a drag = one undo step
+        while distinct edits still stack normally.
+        """
+        now = time.monotonic()
+        if self._gesture_key != key or now - self._gesture_ts > window_s:
+            self._record_undo()
+        self._gesture_key = key
+        self._gesture_ts = now
 
     def _mark_modified(self, sync_desktop: bool = True) -> None:
         self.unsaved_changes = True
@@ -482,7 +500,7 @@ class TrailStudio:
         self.committed_preset = copy.deepcopy(self.working_preset)
         self.committed_body = copy.deepcopy(self.working_body)
         self.unsaved_changes = False
-        self._last_body_undo_ts = 0.0   # commit is a gesture boundary
+        self._gesture_key = None        # commit is a gesture boundary
         self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self.on_body_commit(copy.deepcopy(self.committed_body))
         self._refresh_status_bar()
@@ -563,17 +581,10 @@ class TrailStudio:
     BODY_SLIDER_MIN, BODY_SLIDER_MAX = 0.5, 2.0
 
     def _record_body_undo(self) -> None:
-        """Snapshot editor state BEFORE a body mutation.
-
-        Slider drags fire continuously — coalesce bursts into a single undo
-        step so one drag = one undo. Discrete changes made more than 0.6s
-        apart still get separate steps. MUST be called before working_body
-        is mutated so the snapshot captures the pre-edit state.
-        """
-        now = time.monotonic()
-        if now - self._last_body_undo_ts > 0.6:
-            self._record_undo()
-            self._last_body_undo_ts = now
+        """Snapshot editor state BEFORE a body mutation — MUST be called
+        before working_body is mutated so the snapshot captures the
+        pre-edit state. Drags coalesce to one undo step per gesture."""
+        self._record_undo_coalesced("body")
 
     def _body_changed(self, sync_desktop: bool = True) -> None:
         """A working_body field changed: preview live, flag unsaved state."""
@@ -831,6 +842,11 @@ class TrailStudio:
     def set_layer_param(self, key: str, value: Any) -> None:
         """Set a parameter on the active layer (or behavior/quality block)."""
         self._record_undo()
+        self._set_layer_param(key, value)
+
+    def _set_layer_param(self, key: str, value: Any) -> None:
+        """Mutation half of set_layer_param — callers that already recorded
+        (coalesced gestures) use this to avoid double undo entries."""
         if key.startswith("behavior."):
             subk = key.split(".", 1)[1]
             self.working_preset.setdefault("behavior", {})[subk] = value
@@ -903,9 +919,9 @@ class TrailStudio:
             self.root.withdraw()
 
         self.win = tk.Toplevel(self.root)
-        self.win.title("Zwoop Trail Studio V1.0 — The Living Motion Effects Engine")
-        self.win.geometry("1120x740")
-        self.win.minsize(980, 640)
+        self.win.title("Zwoop Trail Studio V2 — The Living Motion Effects Engine")
+        self.win.geometry("1120x756")
+        self.win.minsize(980, 660)
         self.win.configure(bg=C_BG)
         self.win.protocol("WM_DELETE_WINDOW", self.close_window)
 
@@ -1006,23 +1022,43 @@ class TrailStudio:
         style.configure("TLabel", background=C_BG, foreground=C_TEXT, font=("Segoe UI", 9))
         style.configure("Panel.TLabel", background=C_PANEL, foreground=C_TEXT, font=("Segoe UI", 9))
         style.configure("Muted.TLabel", background=C_PANEL, foreground=C_MUTED, font=("Segoe UI", 8))
+        style.configure("Value.TLabel", background=C_PANEL, foreground=C_CYAN, font=("Consolas", 9))
         style.configure("Header.TLabel", background=C_BG, foreground=C_TEXT, font=("Segoe UI Semibold", 13))
-        style.configure("SubHeader.TLabel", background=C_PANEL, foreground=C_ACCENT_HI, font=("Segoe UI Semibold", 10))
 
         style.configure(
-            "TNotebook", background=C_BG, borderwidth=0, tabmargins=[2, 4, 2, 0]
+            "TNotebook", background=C_BG, borderwidth=0, tabmargins=[2, 5, 2, 0]
         )
         style.configure(
             "TNotebook.Tab",
             background=C_PANEL,
             foreground=C_MUTED,
-            padding=[14, 6],
+            padding=[14, 7],
             font=("Segoe UI Semibold", 9),
             borderwidth=1,
+            bordercolor=C_BORDER,
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", C_ACCENT), ("active", C_CARD)],
+            background=[("selected", C_ACCENT), ("active", C_CARD_HI)],
+            foreground=[("selected", "#FFFFFF"), ("active", C_TEXT)],
+        )
+        # Compact variant for the dense parameter sub-notebook so all group
+        # titles remain readable at the studio's default window size.
+        style.configure(
+            "Sub.TNotebook", background=C_PANEL, borderwidth=0, tabmargins=[1, 3, 1, 0]
+        )
+        style.configure(
+            "Sub.TNotebook.Tab",
+            background=C_PANEL,
+            foreground=C_MUTED,
+            padding=[4, 4],
+            font=("Segoe UI Semibold", 8),
+            borderwidth=1,
+            bordercolor=C_BORDER,
+        )
+        style.map(
+            "Sub.TNotebook.Tab",
+            background=[("selected", C_ACCENT), ("active", C_CARD_HI)],
             foreground=[("selected", "#FFFFFF"), ("active", C_TEXT)],
         )
 
@@ -1031,31 +1067,88 @@ class TrailStudio:
             background=C_CARD,
             foreground=C_TEXT,
             bordercolor=C_BORDER,
-            padding=[10, 4],
+            lightcolor=C_CARD,
+            darkcolor=C_CARD,
+            focusthickness=1,
+            focuscolor=C_ACCENT,
+            padding=[12, 5],
             font=("Segoe UI", 9),
         )
         style.map(
             "TButton",
-            background=[("active", C_ACCENT), ("pressed", C_ACCENT_HI)],
-            foreground=[("active", "#FFFFFF")],
+            background=[("pressed", C_ACCENT), ("active", C_CARD_HI)],
+            foreground=[("pressed", "#FFFFFF"), ("active", C_TEXT)],
+            bordercolor=[("active", C_ACCENT)],
         )
         style.configure(
             "Accent.TButton",
             background=C_ACCENT,
             foreground="#FFFFFF",
+            bordercolor=C_ACCENT_HI,
+            lightcolor=C_ACCENT,
+            darkcolor=C_ACCENT,
+            focusthickness=1,
+            focuscolor=C_ACCENT_HI,
             font=("Segoe UI Semibold", 9),
-            padding=[12, 5],
+            padding=[14, 6],
         )
-        style.map("Accent.TButton", background=[("active", C_ACCENT_HI)])
+        style.map(
+            "Accent.TButton",
+            background=[("pressed", C_ACCENT), ("active", C_ACCENT_HI)],
+            bordercolor=[("active", "#FFFFFF")],
+        )
+        # Compact variant for dense toolbars where every pixel counts.
+        style.configure(
+            "Mini.TButton",
+            background=C_CARD,
+            foreground=C_TEXT,
+            bordercolor=C_BORDER,
+            lightcolor=C_CARD,
+            darkcolor=C_CARD,
+            padding=[8, 4],
+            font=("Segoe UI", 8),
+        )
+        style.map(
+            "Mini.TButton",
+            background=[("pressed", C_ACCENT), ("active", C_CARD_HI)],
+            foreground=[("pressed", "#FFFFFF"), ("active", C_TEXT)],
+            bordercolor=[("active", C_ACCENT)],
+        )
 
-        style.configure("TCheckbutton", background=C_PANEL, foreground=C_TEXT)
-        style.map("TCheckbutton", background=[("active", C_PANEL)])
+        for _chk, _chk_bg in (
+            ("TCheckbutton", C_PANEL),
+            ("OnBg.TCheckbutton", C_BG),
+            ("OnCard.TCheckbutton", C_CARD),
+        ):
+            style.configure(
+                _chk,
+                background=_chk_bg,
+                foreground=C_TEXT,
+                indicatormargin=[0, 0, 6, 0],
+                font=("Segoe UI", 9),
+            )
+            style.map(
+                _chk,
+                background=[("active", _chk_bg)],
+                foreground=[("active", C_ACCENT_HI)],
+                indicatorbackground=[
+                    ("selected", "active", C_ACCENT_HI),
+                    ("selected", C_ACCENT),
+                    ("active", C_RAISED),
+                    ("!selected", C_CARD),
+                ],
+            )
+
         style.configure(
             "TCombobox",
             fieldbackground=C_CARD,
             background=C_CARD,
             foreground=C_TEXT,
             arrowcolor=C_ACCENT_HI,
+            bordercolor=C_BORDER,
+            lightcolor=C_CARD,
+            darkcolor=C_CARD,
+            padding=[6, 4],
         )
         style.map(
             "TCombobox",
@@ -1064,13 +1157,156 @@ class TrailStudio:
             selectforeground=[("readonly", C_TEXT)],
             foreground=[("readonly", C_TEXT)],
             background=[("readonly", C_CARD)],
+            bordercolor=[("focus", C_ACCENT)],
+            arrowcolor=[("active", "#FFFFFF")],
         )
-        style.configure("Horizontal.TScale", background=C_PANEL, troughcolor=C_CARD)
+        # Dark-theme the combobox popdown list (option db — unstyled by default).
+        self.win.option_add("*TCombobox*Listbox*Background", C_CARD)
+        self.win.option_add("*TCombobox*Listbox*Foreground", C_TEXT)
+        self.win.option_add("*TCombobox*Listbox*selectBackground", C_ACCENT)
+        self.win.option_add("*TCombobox*Listbox*selectForeground", "#FFFFFF")
+
+        style.configure(
+            "Horizontal.TScale",
+            background=C_ACCENT,
+            troughcolor=C_CARD,
+            bordercolor=C_BORDER,
+            lightcolor=C_ACCENT,
+            darkcolor=C_ACCENT,
+            sliderrelief="flat",
+            sliderthickness=14,
+        )
+        style.map(
+            "Horizontal.TScale",
+            background=[("active", C_ACCENT_HI), ("pressed", C_ACCENT_HI)],
+            troughcolor=[("active", C_CARD_HI)],
+        )
+
+        style.configure("TSeparator", background=C_BORDER)
+        style.configure(
+            "Vertical.TScrollbar",
+            background=C_CARD_HI,
+            troughcolor=C_PANEL,
+            arrowcolor=C_MUTED,
+            bordercolor=C_PANEL,
+            lightcolor=C_CARD_HI,
+            darkcolor=C_CARD_HI,
+        )
+        style.map(
+            "Vertical.TScrollbar",
+            background=[("pressed", C_ACCENT_HI), ("active", C_ACCENT)],
+        )
+
+    # ---- Shared UI polish helpers ------------------------------------------
+    def _section(self, parent: tk.Widget, text: str,
+                 bg: str = C_PANEL, fg: str = C_ACCENT_HI) -> tk.Frame:
+        """Section header: small accent tick + label for consistent hierarchy."""
+        fr = tk.Frame(parent, bg=bg)
+        tk.Frame(fr, bg=C_ACCENT, width=3, height=14).pack(
+            side="left", padx=(0, 7))
+        tk.Label(fr, text=text, bg=bg, fg=fg,
+                 font=("Segoe UI Semibold", 10)).pack(side="left")
+        return fr
+
+    def _mk_entry(self, parent: tk.Widget, var: tk.Variable, width: int,
+                  **kw: Any) -> tk.Entry:
+        """Styled flat entry: subtle border, accent focus ring, dark selection."""
+        return tk.Entry(
+            parent,
+            textvariable=var,
+            bg=kw.pop("bg", C_CARD),
+            fg=kw.pop("fg", C_TEXT),
+            insertbackground=C_TEXT,
+            relief="flat",
+            width=width,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
+            highlightcolor=C_ACCENT,
+            selectbackground=C_ACCENT,
+            selectforeground="#FFFFFF",
+            **kw,
+        )
+
+    @staticmethod
+    def _descendants(widget: tk.Widget) -> list[tk.Widget]:
+        out: list[tk.Widget] = []
+        stack = [widget]
+        while stack:
+            w = stack.pop()
+            out.append(w)
+            stack.extend(w.winfo_children())
+        return out
+
+    def _apply_card_bg(self, card: tk.Widget, color: str) -> None:
+        for w in self._descendants(card):
+            for opt in ("bg", "activebackground"):
+                try:
+                    w.configure(**{opt: color})
+                except tk.TclError:
+                    pass
+
+    def _card_hover(self, card: tk.Widget, is_sel: bool, on: bool) -> None:
+        if is_sel:
+            return
+        if on:
+            self._apply_card_bg(card, C_CARD_HI)
+            return
+        # Defer: Enter/Leave fires per-child, so confirm the pointer really
+        # left the whole card before restoring the resting background.
+        card.after(15, lambda: self._card_hover_settle(card))
+
+    def _card_hover_settle(self, card: tk.Widget) -> None:
+        try:
+            px, py = card.winfo_pointerxy()
+            w = card.winfo_containing(px, py)
+            while w is not None:
+                if str(w) == str(card):
+                    return
+                w = w.master
+            self._apply_card_bg(card, C_CARD)
+        except tk.TclError:
+            pass
+
+    def _wire_card(self, card: tk.Widget, preset_id: str, is_sel: bool,
+                   no_select: tuple[tk.Widget, ...] = ()) -> None:
+        """Pointer affordances on a preset card + its children: hand cursor,
+        hover lift, click-to-select, and mouse-wheel scroll of the gallery.
+        Widgets in `no_select` keep their own click handler."""
+        def _wheel(e: tk.Event) -> str:
+            self.gal_canvas.yview_scroll(int(-e.delta / 120), "units")
+            return "break"
+
+        excluded = {str(w) for w in no_select}
+        for w in self._descendants(card):
+            w.configure(cursor="hand2")
+            w.bind("<Enter>", lambda _e, c=card, s=is_sel: self._card_hover(c, s, True))
+            w.bind("<Leave>", lambda _e, c=card, s=is_sel: self._card_hover(c, s, False))
+            w.bind("<MouseWheel>", _wheel)
+            if str(w) not in excluded:
+                w.bind("<Button-1>", lambda _e, x=preset_id: self.select_preset(x))
+
+    def _bind_scroll_wheel(self, canvas: tk.Canvas,
+                           container: tk.Widget | None = None) -> None:
+        """Mouse-wheel scrolling for a canvas and all children of `container`.
+
+        On Windows <MouseWheel> reaches the widget under the pointer, so the
+        embedded content widgets each need the binding too.
+        """
+        def _wheel(e: tk.Event) -> str:
+            canvas.yview_scroll(int(-e.delta / 120), "units")
+            return "break"
+
+        canvas.bind("<MouseWheel>", _wheel)
+        if container is not None:
+            for w in self._descendants(container):
+                w.bind("<MouseWheel>", _wheel)
 
     def _build_ui(self) -> None:
         # ---- Top Header Bar ------------------------------------------------
-        hdr = tk.Frame(self.win, bg=C_BG, padx=14, pady=8)
+        hdr = tk.Frame(self.win, bg=C_BG, padx=16, pady=10)
         hdr.pack(fill="x")
+        tk.Frame(hdr, bg=C_ACCENT, width=4, height=20).pack(
+            side="left", padx=(0, 10))
         tk.Label(
             hdr,
             text="ZWOOP TRAIL STUDIO",
@@ -1080,11 +1316,11 @@ class TrailStudio:
         ).pack(side="left")
         tk.Label(
             hdr,
-            text="  V1.0 · The Living Motion Effects Engine",
+            text="  V2 · The Living Motion Effects Engine",
             bg=C_BG,
             fg=C_ACCENT_HI,
             font=("Segoe UI", 10),
-        ).pack(side="left")
+        ).pack(side="left", pady=(2, 0))
 
         self.var_enabled = tk.BooleanVar(value=bool(self.working_cfg.get("enabled", True)))
         chk_en = ttk.Checkbutton(
@@ -1092,6 +1328,7 @@ class TrailStudio:
             text="Enable Trails",
             variable=self.var_enabled,
             command=self._on_toggle_enabled,
+            style="OnBg.TCheckbutton",
         )
         chk_en.pack(side="right", padx=6)
 
@@ -1101,7 +1338,8 @@ class TrailStudio:
             text="Live Desktop Preview",
             variable=self.var_live_apply,
             command=self._on_toggle_live_apply,
-        ).pack(side="right", padx=12)
+            style="OnBg.TCheckbutton",
+        ).pack(side="right", padx=14)
 
         self.var_expert = tk.BooleanVar(value=self.expert_mode)
         ttk.Checkbutton(
@@ -1109,10 +1347,19 @@ class TrailStudio:
             text="Expert Mode",
             variable=self.var_expert,
             command=lambda: self.set_mode(bool(self.var_expert.get())),
+            style="OnBg.TCheckbutton",
         ).pack(side="right", padx=6)
 
+        tk.Frame(self.win, bg=C_BORDER, height=1).pack(fill="x")
+
+        # ---- Bottom Action & Status Bar ------------------------------------
+        # Packed BEFORE the expanding body so the packer always reserves its
+        # space — a bottom bar packed last gets squeezed away on short windows.
+        bar = tk.Frame(self.win, bg=C_PANEL, padx=16, pady=10, highlightthickness=1, highlightbackground=C_BORDER)
+        bar.pack(fill="x", side="bottom")
+
         # ---- Main Split Body: Left Notebook + Right Persistent Preview -----
-        body = tk.Frame(self.win, bg=C_BG, padx=12, pady=2)
+        body = tk.Frame(self.win, bg=C_BG, padx=14, pady=6)
         body.pack(fill="both", expand=True)
 
         # Pack right_col FIRST so it always receives its full 368px width
@@ -1150,10 +1397,7 @@ class TrailStudio:
         if not self.expert_mode:
             self._apply_mode_to_notebook()
 
-        # ---- Bottom Action & Status Bar ------------------------------------
-        bar = tk.Frame(self.win, bg=C_PANEL, padx=14, pady=8, highlightthickness=1, highlightbackground=C_BORDER)
-        bar.pack(fill="x", side="bottom")
-
+        # ---- Bottom bar contents (frame packed above the body) -------------
         self.lbl_status = tk.Label(
             bar,
             text="Ready",
@@ -1165,7 +1409,7 @@ class TrailStudio:
 
         ttk.Button(bar, text="Undo", command=self.undo).pack(side="left", padx=(18, 4))
         ttk.Button(bar, text="Redo", command=self.redo).pack(side="left", padx=4)
-        ttk.Button(bar, text="Clear Trails", command=self._on_clear_clicked).pack(side="left", padx=8)
+        ttk.Button(bar, text="Clear Trails", command=self._on_clear_clicked).pack(side="left", padx=10)
 
         ttk.Button(bar, text="Apply", style="Accent.TButton", command=self.apply_changes).pack(side="right", padx=4)
         ttk.Button(bar, text="Save As Preset...", command=self._prompt_save_as).pack(side="right", padx=4)
@@ -1200,11 +1444,11 @@ class TrailStudio:
 
     # ------------------------------------------------------- 0. Appearance
     def _build_appearance_tab(self) -> None:
-        f = tk.Frame(self.tab_appearance, bg=C_PANEL, padx=18, pady=14)
+        f = tk.Frame(self.tab_appearance, bg=C_PANEL, padx=20, pady=16)
         f.pack(fill="both", expand=True)
 
-        ttk.Label(f, text="Creature Size", style="SubHeader.TLabel").grid(
-            row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        self._section(f, "Creature Size").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
 
         ttk.Label(f, text="Body size:", style="Panel.TLabel").grid(
             row=1, column=0, sticky="w", pady=5)
@@ -1216,7 +1460,7 @@ class TrailStudio:
             command=self._on_body_slider,
         ).grid(row=1, column=1, columnspan=2, sticky="ew", pady=5)
         self.lbl_body_size_val = ttk.Label(f, text="100%",
-                                           style="Muted.TLabel", width=8)
+                                           style="Value.TLabel", width=8)
         self.lbl_body_size_val.grid(row=1, column=3, sticky="w", padx=6)
         self.lbl_body_diameter = ttk.Label(f, text="≈ 150 px body",
                                            style="Muted.TLabel")
@@ -1244,9 +1488,9 @@ class TrailStudio:
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
 
         ttk.Separator(f, orient="horizontal").grid(
-            row=5, column=0, columnspan=4, sticky="ew", pady=10)
-        ttk.Label(f, text="Look", style="SubHeader.TLabel").grid(
-            row=6, column=0, columnspan=4, sticky="w", pady=(0, 8))
+            row=5, column=0, columnspan=4, sticky="ew", pady=12)
+        self._section(f, "Look").grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=(0, 10))
 
         ttk.Label(f, text="Theme:", style="Panel.TLabel").grid(
             row=7, column=0, sticky="w", pady=5)
@@ -1276,14 +1520,14 @@ class TrailStudio:
 
     # -------------------------------------------------------- 1. Presets Tab
     def _build_presets_tab(self) -> None:
-        top = tk.Frame(self.tab_presets, bg=C_PANEL, padx=10, pady=8)
+        top = tk.Frame(self.tab_presets, bg=C_PANEL, padx=14, pady=10)
         top.pack(fill="x")
 
         tk.Label(top, text="Search:", bg=C_PANEL, fg=C_TEXT).pack(side="left")
         self.var_search = tk.StringVar()
         self.var_search.trace_add("write", lambda *_: self._rebuild_gallery_cards())
-        ent = tk.Entry(top, textvariable=self.var_search, bg=C_CARD, fg=C_TEXT, insertbackground=C_TEXT, relief="flat", width=18)
-        ent.pack(side="left", padx=(4, 12), ipady=3)
+        ent = self._mk_entry(top, self.var_search, 14)
+        ent.pack(side="left", padx=(6, 12), ipady=4)
 
         tk.Label(top, text="Collection:", bg=C_PANEL, fg=C_TEXT).pack(side="left")
         self.var_cat_filter = tk.StringVar(value="All")
@@ -1292,9 +1536,9 @@ class TrailStudio:
             textvariable=self.var_cat_filter,
             values=["All", "Cosmic", "Elemental", "Ethereal", "Energetic", "Playful", "Experimental", "Legacy", "User"],
             state="readonly",
-            width=13,
+            width=12,
         )
-        cb_cat.pack(side="left", padx=(4, 12))
+        cb_cat.pack(side="left", padx=(6, 12))
         cb_cat.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_gallery_cards())
 
         tk.Label(top, text="Sort:", bg=C_PANEL, fg=C_TEXT).pack(side="left")
@@ -1304,9 +1548,9 @@ class TrailStudio:
             textvariable=self.var_sort,
             values=["category", "name", "performance"],
             state="readonly",
-            width=11,
+            width=10,
         )
-        cb_sort.pack(side="left", padx=(4, 12))
+        cb_sort.pack(side="left", padx=(6, 12))
         cb_sort.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_gallery_cards())
 
         self.var_fav_only = tk.BooleanVar(value=False)
@@ -1317,9 +1561,13 @@ class TrailStudio:
             command=self._rebuild_gallery_cards,
         ).pack(side="left")
 
+        self.lbl_preset_count = tk.Label(
+            top, text="", bg=C_PANEL, fg=C_MUTED, font=("Segoe UI", 8))
+        self.lbl_preset_count.pack(side="right", padx=(10, 2))
+
         # Scrollable canvas for preset cards
         wrap = tk.Frame(self.tab_presets, bg=C_PANEL)
-        wrap.pack(fill="both", expand=True, padx=8, pady=4)
+        wrap.pack(fill="both", expand=True, padx=12, pady=6)
 
         self.gal_canvas = tk.Canvas(wrap, bg=C_PANEL, highlightthickness=0)
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.gal_canvas.yview)
@@ -1334,6 +1582,7 @@ class TrailStudio:
 
         self.gal_canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self._bind_scroll_wheel(self.gal_canvas)
 
         self._rebuild_gallery_cards()
 
@@ -1353,6 +1602,10 @@ class TrailStudio:
         fav_set = set(self.working_cfg.get("favorites", []))
         active_id = self.working_preset.get("id")
 
+        if hasattr(self, "lbl_preset_count"):
+            self.lbl_preset_count.configure(
+                text=f"{len(presets)} shown")
+
         cols = 2
         for idx, p in enumerate(presets):
             r, c = divmod(idx, cols)
@@ -1364,13 +1617,13 @@ class TrailStudio:
             card = tk.Frame(
                 self.gal_inner,
                 bg=bg,
-                padx=8,
-                pady=7,
+                padx=10,
+                pady=9,
                 width=330,
-                highlightthickness=1,
+                highlightthickness=2 if is_sel else 1,
                 highlightbackground=border,
             )
-            card.grid(row=r, column=c, padx=6, pady=5, sticky="nsew")
+            card.grid(row=r, column=c, padx=8, pady=6, sticky="nsew")
 
             # Lazy cached thumbnail (bounded — evict oldest beyond 96)
             if pid not in self._thumb_cache:
@@ -1384,8 +1637,7 @@ class TrailStudio:
             thumb = self._thumb_cache.get(pid)
             if thumb is not None:
                 lbl_img = tk.Label(card, image=thumb, bg=bg, bd=0)
-                lbl_img.pack(side="left", padx=(0, 8))
-                lbl_img.bind("<Button-1>", lambda _e, x=pid: self.select_preset(x))
+                lbl_img.pack(side="left", padx=(0, 10))
 
             info = tk.Frame(card, bg=bg)
             info.pack(side="left", fill="both", expand=True)
@@ -1401,7 +1653,6 @@ class TrailStudio:
                 anchor="w",
             )
             lbl_name.pack(side="left")
-            lbl_name.bind("<Button-1>", lambda _e, x=pid: self.select_preset(x))
 
             star_txt = "★" if pid in fav_set else "☆"
             btn_fav = tk.Button(
@@ -1419,23 +1670,21 @@ class TrailStudio:
             meta_txt = f"{p.get('category', 'custom').upper()} · {len(p.get('layers', []))}L · {p.get('performance_class', 'light')}"
             lbl_meta = tk.Label(info, text=meta_txt, bg=bg, fg=C_CYAN, font=("Segoe UI", 8), anchor="w")
             lbl_meta.pack(fill="x")
-            lbl_meta.bind("<Button-1>", lambda _e, x=pid: self.select_preset(x))
 
             desc_txt = p.get("description", "")
             if len(desc_txt) > 68:
                 desc_txt = desc_txt[:65] + "..."
             lbl_desc = tk.Label(info, text=desc_txt, bg=bg, fg=C_MUTED, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=195)
             lbl_desc.pack(fill="x")
-            lbl_desc.bind("<Button-1>", lambda _e, x=pid: self.select_preset(x))
 
-            card.bind("<Button-1>", lambda _e, x=pid: self.select_preset(x))
+            self._wire_card(card, pid, is_sel, no_select=(btn_fav,))
 
     # ---------------------------------------------------------- 2. Basic Tab
     def _build_basic_tab(self) -> None:
-        f = tk.Frame(self.tab_basic, bg=C_PANEL, padx=18, pady=14)
+        f = tk.Frame(self.tab_basic, bg=C_PANEL, padx=20, pady=16)
         f.pack(fill="both", expand=True)
 
-        ttk.Label(f, text="Quick Trail Controls", style="SubHeader.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        self._section(f, "Quick Trail Controls").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
         # Primary style selector
         ttk.Label(f, text="Primary Trail Style:", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=5)
@@ -1446,11 +1695,11 @@ class TrailStudio:
 
         # Primary & Secondary Color pickers
         ttk.Label(f, text="Primary Head Color:", style="Panel.TLabel").grid(row=2, column=0, sticky="w", pady=5)
-        self.btn_basic_col1 = tk.Button(f, text="#8A3FFC", bg="#8A3FFC", fg="#FFFFFF", width=12, relief="flat", command=lambda: self._pick_basic_color(0))
+        self.btn_basic_col1 = tk.Button(f, text="#8A3FFC", bg="#8A3FFC", fg="#FFFFFF", width=12, relief="flat", cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER, padx=4, pady=2, command=lambda: self._pick_basic_color(0))
         self.btn_basic_col1.grid(row=2, column=1, sticky="w", pady=5)
 
         ttk.Label(f, text="Secondary Tail Color:", style="Panel.TLabel").grid(row=3, column=0, sticky="w", pady=5)
-        self.btn_basic_col2 = tk.Button(f, text="#48CAE4", bg="#48CAE4", fg="#000000", width=12, relief="flat", command=lambda: self._pick_basic_color(1))
+        self.btn_basic_col2 = tk.Button(f, text="#48CAE4", bg="#48CAE4", fg="#000000", width=12, relief="flat", cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER, padx=4, pady=2, command=lambda: self._pick_basic_color(1))
         self.btn_basic_col2.grid(row=3, column=1, sticky="w", pady=5)
 
         # Sliders: Intensity, Opacity, Length, Width, Glow, Speed Reactivity
@@ -1465,10 +1714,10 @@ class TrailStudio:
         ]
         row_i = 4
         for k, label, lo, hi in basic_sliders:
-            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=5)
+            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=4)
             v = tk.DoubleVar(value=1.0)
             self._basic_vars[k] = v
-            lbl_val = ttk.Label(f, text="1.00", style="Muted.TLabel", width=8)
+            lbl_val = ttk.Label(f, text="1.00", style="Value.TLabel", width=8)
             lbl_val.grid(row=row_i, column=2, sticky="w", padx=6)
             sc = ttk.Scale(
                 f,
@@ -1479,12 +1728,12 @@ class TrailStudio:
                 length=240,
                 command=lambda _val, key=k, lv=lbl_val: self._on_basic_slider(key, lv),
             )
-            sc.grid(row=row_i, column=1, sticky="ew", pady=5)
+            sc.grid(row=row_i, column=1, sticky="ew", pady=4)
             row_i += 1
 
         # ---- Motion Composer Lite (V1.3): how trails feel Zwoop's mood --
         row_i += 1
-        ttk.Label(f, text="Motion Composer", style="SubHeader.TLabel").grid(
+        self._section(f, "Motion Composer").grid(
             row=row_i, column=0, columnspan=3, sticky="w", pady=(8, 6))
         row_i += 1
         composer_sliders = [
@@ -1494,10 +1743,10 @@ class TrailStudio:
             ("habituation_to_fade", "Bored -> Fade", 0.0, 1.0),
         ]
         for k, label, lo, hi in composer_sliders:
-            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=5)
+            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(row=row_i, column=0, sticky="w", pady=4)
             v = tk.DoubleVar(value=0.5)
             self._basic_vars[k] = v
-            lbl_val = ttk.Label(f, text="0.50", style="Muted.TLabel", width=8)
+            lbl_val = ttk.Label(f, text="0.50", style="Value.TLabel", width=8)
             lbl_val.grid(row=row_i, column=2, sticky="w", padx=6)
             sc = ttk.Scale(
                 f,
@@ -1508,7 +1757,7 @@ class TrailStudio:
                 length=240,
                 command=lambda _val, key=k, lv=lbl_val: self._on_basic_slider(key, lv),
             )
-            sc.grid(row=row_i, column=1, sticky="ew", pady=5)
+            sc.grid(row=row_i, column=1, sticky="ew", pady=4)
             row_i += 1
 
         # Quality preset & Accessibility toggles
@@ -1546,16 +1795,19 @@ class TrailStudio:
     # ------------------------------------------------------- 3. Advanced Tab
     def _build_advanced_tab(self) -> None:
         # ---- Top Layer Editor Bar (up to 4 layers) -------------------------
-        lbar = tk.Frame(self.tab_advanced, bg=C_CARD, padx=10, pady=6, highlightthickness=1, highlightbackground=C_BORDER)
-        lbar.pack(fill="x", padx=8, pady=(8, 4))
+        lbar = tk.Frame(self.tab_advanced, bg=C_CARD, padx=12, pady=8, highlightthickness=1, highlightbackground=C_BORDER)
+        lbar.pack(fill="x", padx=10, pady=(10, 6))
 
-        tk.Label(lbar, text="LAYERS (1–4):", bg=C_CARD, fg=C_ACCENT_HI, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 8))
-        self.layer_btn_frame = tk.Frame(lbar, bg=C_CARD)
+        lrow1 = tk.Frame(lbar, bg=C_CARD)
+        lrow1.pack(fill="x")
+        self._section(lrow1, "LAYERS (1–4):", bg=C_CARD).pack(
+            side="left", padx=(0, 10))
+        self.layer_btn_frame = tk.Frame(lrow1, bg=C_CARD)
         self.layer_btn_frame.pack(side="left")
 
         ops = tk.Frame(lbar, bg=C_CARD)
-        ops.pack(side="right")
-        ttk.Button(ops, text="+ Add", width=6, command=self._ui_add_layer).pack(side="left", padx=2)
+        ops.pack(fill="x", pady=(6, 0))
+        ttk.Button(ops, text="+ Add", width=6, style="Accent.TButton", command=self._ui_add_layer).pack(side="left", padx=2)
         ttk.Button(ops, text="Dup", width=5, command=self._ui_dup_layer).pack(side="left", padx=2)
         ttk.Button(ops, text="Del", width=5, command=lambda: self.delete_layer()).pack(side="left", padx=2)
         ttk.Button(ops, text="↑", width=3, command=lambda: self.reorder_layer(-1)).pack(side="left", padx=1)
@@ -1567,21 +1819,25 @@ class TrailStudio:
         ttk.Button(ops, text="Reset", width=6, command=lambda: self.reset_layer()).pack(side="left", padx=2)
 
         # ---- Multi-Stop Gradient Editor Panel ------------------------------
-        gbox = tk.Frame(self.tab_advanced, bg=C_CARD, padx=10, pady=6, highlightthickness=1, highlightbackground=C_BORDER)
-        gbox.pack(fill="x", padx=8, pady=4)
+        gbox = tk.Frame(self.tab_advanced, bg=C_CARD, padx=12, pady=8, highlightthickness=1, highlightbackground=C_BORDER)
+        gbox.pack(fill="x", padx=10, pady=6)
 
         gtop = tk.Frame(gbox, bg=C_CARD)
         gtop.pack(fill="x")
-        tk.Label(gtop, text="MULTI-STOP GRADIENT:", bg=C_CARD, fg=C_CYAN, font=("Segoe UI Semibold", 9)).pack(side="left")
+        self._section(gtop, "MULTI-STOP GRADIENT:", bg=C_CARD, fg=C_CYAN).pack(side="left")
 
+        gtop_r = tk.Frame(gtop, bg=C_CARD)
+        gtop_r.pack(side="right")
+        tk.Label(gtop_r, text="Palette:", bg=C_CARD, fg=C_MUTED).pack(side="left")
         self.var_palette_pick = tk.StringVar(value="CosmoTech Violet")
-        cb_pal = ttk.Combobox(gtop, textvariable=self.var_palette_pick, values=list(PRESET_PALETTES.keys()), state="readonly", width=16)
-        cb_pal.pack(side="right", padx=4)
+        cb_pal = ttk.Combobox(gtop_r, textvariable=self.var_palette_pick, values=list(PRESET_PALETTES.keys()), state="readonly", width=16)
+        cb_pal.pack(side="left", padx=(4, 10))
         cb_pal.bind("<<ComboboxSelected>>", self._on_apply_preset_palette)
-        tk.Label(gtop, text="Palette:", bg=C_CARD, fg=C_MUTED).pack(side="right")
+        ttk.Button(gtop_r, text="- Stop", width=6, command=lambda: self.remove_gradient_stop()).pack(side="left", padx=2)
+        ttk.Button(gtop_r, text="+ Stop", width=6, command=lambda: self.add_gradient_stop(0.5, "#48CAE4", 0.85)).pack(side="left", padx=2)
 
-        self.grad_canvas = tk.Canvas(gbox, height=28, bg=C_BG, highlightthickness=1, highlightbackground=C_BORDER)
-        self.grad_canvas.pack(fill="x", pady=4)
+        self.grad_canvas = tk.Canvas(gbox, height=30, bg=C_BG, highlightthickness=1, highlightbackground=C_BORDER, cursor="sb_h_double_arrow")
+        self.grad_canvas.pack(fill="x", pady=(6, 4))
         self.grad_canvas.bind("<Button-1>", self._on_grad_canvas_click)
         self.grad_canvas.bind("<B1-Motion>", self._on_grad_canvas_drag)
         self.grad_canvas.bind("<Configure>", lambda _e: self._draw_gradient_bar())
@@ -1589,34 +1845,31 @@ class TrailStudio:
         gctrl = tk.Frame(gbox, bg=C_CARD)
         gctrl.pack(fill="x")
         tk.Label(gctrl, text="Stop:", bg=C_CARD, fg=C_TEXT).pack(side="left")
-        self.cb_stop_sel = ttk.Combobox(gctrl, state="readonly", width=10)
+        self.cb_stop_sel = ttk.Combobox(gctrl, state="readonly", width=9)
         self.cb_stop_sel.pack(side="left", padx=4)
         self.cb_stop_sel.bind("<<ComboboxSelected>>", self._on_stop_selected)
 
         tk.Label(gctrl, text="Pos:", bg=C_CARD, fg=C_TEXT).pack(side="left", padx=(6, 2))
         self.var_stop_pos = tk.DoubleVar(value=0.0)
-        sp_pos = ttk.Scale(gctrl, from_=0.0, to=1.0, variable=self.var_stop_pos, orient="horizontal", length=90, command=self._on_stop_slider_changed)
+        sp_pos = ttk.Scale(gctrl, from_=0.0, to=1.0, variable=self.var_stop_pos, orient="horizontal", length=80, command=self._on_stop_slider_changed)
         sp_pos.pack(side="left", padx=2)
 
         tk.Label(gctrl, text="Hex:", bg=C_CARD, fg=C_TEXT).pack(side="left", padx=(6, 2))
         self.var_stop_hex = tk.StringVar(value="#8A3FFC")
-        ent_hex = tk.Entry(gctrl, textvariable=self.var_stop_hex, bg=C_PANEL, fg=C_TEXT, width=8, relief="flat")
-        ent_hex.pack(side="left", padx=2)
+        ent_hex = self._mk_entry(gctrl, self.var_stop_hex, 8, bg=C_PANEL)
+        ent_hex.pack(side="left", padx=2, ipady=2)
         ent_hex.bind("<Return>", self._on_stop_hex_entered)
-        self.btn_stop_pick = tk.Button(gctrl, text="Pick", bg="#8A3FFC", fg="#FFF", width=5, relief="flat", command=self._on_pick_stop_color)
+        self.btn_stop_pick = tk.Button(gctrl, text="Pick", bg="#8A3FFC", fg="#FFF", width=5, relief="flat", cursor="hand2", highlightthickness=1, highlightbackground=C_BORDER, command=self._on_pick_stop_color)
         self.btn_stop_pick.pack(side="left", padx=3)
 
         tk.Label(gctrl, text="Alpha:", bg=C_CARD, fg=C_TEXT).pack(side="left", padx=(6, 2))
         self.var_stop_op = tk.DoubleVar(value=1.0)
-        sp_op = ttk.Scale(gctrl, from_=0.0, to=1.0, variable=self.var_stop_op, orient="horizontal", length=80, command=self._on_stop_slider_changed)
+        sp_op = ttk.Scale(gctrl, from_=0.0, to=1.0, variable=self.var_stop_op, orient="horizontal", length=70, command=self._on_stop_slider_changed)
         sp_op.pack(side="left", padx=2)
 
-        ttk.Button(gctrl, text="+ Stop", width=6, command=lambda: self.add_gradient_stop(0.5, "#48CAE4", 0.85)).pack(side="right", padx=2)
-        ttk.Button(gctrl, text="- Stop", width=6, command=lambda: self.remove_gradient_stop()).pack(side="right", padx=2)
-
         # ---- Grouped Sub-Notebook for 80+ Schema Parameters ----------------
-        self.adv_sub_nb = ttk.Notebook(self.tab_advanced)
-        self.adv_sub_nb.pack(fill="both", expand=True, padx=8, pady=4)
+        self.adv_sub_nb = ttk.Notebook(self.tab_advanced, style="Sub.TNotebook")
+        self.adv_sub_nb.pack(fill="both", expand=True, padx=6, pady=4)
 
         self._param_vars: dict[str, tk.Variable] = {}
         self._param_rows: dict[str, tuple[tk.Widget, ...]] = {}
@@ -1641,7 +1894,7 @@ class TrailStudio:
     def _populate_param_group_tab(self, parent: ttk.Frame, group_key: str) -> None:
         canvas = tk.Canvas(parent, bg=C_PANEL, highlightthickness=0)
         sb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        inner = tk.Frame(canvas, bg=C_PANEL, padx=12, pady=8)
+        inner = tk.Frame(canvas, bg=C_PANEL, padx=16, pady=10)
 
         inner.bind("<Configure>", lambda _e, c=canvas: c.configure(scrollregion=c.bbox("all")))
         canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -1654,9 +1907,9 @@ class TrailStudio:
             meta = PARAM_SCHEMA[key]
             ptype = meta["type"]
             lbl = ttk.Label(inner, text=meta["label"] + ":", style="Panel.TLabel", width=24, anchor="w")
-            lbl.grid(row=r_idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            lbl.grid(row=r_idx, column=0, sticky="w", pady=4, padx=(0, 8))
 
-            val_lbl = ttk.Label(inner, text="", style="Muted.TLabel", width=10)
+            val_lbl = ttk.Label(inner, text="", style="Value.TLabel", width=10)
             val_lbl.grid(row=r_idx, column=2, sticky="w", padx=6)
             self._param_val_labels[key] = val_lbl
 
@@ -1668,11 +1921,11 @@ class TrailStudio:
                     variable=var,
                     command=lambda k=key: self._on_adv_param_changed(k),
                 )
-                ctrl.grid(row=r_idx, column=1, columnspan=2, sticky="w", pady=3)
+                ctrl.grid(row=r_idx, column=1, columnspan=2, sticky="w", pady=4)
             elif ptype == "enum":
                 var = tk.StringVar(value=str(meta["default"]))
                 ctrl = ttk.Combobox(inner, textvariable=var, values=list(meta["choices"]), state="readonly", width=18)
-                ctrl.grid(row=r_idx, column=1, sticky="w", pady=3)
+                ctrl.grid(row=r_idx, column=1, sticky="w", pady=4)
                 ctrl.bind("<<ComboboxSelected>>", lambda _e, k=key: self._on_adv_param_changed(k))
             elif ptype == "color":
                 var = tk.StringVar(value=str(meta["default"]))
@@ -1683,9 +1936,12 @@ class TrailStudio:
                     fg="#FFFFFF",
                     width=12,
                     relief="flat",
+                    cursor="hand2",
+                    highlightthickness=1,
+                    highlightbackground=C_BORDER,
                     command=lambda k=key: self._on_pick_schema_color(k),
                 )
-                ctrl.grid(row=r_idx, column=1, sticky="w", pady=3)
+                ctrl.grid(row=r_idx, column=1, sticky="w", pady=4)
             else:
                 var = tk.DoubleVar(value=float(meta["default"]))
                 ctrl = ttk.Scale(
@@ -1697,17 +1953,19 @@ class TrailStudio:
                     length=220,
                     command=lambda _v, k=key: self._on_adv_param_changed(k),
                 )
-                ctrl.grid(row=r_idx, column=1, sticky="ew", pady=3)
+                ctrl.grid(row=r_idx, column=1, sticky="ew", pady=4)
 
             self._param_vars[key] = var
             self._param_rows[key] = (lbl, ctrl, val_lbl)
 
+        self._bind_scroll_wheel(canvas, inner)
+
     # ---------------------------------------------- 4. Preview & Reactivity Tab
     def _build_preview_tab(self) -> None:
-        f = tk.Frame(self.tab_preview, bg=C_PANEL, padx=18, pady=14)
+        f = tk.Frame(self.tab_preview, bg=C_PANEL, padx=20, pady=16)
         f.pack(fill="both", expand=True)
 
-        ttk.Label(f, text="Simulation & Flight Path Controls", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 8))
+        self._section(f, "Simulation & Flight Path Controls").pack(anchor="w", pady=(0, 10))
 
         row1 = tk.Frame(f, bg=C_PANEL)
         row1.pack(fill="x", pady=4)
@@ -1737,8 +1995,8 @@ class TrailStudio:
         self.var_prev_scrub = tk.DoubleVar(value=0.0)
         ttk.Scale(row4, from_=0.0, to=8.0, variable=self.var_prev_scrub, orient="horizontal", length=240, command=self._on_scrub_preview).pack(side="left", padx=6)
 
-        ttk.Separator(f, orient="horizontal").pack(fill="x", pady=14)
-        ttk.Label(f, text="Live Telemetry & Engine Diagnostics", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Separator(f, orient="horizontal").pack(fill="x", pady=16)
+        self._section(f, "Live Telemetry & Engine Diagnostics").pack(anchor="w", pady=(0, 10))
 
         self.lbl_diag = tk.Label(
             f,
@@ -1750,15 +2008,17 @@ class TrailStudio:
             anchor="nw",
             padx=12,
             pady=10,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
         )
         self.lbl_diag.pack(fill="x", pady=4)
 
     # ------------------------------------------- 5. Management & Randomize Tab
     def _build_manage_tab(self) -> None:
-        f = tk.Frame(self.tab_manage, bg=C_PANEL, padx=18, pady=14)
+        f = tk.Frame(self.tab_manage, bg=C_PANEL, padx=20, pady=16)
         f.pack(fill="both", expand=True)
 
-        ttk.Label(f, text="Preset Library Management", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 8))
+        self._section(f, "Preset Library Management").pack(anchor="w", pady=(0, 10))
         p_btns = tk.Frame(f, bg=C_PANEL)
         p_btns.pack(fill="x", pady=4)
         ttk.Button(p_btns, text="Save As New Preset...", style="Accent.TButton", command=self._prompt_save_as).pack(side="left", padx=4)
@@ -1771,54 +2031,60 @@ class TrailStudio:
         ttk.Button(io_btns, text="Import Preset (.json)...", command=self._ui_import_preset).pack(side="left", padx=4)
         ttk.Button(io_btns, text="Export Preset (.json)...", command=self._ui_export_preset).pack(side="left", padx=4)
 
-        ttk.Separator(f, orient="horizontal").pack(fill="x", pady=14)
-        ttk.Label(f, text="Controlled Randomizer & Recipe Engine", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Separator(f, orient="horizontal").pack(fill="x", pady=16)
+        self._section(f, "Controlled Randomizer & Recipe Engine").pack(anchor="w", pady=(0, 10))
 
         r_row1 = tk.Frame(f, bg=C_PANEL)
         r_row1.pack(fill="x", pady=4)
         tk.Label(r_row1, text="Randomize Mode:", bg=C_PANEL, fg=C_TEXT).pack(side="left")
         self.var_rand_mode = tk.StringVar(value="variation")
-        ttk.Combobox(r_row1, textvariable=self.var_rand_mode, values=list(RANDOMIZER_MODES), state="readonly", width=15).pack(side="left", padx=8)
+        ttk.Combobox(r_row1, textvariable=self.var_rand_mode, values=list(RANDOMIZER_MODES), state="readonly", width=10).pack(side="left", padx=6)
 
-        tk.Label(r_row1, text="Seed (optional):", bg=C_PANEL, fg=C_TEXT).pack(side="left", padx=(12, 4))
+        tk.Label(r_row1, text="Seed (optional):", bg=C_PANEL, fg=C_TEXT).pack(side="left", padx=(10, 4))
         self.var_rand_seed = tk.StringVar(value="")
-        tk.Entry(r_row1, textvariable=self.var_rand_seed, bg=C_CARD, fg=C_TEXT, width=12, relief="flat").pack(side="left", padx=4)
+        self._mk_entry(r_row1, self.var_rand_seed, 8).pack(side="left", padx=4, ipady=3)
 
-        ttk.Button(r_row1, text="Roll Random!", style="Accent.TButton", command=lambda: self._ui_run_randomizer(use_typed_seed=False)).pack(side="left", padx=6)
-        ttk.Button(r_row1, text="Run Seed", command=lambda: self._ui_run_randomizer(use_typed_seed=True)).pack(side="left", padx=4)
-        ttk.Button(r_row1, text="Undo Roll", command=self._ui_undo_randomizer).pack(side="left", padx=4)
+        ttk.Button(r_row1, text="Roll Random!", style="Accent.TButton", command=lambda: self._ui_run_randomizer(use_typed_seed=False)).pack(side="left", padx=(10, 4))
+        ttk.Button(r_row1, text="Run Seed", style="Mini.TButton", command=lambda: self._ui_run_randomizer(use_typed_seed=True)).pack(side="left", padx=2)
+        ttk.Button(r_row1, text="Undo Roll", style="Mini.TButton", command=self._ui_undo_randomizer).pack(side="left", padx=2)
 
-        # Lock checkboxes
-        tk.Label(f, text="Parameter Locks (checked categories stay unchanged):", bg=C_PANEL, fg=C_MUTED).pack(anchor="w", pady=(10, 4))
-        l_frame = tk.Frame(f, bg=C_PANEL)
+        # Lock checkboxes — grouped in a bordered card for visual structure
+        tk.Label(f, text="Parameter Locks (checked categories stay unchanged):", bg=C_PANEL, fg=C_MUTED).pack(anchor="w", pady=(12, 6))
+        l_frame = tk.Frame(f, bg=C_CARD, padx=12, pady=8,
+                           highlightthickness=1, highlightbackground=C_BORDER)
         l_frame.pack(fill="x", pady=2)
         self.rand_lock_vars: dict[str, tk.BooleanVar] = {}
         for i, lk in enumerate(LOCK_KEYS):
             v = tk.BooleanVar(value=False)
             self.rand_lock_vars[lk] = v
-            ttk.Checkbutton(l_frame, text=lk.capitalize(), variable=v).grid(row=i // 4, column=i % 4, sticky="w", padx=10, pady=2)
+            ttk.Checkbutton(l_frame, text=lk.capitalize(), variable=v, style="OnCard.TCheckbutton").grid(row=i // 4, column=i % 4, sticky="w", padx=10, pady=3)
 
         # Shareable recipe string
         rec_row = tk.Frame(f, bg=C_PANEL)
-        rec_row.pack(fill="x", pady=(12, 4))
+        rec_row.pack(fill="x", pady=(14, 4))
         tk.Label(rec_row, text="Shareable Recipe:", bg=C_PANEL, fg=C_TEXT).pack(side="left")
         self.var_recipe_str = tk.StringVar(value="")
-        tk.Entry(rec_row, textvariable=self.var_recipe_str, bg=C_CARD, fg=C_CYAN, width=42, relief="flat").pack(side="left", padx=8)
+        self._mk_entry(rec_row, self.var_recipe_str, 42, fg=C_CYAN).pack(side="left", padx=8, ipady=3)
         ttk.Button(rec_row, text="Apply Recipe", command=self._ui_apply_recipe).pack(side="left", padx=4)
 
     # ------------------------------------------- Right Persistent Preview Dock
     def _build_right_preview_dock(self, parent: tk.Frame) -> None:
-        pad = tk.Frame(parent, bg=C_PANEL, padx=10, pady=10)
+        pad = tk.Frame(parent, bg=C_PANEL, padx=12, pady=12)
         pad.pack(fill="both", expand=True)
 
+        title_row = tk.Frame(pad, bg=C_PANEL)
+        title_row.pack(fill="x")
+        tk.Label(
+            title_row, text="●", bg=C_PANEL, fg=C_OK, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 6))
         self.lbl_dock_title = tk.Label(
-            pad,
+            title_row,
             text="LIVE ENGINE PREVIEW",
             bg=C_PANEL,
             fg=C_ACCENT_HI,
             font=("Segoe UI Semibold", 10),
         )
-        self.lbl_dock_title.pack(anchor="w")
+        self.lbl_dock_title.pack(side="left")
 
         self.lbl_active_preset_name = tk.Label(
             pad,
@@ -1827,14 +2093,14 @@ class TrailStudio:
             fg=C_TEXT,
             font=("Segoe UI Semibold", 12),
         )
-        self.lbl_active_preset_name.pack(anchor="w", pady=(0, 6))
+        self.lbl_active_preset_name.pack(anchor="w", pady=(0, 8))
 
         self.prev_canvas = tk.Canvas(
             pad, width=340, height=230, bg=C_BG, highlightthickness=1, highlightbackground=C_BORDER
         )
         self.prev_canvas.pack()
 
-        pbar = tk.Frame(pad, bg=C_PANEL, pady=6)
+        pbar = tk.Frame(pad, bg=C_PANEL, pady=8)
         pbar.pack(fill="x")
         self.btn_pause_prev = ttk.Button(pbar, text="Pause", width=8, command=self._on_toggle_pause_preview)
         self.btn_pause_prev.pack(side="left")
@@ -1854,8 +2120,10 @@ class TrailStudio:
             font=("Consolas", 8),
             justify="left",
             anchor="nw",
-            padx=8,
+            padx=10,
             pady=8,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
         )
         self.dock_layer_info.pack(fill="x")
 
@@ -1867,8 +2135,10 @@ class TrailStudio:
             font=("Consolas", 8),
             justify="left",
             anchor="nw",
-            padx=8,
-            pady=6,
+            padx=10,
+            pady=7,
+            highlightthickness=1,
+            highlightbackground=C_BORDER,
         )
         self.lbl_live_stats.pack(fill="x", pady=(8, 0))
 
@@ -1901,8 +2171,8 @@ class TrailStudio:
             self.var_basic_family.set(lyr.get("family", "ribbon"))
             c1 = lyr.get("base_color", "#8A3FFC")
             c2 = lyr.get("secondary_color", "#48CAE4")
-            self.btn_basic_col1.configure(text=c1, bg=c1)
-            self.btn_basic_col2.configure(text=c2, bg=c2)
+            self.btn_basic_col1.configure(text=c1, bg=c1, activebackground=c1)
+            self.btn_basic_col2.configure(text=c2, bg=c2, activebackground=c2)
 
             self._basic_vars["global_intensity"].set(float(self.working_cfg.get("global_intensity", 0.85)))
             self._basic_vars["global_opacity"].set(float(self.working_cfg.get("global_opacity", 0.90)))
@@ -1938,11 +2208,14 @@ class TrailStudio:
                 btn = tk.Button(
                     self.layer_btn_frame,
                     text=f"{en_tag} L{i + 1}: {l.get('family', 'ribbon')}{solo_tag}",
-                    bg=C_ACCENT if is_cur else C_PANEL,
+                    bg=C_ACCENT if is_cur else C_RAISED,
                     fg="#FFFFFF" if is_cur else C_TEXT,
                     relief="flat",
-                    padx=8,
-                    pady=2,
+                    padx=9,
+                    pady=3,
+                    cursor="hand2",
+                    activebackground=C_ACCENT_HI if is_cur else C_CARD_HI,
+                    font=("Segoe UI", 9),
                     command=lambda idx=i: self._on_select_layer(idx),
                 )
                 btn.pack(side="left", padx=2)
@@ -1968,7 +2241,7 @@ class TrailStudio:
                 if meta["type"] == "color" and key in self._param_rows:
                     btn_c = self._param_rows[key][1]
                     try:
-                        btn_c.configure(bg=str(val))
+                        btn_c.configure(bg=str(val), activebackground=str(val))
                     except tk.TclError:
                         pass
 
@@ -2010,7 +2283,7 @@ class TrailStudio:
         self.var_stop_hex.set(str(st["color"]))
         self.var_stop_op.set(float(st["opacity"]))
         try:
-            self.btn_stop_pick.configure(bg=str(st["color"]))
+            self.btn_stop_pick.configure(bg=str(st["color"]), activebackground=str(st["color"]))
         except tk.TclError:
             pass
         self._draw_gradient_bar()
@@ -2019,7 +2292,7 @@ class TrailStudio:
         if not hasattr(self, "grad_canvas") or self.grad_canvas is None:
             return
         w = max(260, self.grad_canvas.winfo_width())
-        h = 28
+        h = 30
         stops = self.active_layer.get("gradient_stops", [])
         u = np.linspace(0.0, 1.0, w, dtype=np.float32)
         rgb, alpha = sample_gradient(stops, u, interp=self.active_layer.get("gradient_interp", "smooth"))
@@ -2123,6 +2396,7 @@ class TrailStudio:
     def _on_toggle_enabled(self) -> None:
         if self._suppress_callbacks:
             return
+        self._record_undo()
         self.working_cfg["enabled"] = bool(self.var_enabled.get())
         self._mark_modified()
 
@@ -2164,6 +2438,7 @@ class TrailStudio:
             return
         val = float(self._basic_vars[key].get())
         lbl.configure(text=f"{val:.2f}")
+        self._record_undo_coalesced(f"basic.{key}")
         if key in ("global_intensity", "global_opacity", "speed_reactivity"):
             self.working_cfg[key] = val
         elif key in ("energy_to_dim", "arousal_to_glow",
@@ -2181,12 +2456,14 @@ class TrailStudio:
     def _on_basic_quality_changed(self, _event=None) -> None:
         if self._suppress_callbacks:
             return
+        self._record_undo()
         self.working_cfg.setdefault("quality", {})["preset"] = self.var_basic_quality.get()
         self._mark_modified()
 
     def _on_basic_toggles_changed(self) -> None:
         if self._suppress_callbacks:
             return
+        self._record_undo()
         self.working_preset.setdefault("behavior", {})["enabled"] = bool(self.var_react_toggle.get())
         q = self.working_cfg.setdefault("quality", {})
         q["reduced_motion"] = bool(self.var_red_motion.get())
@@ -2198,6 +2475,7 @@ class TrailStudio:
         if 0 <= idx < len(layers):
             if self.selected_layer_idx == idx:
                 # Clicking already-selected layer button toggles its enabled state
+                self._record_undo()
                 layers[idx]["enabled"] = not bool(layers[idx].get("enabled", True))
                 self._mark_modified()
             else:
@@ -2241,6 +2519,7 @@ class TrailStudio:
             return
         stops = self.active_layer.get("gradient_stops", [])
         if 0 <= self.selected_stop_idx < len(stops):
+            self._record_undo_coalesced("grad.stop")
             st = stops[self.selected_stop_idx]
             st["position"] = float(np.clip(self.var_stop_pos.get(), 0.0, 1.0))
             st["opacity"] = float(np.clip(self.var_stop_op.get(), 0.0, 1.0))
@@ -2275,8 +2554,15 @@ class TrailStudio:
         if not (0 <= self.selected_stop_idx < len(stops)):
             return
         u = float(np.clip((event.x - 4) / max(1, w - 8), 0.0, 1.0))
+        self._record_undo_coalesced("grad.drag")
         stops[self.selected_stop_idx]["position"] = u
-        self.var_stop_pos.set(u)
+        # Update the slider var under suppression — the direct mutation
+        # above is the single source; a trace here would double-record.
+        self._suppress_callbacks = True
+        try:
+            self.var_stop_pos.set(u)
+        finally:
+            self._suppress_callbacks = False
         self._draw_gradient_bar()
         self._mark_modified()
 
@@ -2300,7 +2586,13 @@ class TrailStudio:
             elif meta["type"] == "int":
                 self._param_val_labels[key].configure(text=f"{val} {meta.get('unit', '')}")
 
-        self.set_layer_param(key, val)
+        if meta["type"] in ("int", "float"):
+            # ttk.Scale gestures: coalesce to one undo step per drag —
+            # otherwise a single sweep floods the 40-entry undo stack.
+            self._record_undo_coalesced(f"adv.{key}")
+            self._set_layer_param(key, val)
+        else:
+            self.set_layer_param(key, val)
         if key == "family":
             self._sync_all_widgets()
 

@@ -41,6 +41,7 @@ on CPython 3.15 / Windows 11):
 | +M7 behavior×space | 161 | pass |
 | +M8 trail reactivity | 175 | pass |
 | +M9 config/controls | 189 | pass (1 skipped: symlink privilege) |
+| +polish pass | 199 | pass (1 skipped: symlink privilege) |
 
 Performance (`tools/bench.py 90`, this machine):
 
@@ -95,7 +96,7 @@ inside the region. `SOAK OK`.
 
 | # | Check | Method | Status |
 |---|-------|--------|--------|
-| 1 | Full regression suite | `unittest discover` | **PASS** 189 (1 skip: symlink needs privilege) |
+| 1 | Full regression suite | `unittest discover` | **PASS** 199 (1 skip: symlink needs privilege) |
 | 2 | Sim/render perf budget | `tools/bench.py` | **PASS** (numbers above) |
 | 3 | Long-run stability/leaks | `tools/soak.py` | **PASS** 3 sim-min, flat mem |
 | 4 | Spatial observation correctness | live probe on dev machine | **PASS** — 15 windows, 4 work-areas, taskbar + focus rects |

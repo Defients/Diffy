@@ -26,7 +26,8 @@ from .trails.engine import TrailEngine
 from .trails.presets import BUNDLED_PRESETS, PresetStore
 from .trails.schema import QUALITY_BUDGETS, QUALITY_LEVELS
 from .ui.trail_studio import TrailStudio
-from .platform_win.defs import set_dpi_awareness
+from .platform_win.defs import (set_dpi_awareness, user32, HWND_TOPMOST,
+                                SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE)
 from .platform_win.monitors import build_region, Awareness, enum_monitors
 from .platform_win.spatial import SpatialObserver
 from .platform_win.overlay import (
@@ -113,6 +114,7 @@ class ZwoopApp:
         self._trail_error_count = 0
         self._shutdown_done = False
         self._last_vp_change = 0.0
+        self._topmost_next = 0.0
         self.frame_prof = FrameProfiler()  # honest frame telemetry (V1.3)
 
     # ------------------------------------------------------------ setup
@@ -506,6 +508,14 @@ class ZwoopApp:
                     log.error("render failed:\n%s", traceback.format_exc())
                     time.sleep(0.1)
 
+                # Keep the overlays at the head of the topmost band:
+                # WS_EX_TOPMOST places a window in the band, but every
+                # other topmost window (newly opened "always on top"
+                # apps, flyouts) stacks above us until we re-assert.
+                if now >= self._topmost_next:
+                    self._topmost_next = now + 0.35
+                    self._assert_topmost()
+
                 self._tick_bench()
 
                 # ---- pacing ------------------------------------------
@@ -518,6 +528,23 @@ class ZwoopApp:
                     break
         finally:
             self.shutdown()
+
+    def _assert_topmost(self):
+        """Hoist the overlays to the top of the topmost z-order band.
+
+        SetWindowPos(HWND_TOPMOST) on an already-topmost window raises it
+        above all *other* topmost windows — a cheap no-op when we're
+        already on top. The trail slots directly beneath the creature so
+        both stay above everything else in the band."""
+        ow = self.overlay
+        if not (ow and ow.hwnd and ow.visible):
+            return
+        user32.SetWindowPos(ow.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        tw = self.trail_overlay
+        if tw and tw.hwnd and tw.visible:
+            user32.SetWindowPos(tw.hwnd, ow.hwnd, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
     def _step_and_render_trails(self, dt_frame: float, snap: dict):
         if not self.trail_engine or not self.trail_overlay:

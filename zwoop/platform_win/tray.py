@@ -18,7 +18,9 @@ from .defs import (ICONINFO, BITMAPINFO, DIB_RGB_COLORS, NOTIFYICONDATAW,
                    WM_LBUTTONDBLCLK, WM_DESTROY, WM_QUIT, WNDCLASSEXW,
                    MF_STRING, MF_SEPARATOR, MF_CHECKED, MF_POPUP, MF_GRAYED,
                    TPM_LEFTALIGN, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-                   TPM_NONOTIFY, POINT, user32, gdi32, kernel32, shell32)
+                   TPM_NONOTIFY, POINT, IMAGE_ICON, LR_LOADFROMFILE,
+                   SM_CXSMICON, user32, gdi32, kernel32, shell32)
+from ..icons import icon_path
 
 log = logging.getLogger("zwoop.tray")
 
@@ -58,7 +60,7 @@ class TrayIcon:
             kernel32.GetModuleHandleW(None), None)
         if not self.hwnd:
             raise OSError("tray window creation failed")
-        self.hicon = self._make_orb_icon()
+        self.hicon = self._load_file_icon() or self._make_orb_icon()
         self._notify(NIM_ADD)
 
     def _register(self, name):
@@ -103,6 +105,18 @@ class TrayIcon:
             log.warning("Shell_NotifyIconW op=%d failed", op)
 
     # ------------------------------------------------------------- icon
+    def _load_file_icon(self):
+        """HICON for Zwoop-icon.ico at the shell's small-icon size.
+
+        Returns None when the ico isn't on disk (dev checkout without a
+        generated icon) — the caller falls back to the procedural orb."""
+        path = icon_path()
+        if not path:
+            return None
+        px = user32.GetSystemMetrics(SM_CXSMICON) or 16
+        return user32.LoadImageW(
+            None, path, IMAGE_ICON, px, px, LR_LOADFROMFILE) or None
+
     def _make_orb_icon(self, px=32):
         """Procedural violet orb icon — a miniature Zwoop."""
         y, x = np.mgrid[0:px, 0:px]

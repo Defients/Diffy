@@ -65,6 +65,12 @@ MWMO_INPUTAVAILABLE = 0x0004
 MONITORINFOF_PRIMARY = 0x00000001
 MONITOR_DEFAULTTONEAREST = 0x00000002
 
+# icons
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
+SM_CXICON = 11
+SM_CXSMICON = 49
+
 DPI_AWARENESS_PER_MONITOR_V2 = ctypes.c_void_p(-4)
 
 
@@ -222,6 +228,10 @@ user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
 user32.LoadCursorW.restype = wintypes.HANDLE
 user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
 user32.LoadIconW.restype = wintypes.HICON
+user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR,
+                              wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                              wintypes.UINT]
+user32.LoadImageW.restype = wintypes.HANDLE
 user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]

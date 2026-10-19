@@ -21,7 +21,7 @@ python -m zwoop --preset solar_flare --studio
 ```
 
 ### Open Trail Studio from the System Tray
-- **Double-click** the Zwoop violet orb icon in the Windows system tray, OR
+- **Double-click** the Zwoop icon in the Windows system tray, OR
 - **Right-click** the tray icon and choose **Open Trail Studio...** (or navigate into the **Trails** submenu for quick toggles, presets, intensity, quality, and trail clearing).
 
 ---

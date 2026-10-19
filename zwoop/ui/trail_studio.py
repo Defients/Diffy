@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ..icons import icon_path
 from ..render.rasterizer import Rasterizer
 from ..trails.engine import TrailEngine
 from ..trails.presets import BUNDLED_PRESETS, PresetStore
@@ -923,6 +924,12 @@ class TrailStudio:
         self.win.geometry("1120x756")
         self.win.minsize(980, 660)
         self.win.configure(bg=C_BG)
+        try:
+            _ico = icon_path()
+            if _ico:
+                self.win.iconbitmap(_ico)
+        except Exception as e:
+            log.debug("studio window icon: %s", e)
         self.win.protocol("WM_DELETE_WINDOW", self.close_window)
 
         self._configure_ttk_styles()

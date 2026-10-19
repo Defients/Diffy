@@ -278,9 +278,13 @@ class TrailStudio:
         on_apply: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
         on_clear_trails: Callable[[], None] | None = None,
         theme_name: str = "cosmos",
+        on_commit: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     ):
         self.store = preset_store or PresetStore()
+        # on_apply  -> live preview only: update the running desktop engine.
+        # on_commit -> apply + persist to disk (explicit Apply/Revert/select).
         self.on_apply = on_apply or (lambda cfg, preset: None)
+        self.on_commit = on_commit or self.on_apply
         self.on_clear_trails = on_clear_trails or (lambda: None)
         self.theme_name = theme_name
 
@@ -363,6 +367,7 @@ class TrailStudio:
         self._refresh_status_bar()
 
     def select_preset(self, preset_id: str) -> dict[str, Any]:
+        """Choosing a preset is an explicit committed action (applies + saves)."""
         p = self.store.get(preset_id)
         if p is None:
             raise ValidationError(f"Preset '{preset_id}' not found")
@@ -373,10 +378,11 @@ class TrailStudio:
         self.selected_layer_idx = 0
         self.selected_stop_idx = 0
         self.unsaved_changes = False
+        self.committed_cfg = copy.deepcopy(self.working_cfg)
+        self.committed_preset = copy.deepcopy(self.working_preset)
         self.preview_engine.load_preset(copy.deepcopy(p), clear_existing=True)
         self._warm_preview_engine()
-        if self.live_desktop_apply:
-            self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
+        self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self._sync_all_widgets()
         return copy.deepcopy(self.working_preset)
 
@@ -413,20 +419,23 @@ class TrailStudio:
         return True
 
     def apply_changes(self) -> None:
+        """Commit working state: adopt as committed + persist to disk."""
         self.committed_cfg = copy.deepcopy(self.working_cfg)
         self.committed_preset = copy.deepcopy(self.working_preset)
         self.unsaved_changes = False
-        self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
+        self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self._refresh_status_bar()
 
     def revert_changes(self) -> None:
+        """Restore last committed state into the editor and the desktop."""
         self._record_undo()
         self.working_cfg = copy.deepcopy(self.committed_cfg)
         self.working_preset = copy.deepcopy(self.committed_preset)
         self.unsaved_changes = False
         self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
         self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=True)
-        self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
+        # Commit path so the desktop engine AND disk return to committed state
+        self.on_commit(copy.deepcopy(self.committed_cfg), copy.deepcopy(self.committed_preset))
         self._sync_all_widgets()
 
     def reset_to_bundled(self) -> None:
@@ -446,9 +455,44 @@ class TrailStudio:
             favs.append(pid)
             is_fav = True
         self.working_cfg["favorites"] = favs
-        self.on_apply(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
+        self.committed_cfg["favorites"] = list(favs)
+        self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self._rebuild_gallery_cards()
         return is_fav
+
+    def sync_from_app(self, trails_cfg: dict[str, Any],
+                      preset: dict[str, Any] | None = None) -> None:
+        """Fold an externally-committed change (e.g. tray menu) into state.
+
+        Scalar changes merge into both committed and working config while
+        preserving in-flight preset edits. A preset hand-off replaces both
+        committed and working presets outright.
+        """
+        if preset is not None:
+            self.committed_preset = copy.deepcopy(preset)
+            self.working_preset = copy.deepcopy(preset)
+            self.unsaved_changes = False
+            self.selected_layer_idx = 0
+            self.preview_engine.load_preset(
+                copy.deepcopy(preset), clear_existing=True)
+
+        self.committed_cfg = copy.deepcopy(trails_cfg)
+        self.working_cfg = copy.deepcopy(trails_cfg)
+
+        # Committed preset pointers must always reflect committed_preset
+        self.committed_cfg["active_preset"] = self.committed_preset["id"]
+        bundled = BUNDLED_PRESETS.get(self.committed_preset["id"])
+        self.committed_cfg["custom_working"] = (
+            None if bundled == self.committed_preset
+            else copy.deepcopy(self.committed_preset))
+
+        if self.unsaved_changes:
+            # in-flight preset edits stay attached to the working config
+            self.working_cfg["custom_working"] = copy.deepcopy(self.working_preset)
+            self.working_cfg["active_preset"] = self.working_preset["id"]
+
+        if self.is_open:
+            self._sync_all_widgets()
 
     # ---- Layer operations (Section 5.1) ------------------------------------
     def add_layer(self, family: str = "particles") -> dict[str, Any]:
@@ -700,7 +744,28 @@ class TrailStudio:
         self._update_preview_canvas()
         log.info("Trail Studio window opened")
 
-    def close_window(self) -> None:
+    def close_window(self, interact: bool = True) -> None:
+        """Close the editor. interact=True prompts on unsaved changes;
+        interact=False (app shutdown) silently restores committed state."""
+        if not self._is_open:
+            return
+        if self.unsaved_changes:
+            if interact:
+                res = messagebox.askyesnocancel(
+                    "Unsaved Trail Changes",
+                    "You have unapplied trail changes.\n\n"
+                    "Yes — Apply and save them.\n"
+                    "No — Discard and restore the last applied settings.",
+                    parent=self.win,
+                )
+                if res is None:
+                    return  # cancel: keep the editor open
+                if res:
+                    self.apply_changes()
+                else:
+                    self._restore_committed_to_desktop()
+            else:
+                self._restore_committed_to_desktop()
         self._is_open = False
         if self.win is not None:
             try:
@@ -709,6 +774,16 @@ class TrailStudio:
                 pass
             self.win = None
         log.info("Trail Studio window closed")
+
+    def _restore_committed_to_desktop(self) -> None:
+        """Push committed state back onto the desktop engine (no disk write —
+        disk already holds committed state)."""
+        self.working_cfg = copy.deepcopy(self.committed_cfg)
+        self.working_preset = copy.deepcopy(self.committed_preset)
+        self.unsaved_changes = False
+        self.on_apply(
+            copy.deepcopy(self.committed_cfg),
+            copy.deepcopy(self.committed_preset))
 
     def pump(self, now: float | None = None) -> None:
         """Non-blocking GUI + preview pump called from ZwoopApp's main loop."""
@@ -996,8 +1071,10 @@ class TrailStudio:
             )
             card.grid(row=r, column=c, padx=6, pady=5, sticky="nsew")
 
-            # Lazy cached thumbnail
+            # Lazy cached thumbnail (bounded — evict oldest beyond 96)
             if pid not in self._thumb_cache:
+                while len(self._thumb_cache) >= 96:
+                    self._thumb_cache.pop(next(iter(self._thumb_cache)))
                 try:
                     arr = self.render_preset_thumbnail_array(pid, w=108, h=56)
                     self._thumb_cache[pid] = _rgb_to_photoimage(arr)

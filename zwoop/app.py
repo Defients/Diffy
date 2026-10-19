@@ -66,9 +66,11 @@ PRESET_IDS_ORDERED = list(BUNDLED_PRESETS.keys())
 
 
 class ZwoopApp:
-    def __init__(self, config: Config, open_studio_on_start: bool = False):
+    def __init__(self, config: Config, open_studio_on_start: bool = False,
+                 use_tray: bool = True):
         self.cfg = config
         self.open_studio_on_start = open_studio_on_start
+        self.use_tray = use_tray
         self.running = False
         self.paused = False
         self.hidden = False
@@ -94,6 +96,7 @@ class ZwoopApp:
         self._bench = None
         self._hidden_since = None
         self._trail_error_count = 0
+        self._shutdown_done = False
 
     # ------------------------------------------------------------ setup
     def _build_params(self) -> Params:
@@ -153,18 +156,20 @@ class ZwoopApp:
             self.trail_engine.cfg,
             preset_store=self.preset_store,
             on_apply=self._on_studio_apply,
+            on_commit=self._on_studio_commit,
             on_clear_trails=self._on_clear_trails,
             theme_name=self.cfg.get("render.theme", "cosmos"),
         )
         self.awareness = Awareness(
             enabled=bool(self.cfg.get("platform.hide_on_fullscreen", True)))
-        self.tray = TrayIcon(
-            "Zwoop",
-            on_command=self._on_command,
-            on_double=self.open_trail_studio,
-            get_spec=self.menu_spec,
-        )
-        self.tray.create()
+        if self.use_tray:
+            self.tray = TrayIcon(
+                "Zwoop",
+                on_command=self._on_command,
+                on_double=self.open_trail_studio,
+                get_spec=self.menu_spec,
+            )
+            self.tray.create()
         self._monitor_sig = tuple((r.left, r.top, r.right, r.bottom)
                                   for r in enum_monitors())
         if self.open_studio_on_start:
@@ -176,8 +181,10 @@ class ZwoopApp:
             self.studio.open_window()
 
     def _on_studio_apply(self, new_trails_cfg: dict, new_preset: dict):
-        self.cfg.data["render"]["trails"] = copy.deepcopy(new_trails_cfg)
-        self.cfg.data["render"]["trail"] = bool(new_trails_cfg.get("enabled", True))
+        """Live preview apply — updates the running engine only, no disk I/O.
+
+        Slider drags route here every tick; keeping this cheap (no atomic
+        JSON write/fsync) is what makes live preview responsive."""
         self.trail_engine.cfg = copy.deepcopy(new_trails_cfg)
         self.trail_engine.load_preset(copy.deepcopy(new_preset), clear_existing=False)
         if not self.trail_engine.enabled and self.trail_overlay:
@@ -187,6 +194,12 @@ class ZwoopApp:
                 self.trail_engine.enabled
                 and new_preset.get("id") == "legacy_zwoop"
             )
+
+    def _on_studio_commit(self, new_trails_cfg: dict, new_preset: dict):
+        """Explicit commit — apply live AND persist atomically to disk."""
+        self._on_studio_apply(new_trails_cfg, new_preset)
+        self.cfg.data["render"]["trails"] = copy.deepcopy(new_trails_cfg)
+        self.cfg.data["render"]["trail"] = bool(new_trails_cfg.get("enabled", True))
         self.cfg.save()
 
     def _on_clear_trails(self):
@@ -475,8 +488,7 @@ class ZwoopApp:
             if not new_on and self.trail_overlay:
                 self.trail_overlay.set_visible(False)
             if self.studio:
-                self.studio.working_cfg["enabled"] = new_on
-                self.studio._sync_all_widgets()
+                self.studio.sync_from_app(self.trail_engine.cfg)
             cfg.save()
         elif cid == CMD_TRAIL_CLEAR:
             self._on_clear_trails()
@@ -485,16 +497,14 @@ class ZwoopApp:
             self.trail_engine.cfg["quality"]["preset"] = q
             cfg.set("render.trails.quality.preset", q)
             if self.studio:
-                self.studio.working_cfg["quality"]["preset"] = q
-                self.studio._sync_all_widgets()
+                self.studio.sync_from_app(self.trail_engine.cfg)
             cfg.save()
         elif CMD_TRAIL_INT <= cid < CMD_TRAIL_INT + len(INTENSITY_LEVELS):
             _, val = INTENSITY_LEVELS[cid - CMD_TRAIL_INT]
             self.trail_engine.cfg["global_intensity"] = val
             cfg.set("render.trails.global_intensity", val)
             if self.studio:
-                self.studio.working_cfg["global_intensity"] = val
-                self.studio._sync_all_widgets()
+                self.studio.sync_from_app(self.trail_engine.cfg)
             cfg.save()
         elif CMD_TRAIL_PRESET <= cid < CMD_TRAIL_PRESET + len(PRESET_IDS_ORDERED):
             pid = PRESET_IDS_ORDERED[cid - CMD_TRAIL_PRESET]
@@ -504,10 +514,7 @@ class ZwoopApp:
             cfg.set("render.trails.recent_presets", self.trail_engine.cfg["recent_presets"])
             self.raster.trail_on = (self.trail_engine.enabled and pid == "legacy_zwoop")
             if self.studio:
-                self.studio.working_preset = copy.deepcopy(p)
-                self.studio.working_cfg["active_preset"] = pid
-                self.studio.working_cfg["custom_working"] = None
-                self.studio._sync_all_widgets()
+                self.studio.sync_from_app(self.trail_engine.cfg, preset=p)
             cfg.save()
         elif CMD_PERS <= cid < CMD_PERS + len(PERS_NAMES):
             name = PERS_NAMES[cid - CMD_PERS]
@@ -554,10 +561,14 @@ class ZwoopApp:
                      n, time.perf_counter() - t0, n / (time.perf_counter() - t0))
 
     def shutdown(self):
+        """Idempotent teardown — safe to call twice (loop finally + signal)."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
         log.info("shutting down")
         try:
             if self.studio and self.studio.is_open:
-                self.studio.close_window()
+                self.studio.close_window(interact=False)
         except Exception:
             pass
         try:
@@ -567,6 +578,7 @@ class ZwoopApp:
         try:
             if self.tray:
                 self.tray.destroy()
+                self.tray = None
         except Exception as e:
             log.warning("tray cleanup: %s", e)
         try:

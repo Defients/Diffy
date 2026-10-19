@@ -162,6 +162,41 @@ def composite_layer(
 class LayerRenderer:
     """Renders individual trail layers onto the shading grid."""
 
+    def __init__(self):
+        # Flat-capacity per-layer workspace; used prefixes reshape into
+        # C-contiguous views (strided capacity slices would slow kernels).
+        self._lw_cap = 0
+        self._lws: dict[str, np.ndarray] = {}
+
+    def _layer_bufs(self, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+        need = h * w
+        if need > self._lw_cap or not self._lws:
+            cap = max(need, int(self._lw_cap * 1.25)) if self._lws else need
+            self._lw_cap = cap
+            self._lws = {
+                "rgb": np.zeros(cap * 3, dtype=np.float32),
+                "a": np.zeros(cap, dtype=np.float32),
+                "halo": np.zeros(cap, dtype=np.float32),
+            }
+        elif need * 4 < self._lw_cap:
+            self._lw_cap = need
+            self._lws = {
+                "rgb": np.zeros(need * 3, dtype=np.float32),
+                "a": np.zeros(need, dtype=np.float32),
+                "halo": np.zeros(need, dtype=np.float32),
+            }
+        px = h * w
+        return (self._lws["rgb"][: px * 3].reshape(h, w, 3),
+                self._lws["a"][:px].reshape(h, w))
+
+    def _halo_buf(self, shape: tuple[int, int]) -> np.ndarray:
+        """Contiguous halo scratch with the same shape as layer_a."""
+        n = shape[0] * shape[1]
+        halo = self._lws.get("halo")
+        if halo is None or n > halo.size:
+            self._lws["halo"] = np.zeros(max(n, self._lw_cap), dtype=np.float32)
+        return self._lws["halo"][:n].reshape(shape)
+
     def render_layer(
         self,
         gx: np.ndarray,
@@ -187,8 +222,9 @@ class LayerRenderer:
         ox = float(gx[0, 0] - rs * 0.5)
         oy = float(gy[0, 0] - rs * 0.5)
 
-        layer_rgb = np.zeros((h, w, 3), dtype=np.float32)
-        layer_a = np.zeros((h, w), dtype=np.float32)
+        layer_rgb, layer_a = self._layer_bufs(h, w)
+        layer_rgb.fill(0.0)
+        layer_a.fill(0.0)
 
         if fam in ("particles", "smoke", "sparks"):
             if psys is not None and psys.count > 0:
@@ -268,7 +304,8 @@ class LayerRenderer:
             int(gcfg.get("bloom_quality", 2)),
             max(1, int(round(g_rad / max(rs * 3.0, 4.0)))),
         )
-        halo_a = layer_a.copy()
+        halo_a = self._halo_buf(layer_a.shape)
+        np.copyto(halo_a, layer_a)
         _box_blur_2d(halo_a, passes=passes)
         falloff = float(gcfg.get("falloff", 1.5))
         halo_a = np.clip(halo_a * g_int * (1.25 / max(0.5, falloff)), 0.0, 0.85)

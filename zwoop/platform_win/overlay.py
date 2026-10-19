@@ -108,7 +108,9 @@ class OverlayWindow:
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_DESTROY:
-            user32.PostQuitMessage(0)
+            # Surface teardown (cleanup, viewport resize, DWM) must not
+            # terminate the app's message pump.
+            self.hwnd = None
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 

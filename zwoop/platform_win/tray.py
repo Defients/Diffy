@@ -83,7 +83,8 @@ class TrayIcon:
                 self.on_double()
                 return 0
         elif msg == WM_DESTROY:
-            user32.PostQuitMessage(0)
+            # Tearing down the tray icon is not an app-shutdown request:
+            # only the Exit menu command or a real WM_QUIT ends the pump.
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -207,6 +208,9 @@ class TrayIcon:
         self._notify(NIM_MODIFY, tip=tip)
 
     def destroy(self):
+        """Idempotent teardown — safe to call more than once."""
+        if self.hwnd is None and self.hicon is None:
+            return
         try:
             self._notify(NIM_DELETE)
         except Exception:

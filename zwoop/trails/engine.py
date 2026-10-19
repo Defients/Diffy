@@ -141,6 +141,76 @@ class TrailEngine:
         self.last_modulation: ReactiveModulation = ReactiveModulation()
         self._sync_particle_systems()
 
+        # Persistent render workspaces — grow/shrink capacity in pixels,
+        # bounded by the largest active surface ever rendered
+        # (<= quality max_surface / res_scale).
+        self._ws_cap_px: int = 0
+        self._ws: dict[str, np.ndarray] = {}
+        self._grid_key: tuple[int, int, int] | None = None
+        self._gx0: np.ndarray | None = None             # base grids (no origin)
+        self._gy0: np.ndarray | None = None
+        self._upbuf = np.zeros(0, dtype=np.uint8)       # flat upsample staging
+
+    # ----------------------------------------------------- internal buffers
+    def _workspace(self, ih: int, iw: int) -> dict[str, np.ndarray]:
+        """Return reused (ih, iw)-shaped shading buffers, growing as needed.
+
+        Capacity lives in flat 1D arrays; the used prefix is reshaped into
+        (ih, iw) views which are always C-contiguous regardless of capacity —
+        strided slices would slow every downstream kernel substantially.
+        Shrinks when utilization drops below 25% to bound memory."""
+        need = ih * iw
+        if need > self._ws_cap_px or not self._ws:
+            cap = max(need, int(self._ws_cap_px * 1.25)) if self._ws else need
+            self._ws_cap_px = cap
+            self._ws = {
+                "rgb": np.zeros(cap * 3, dtype=np.float32),
+                "a": np.zeros(cap, dtype=np.float32),
+                "obuf": np.zeros(cap * 4, dtype=np.uint8),
+                "gx": np.empty(cap, dtype=np.float32),
+                "gy": np.empty(cap, dtype=np.float32),
+            }
+            self._grid_key = None
+        elif need * 4 < self._ws_cap_px:
+            # sustained smaller surfaces — release the oversized capacity
+            self._ws_cap_px = need
+            self._ws = {
+                "rgb": np.zeros(need * 3, dtype=np.float32),
+                "a": np.zeros(need, dtype=np.float32),
+                "obuf": np.zeros(need * 4, dtype=np.uint8),
+                "gx": np.empty(need, dtype=np.float32),
+                "gy": np.empty(need, dtype=np.float32),
+            }
+            self._grid_key = None
+        ws = self._ws
+        return {
+            "rgb": ws["rgb"][: need * 3].reshape(ih, iw, 3),
+            "a": ws["a"][:need].reshape(ih, iw),
+            "obuf": ws["obuf"][: need * 4].reshape(ih, iw, 4),
+            "gx": ws["gx"][:need].reshape(ih, iw),
+            "gy": ws["gy"][:need].reshape(ih, iw),
+        }
+
+    def _grids(self, ih: int, iw: int, rs: int, ox: float, oy: float):
+        """World-coordinate sample grids, reused between frames."""
+        ws = self._workspace(ih, iw)
+        key = (ih, iw, rs)
+        if self._grid_key != key:
+            gx_1d = np.arange(iw, dtype=np.float32) * rs + rs * 0.5
+            gy_1d = np.arange(ih, dtype=np.float32) * rs + rs * 0.5
+            self._gy0, self._gx0 = np.meshgrid(gy_1d, gx_1d, indexing="ij")
+            self._grid_key = key
+        np.add(self._gx0, np.float32(ox), out=ws["gx"])
+        np.add(self._gy0, np.float32(oy), out=ws["gy"])
+        return ws["gx"], ws["gy"]
+
+    def _upsample_buffer(self, ih: int, iw: int, rs: int) -> np.ndarray:
+        """Persistent (ih, iw*rs, 4) staging row-buffer for strided targets."""
+        need = ih * iw * rs * 4
+        if self._upbuf.size < need:
+            self._upbuf = np.empty(need, dtype=np.uint8)
+        return self._upbuf[:ih * iw * rs * 4].reshape(ih, iw * rs, 4)
+
     def _resolve_active_preset(self) -> dict[str, Any]:
         cw = self.cfg.get("custom_working")
         if isinstance(cw, dict):
@@ -225,7 +295,69 @@ class TrailEngine:
         if not layers:
             return 1.5
         l_max = max(float(lyr.get("lifetime_s", 1.8)) for lyr in layers if lyr.get("enabled", True)) if any(lyr.get("enabled", True) for lyr in layers) else 1.0
-        return min(q_max * 1.4, l_max * 1.5)
+        # 1.9 covers the maximum reactive length_mult (1.85) with headroom.
+        return min(q_max * 1.4, l_max * 1.9)
+
+    _PATH_MARGIN_FAMS = ("ribbon", "beam", "segmented", "spiral",
+                       "branching", "legacy")
+    _PART_MARGIN_FAMS = ("particles", "smoke", "sparks")
+
+    def _effect_margin(self) -> tuple[float, float]:
+        """Per-axis pad (px) derived from the active preset's spatial extents.
+
+        Replaces the old fixed 96px margin which clipped extreme combos
+        (drift 120px/s * 8s lifetime = 960px displacement). Terms are
+        family-aware: drift displaces path-family history at render time
+        (particles are already tracked live in ps.pos), strand spread only
+        exists for spiral / multi-strand layers, and width radii include the
+        curvature/width-noise boosts. Reactive multipliers are taken at their
+        caps (width 1.45, spiral 2.0)."""
+        max_life = self.max_configured_lifetime()
+        pad_x = pad_y = 24.0  # anti-alias / splat kernel floor
+        for lyr in self.active_preset.get("layers", []):
+            if not lyr.get("enabled", True):
+                continue
+            fam = lyr.get("family", "ribbon")
+            scale = float(lyr.get("size_scale", 1.0)) * 1.45
+            m = lyr.get("motion", {})
+            g = lyr.get("glow", {})
+            pc = lyr.get("particles", {})
+
+            ext = 0.0
+            drift_px = 0.0
+            if fam in self._PATH_MARGIN_FAMS:
+                curv = float(m.get("curvature_response", 0.4))
+                wnoise = float(lyr.get("width_noise", 0.08))
+                half_w = max(
+                    float(lyr.get("width_px", 18.0)),
+                    float(lyr.get("head_width_px", 0.0)),
+                    float(lyr.get("tail_width_px", 0.0)),
+                ) * scale * (1.0 + 0.6 * curv) * (1.0 + 0.35 * wnoise)
+                ext += half_w
+                ext += abs(float(lyr.get("offset_px", 0.0)))
+                if fam == "spiral" or int(lyr.get("strand_count", 1)) > 1:
+                    ext += float(m.get("spiral_radius", 0.0)) * 2.7
+                ext += float(m.get("wave_amplitude", 0.0)) * 2.0
+                ext += float(m.get("position_jitter", 0.0))
+                if fam == "branching":
+                    ext += 48.0  # procedural side-branch reach + jitter floor
+                ext += float(m.get("curl_noise", 0.0))
+                drift_px = max_life
+            elif fam in self._PART_MARGIN_FAMS:
+                # Live particle positions are already inside xs/ys; the pad
+                # only needs each particle's rendered radius (with growth).
+                ext += (float(pc.get("size_px", 9.0))
+                        * (1.0 + float(pc.get("size_variation", 0.35)))
+                        * scale * 3.0)
+            elif fam == "echo":
+                ext += 60.0 * scale  # afterimage body silhouette
+
+            if g.get("enabled", True):
+                ext += float(g.get("radius_px", 16.0)) * 1.5
+
+            pad_x = max(pad_x, ext + abs(float(m.get("drift_x", 0.0))) * drift_px)
+            pad_y = max(pad_y, ext + abs(float(m.get("drift_y", 0.0))) * drift_px)
+        return pad_x, pad_y
 
     def step(
         self,
@@ -361,12 +493,13 @@ class TrailEngine:
         if len(xs) < 2 and all(ps.count == 0 for ps in self.particle_systems.values()):
             return None
 
-        # Margin for ribbon width, spiral amplitude, drift, and glow radius
-        pad = 96.0
-        x_min = min(xs) - pad
-        x_max = max(xs) + pad
-        y_min = min(ys) - pad
-        y_max = max(ys) + pad
+        # Geometry-derived margin (width, offset, spiral, wave, jitter, curl,
+        # glow radius, particle size, echo silhouette, and drift displacement).
+        pad_x, pad_y = self._effect_margin()
+        x_min = min(xs) - pad_x
+        x_max = max(xs) + pad_x
+        y_min = min(ys) - pad_y
+        y_max = max(ys) + pad_y
 
         # Quantize outward to `quantize` pixel boundaries to avoid sub-frame jitter
         q = max(4, int(quantize))
@@ -424,12 +557,12 @@ class TrailEngine:
         iw = max(1, fw // rs)
         ox, oy = float(window_origin[0]), float(window_origin[1])
 
-        gx_1d = ox + np.arange(iw, dtype=np.float32) * rs + rs * 0.5
-        gy_1d = oy + np.arange(ih, dtype=np.float32) * rs + rs * 0.5
-        gy, gx = np.meshgrid(gy_1d, gx_1d, indexing="ij")
-
-        dst_rgb_pre = np.zeros((ih, iw, 3), dtype=np.float32)
-        dst_a = np.zeros((ih, iw), dtype=np.float32)
+        gx, gy = self._grids(ih, iw, rs, ox, oy)
+        ws = self._workspace(ih, iw)
+        dst_rgb_pre = ws["rgb"]
+        dst_a = ws["a"]
+        dst_rgb_pre.fill(0.0)
+        dst_a.fill(0.0)
 
         layers = self.active_preset.get("layers", [])
         any_solo = any(lyr.get("solo", False) and lyr.get("enabled", True) for lyr in layers)
@@ -483,7 +616,7 @@ class TrailEngine:
             dst_a = np.clip(np.maximum(dst_a, max_c), 0.0, 1.0)
             np.minimum(dst_rgb_pre, dst_a[..., None], out=dst_rgb_pre)
 
-        obuf = np.zeros((ih, iw, 4), dtype=np.uint8)
+        obuf = ws["obuf"]
         obuf[..., 0] = (dst_rgb_pre[..., 2] * 255.0).astype(np.uint8)  # B
         obuf[..., 1] = (dst_rgb_pre[..., 1] * 255.0).astype(np.uint8)  # G
         obuf[..., 2] = (dst_rgb_pre[..., 0] * 255.0).astype(np.uint8)  # R
@@ -495,8 +628,14 @@ class TrailEngine:
             # Fast zero-allocation in-place block broadcast when contiguous
             frame.reshape(ih, rs, iw, rs, 4)[:] = obuf[:, None, :, None, :]
         else:
-            # Non-contiguous DIB sub-slice view: write via repeat into slice
-            frame[:] = np.repeat(np.repeat(obuf, rs, axis=0), rs, axis=1)
+            # Strided DIB sub-slice: expand columns into a persistent row
+            # buffer, then copy it into the frame once per row-phase. Each
+            # destination row is contiguous, so the writes stay wide and the
+            # only allocation is the cached staging buffer (~1/rs of frame).
+            rb = self._upsample_buffer(ih, iw, rs)
+            rb.reshape(ih, iw, rs, 4)[:] = obuf[:, :, None, :]
+            for i in range(rs):
+                frame[i:fh:rs] = rb
 
         render_ms = (time.perf_counter() - t0) * 1000.0
         self.profiler.last_render_ms = render_ms

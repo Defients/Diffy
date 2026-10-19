@@ -72,7 +72,8 @@ def main(argv=None):
     cfg = Config(args.config, overrides=overrides)
 
     from .app import ZwoopApp
-    app = ZwoopApp(cfg, open_studio_on_start=bool(args.studio))
+    app = ZwoopApp(cfg, open_studio_on_start=bool(args.studio),
+                   use_tray=not args.no_tray)
     try:
         app.setup()
     except Exception as e:
@@ -85,10 +86,13 @@ def main(argv=None):
         except Exception:
             pass
         return 1
-    if args.no_tray and app.tray:
-        app.tray.destroy()
-        app.tray = None
-    return 0 if app.run() is None else 0
+    try:
+        app.run()
+    except KeyboardInterrupt:
+        log = logging.getLogger("zwoop.main")
+        log.info("interrupted — shutting down")
+        app.shutdown()
+    return 0
 
 
 if __name__ == "__main__":

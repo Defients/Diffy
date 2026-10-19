@@ -99,7 +99,9 @@ class Brain:
         self.maneuver: st.Maneuver | None = None
         self.maneuver_t = 0.0
         self.history = deque(maxlen=14)  # recent maneuver names
-        self.log: list[tuple[float, str]] = []
+        # Bounded transition log — diagnostics stay useful without letting an
+        # hours-long session grow memory without limit.
+        self.log: deque[tuple[float, str]] = deque(maxlen=400)
         self.t = 0.0
         self._sudden_t = -999.0          # last jerk event time (latched)
 

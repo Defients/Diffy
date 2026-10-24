@@ -233,6 +233,20 @@ class ReactiveController:
             t_wid *= 1.0 + eg_swl * (engaged - 0.5) * 0.35   # +-7%
             t_len *= 1.0 + eg_swl * (engaged - 0.5) * 0.25   # +-5%
             t_prate *= 1.0 - en_dim * (1.0 - energy) * 0.4   # -20% drained
+        # Regard: a notice brightens the wake; sleep quiets it. Absent
+        # regard (adaptive off, older snapshots) changes nothing.
+        reg = snap.get("regard") or {}
+        rmode = str(reg.get("mode") or "")
+        try:
+            rinterest = float(np.clip(float(reg.get("interest") or 0.0),
+                                      0.0, 1.0))
+        except (TypeError, ValueError):
+            rinterest = 0.0
+        if rmode in ("notice", "watch", "touch"):
+            t_glow += 0.16 * rinterest
+        elif rmode == "doze":
+            t_glow *= 0.82
+            t_int *= 0.90
         t_len = float(np.clip(t_len, 0.30, 1.85))
         t_glow = float(np.clip(t_glow, 0.35, 1.90))
         t_spiral = float(np.clip(1.0 + curv_to_spir * norm_curv * 0.65, 0.5, 2.0))

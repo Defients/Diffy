@@ -45,6 +45,12 @@ class SomaticState:
     elongate       -1..1 signed stretch along anticipate_dir (+stretch /
                    -contract); driven by actual velocity in flight and by
                    a decaying oscillation during follow-through
+
+    gaze_dir       unit vector of where the inner light is looking
+    gaze_shape     0..1 notice-only rest-length point along gaze_dir.
+                   Zero for every other look, so flight, evasion and
+                   sleep don't grow a second deformation on top of the
+                   one that already belongs to them.
     """
     breath_rate: float = 1.9
     breath_amp: float = 1.0
@@ -58,6 +64,8 @@ class SomaticState:
     anticipate: float = 0.0
     gather: float = 0.0
     elongate: float = 0.0
+    gaze_dir: object = None            # np.ndarray | None
+    gaze_shape: float = 0.0
 
 
 @dataclass
@@ -299,6 +307,27 @@ class SoftBody:
                         + 0.30 * elon * ax_j
                     idx = np.nonzero(spk)[0]
                     rest[idx] *= shape[sj[idx] - 1]
+
+            # Regard: a milder version of the same trick, and only while
+            # noticing. Internal springs — the silhouette points, the
+            # mass does not walk off toward whatever it's looking at.
+            # Skipped when anticipation is already shaping the body.
+            gdir = getattr(somatic, "gaze_dir", None)
+            gshape = float(np.clip(getattr(somatic, "gaze_shape", 0.0),
+                                   0.0, 1.0))
+            if gdir is not None and gshape > 0.40 and reach < 0.12 and \
+                    gather < 0.05 and abs(elon) < 0.05:
+                gd = np.asarray(gdir, dtype=np.float64)
+                gn = float(np.linalg.norm(gd))
+                spk = si == 0
+                if gn > 1e-6 and spk.any():
+                    gd = gd / gn
+                    rel_g = self.pos[1:] - self.pos[0]
+                    ax_g = (rel_g / np.maximum(
+                        np.linalg.norm(rel_g, axis=1), 1e-6)[:, None]) @ gd
+                    shape_g = 1.0 + 0.09 * gshape * ax_g
+                    idx = np.nonzero(spk)[0]
+                    rest[idx] *= shape_g[sj[idx] - 1]
 
         dvec = self.pos[sj] - self.pos[si]
         dist = np.linalg.norm(dvec, axis=1)

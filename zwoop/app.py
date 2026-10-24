@@ -378,6 +378,10 @@ class ZwoopApp:
             "particles": getattr(prof, "active_particles", 0),
             "size": getattr(self.sim.body, "size_scale", 1.0) if self.sim else 1.0,
             "viewport": self.overlay.size if self.overlay else 0,
+            "regard": (
+                self.sim.brain.regard.mode
+                if self.sim is not None and self.sim.brain.regard.enabled
+                else ""),
         }
 
     def _on_body_apply(self, body: dict):

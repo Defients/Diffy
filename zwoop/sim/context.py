@@ -14,9 +14,9 @@ continuously and modulate the utility transitions:
                  decays toward a personality baseline
   engagement   — investment in the current interaction; extends curious
                  attention span
-  habituation  — per-stimulus familiarity memory: the same cursor trick
+  habituation  — per-stimulus familiarity memory: the same trick
                  repeated loses its pull (approach/circle/chase/sudden/
-                 poke all habituate independently over minutes)
+                 poke/maneuver/env_change all habituate independently)
 
 All state is bounded: habituation kinds are a fixed set, the event log is
 a ring buffer, and every dimension is clamped to [0, 1]. Deterministic —
@@ -33,7 +33,11 @@ from typing import Any
 
 # The only stimuli the creature can habituate to — fixed set so the
 # habituation table can never grow unboundedly.
-STIMULI = ("approach", "sudden", "chase", "circle", "poke", "maneuver")
+# env_change is its own stimulus. Folding it into "approach" made
+# windows spend the creature's curiosity about the cursor, and made
+# environmental peeks permanently novel.
+STIMULI = ("approach", "sudden", "chase", "circle", "poke", "maneuver",
+           "env_change")
 
 
 @dataclass
@@ -124,6 +128,7 @@ class BehavioralContext:
             "habit_poke": round(self.habit("poke"), 3),
             "habit_circle": round(self.habit("circle"), 3),
             "habit_maneuver": round(self.habit("maneuver"), 3),
+            "habit_env_change": round(self.habit("env_change"), 3),
         }
 
     # ---------------------------------------------------------- update

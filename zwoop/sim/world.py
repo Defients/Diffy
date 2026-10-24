@@ -165,6 +165,9 @@ class Sim:
             # V1.3: continuous behavioral context for trails reactivity and
             # diagnostics — {} when the adaptive layer is disabled.
             "behavior": self.brain.ctx.as_dict(),
+            # Regard: where the inner light is looking. {} when adaptive
+            # presence is off, so the shader stays on the legacy path.
+            "regard": self.brain.regard.as_dict(),
             # V1.4: somatic embodiment — breathing cadence, perch and
             # tactile contact state for the creature shader.
             "somatic": {

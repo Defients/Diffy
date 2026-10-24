@@ -15,6 +15,10 @@ States
 Personality scales every threshold; anti-repetition history keeps the show
 varied. Transitions are evaluated on a decision cadence with dwell times,
 cooldowns and hysteresis — not every frame.
+
+Regard (sim/regard.py) is not another state. It is where the creature is
+looking — updated every step, visible as a shift of the inner light, and
+only a brief weight-shift when something new is worth a glance.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from .events import EventBus, StimEvent, PRI_TOUCH, PRI_GESTURE, \
     PRI_DECISION, PRI_AMBIENT
 from .intent import AnticipationProfile, IntentArbiter, MotionIntent, \
     PROFILES, SEQUENCE_NEXT, launch_direction
+from .regard import Regard
 from .region import Region
 
 
@@ -176,6 +181,9 @@ class Brain:
         # V1.3 continuous behavioral context — modulates, never replaces,
         # the discrete utility machine.
         self.ctx = BehavioralContext(enabled=bool(getattr(params, "adaptive", True)))
+        # Where the inner light is looking. Follows the adaptive layer:
+        # off means the V1.2 creature, eyes included.
+        self.regard = Regard(enabled=bool(self.ctx.enabled))
         self._was_near = False           # approach rising-edge detector
         self._cursor_angle = None        # circle detector (rad)
         self._circle_accum = 0.0         # signed angular sweep (rad)
@@ -438,6 +446,9 @@ class Brain:
     # ================= per-step update =================================
     def update(self, dt, body, perc: Percept) -> Output:
         self.t += dt
+        # Keep the gaze on the same switch as felt-state. Doing it first
+        # means a glance noticed later this step already respects it.
+        self.regard.enabled = bool(self.ctx.enabled)
         self.t_state += dt
         self.t_since_decision += dt
         self.t_since_maneuver += dt
@@ -476,6 +487,38 @@ class Brain:
             self.t_since_decision = 0.0
             self._decide(body, perc)
 
+        # Regard sees the state *after* this step's reflexes and
+        # decisions, so a startle or a committed maneuver outranks a
+        # glance that was only just noticed.
+        it = self.intent_arb.active if self.state == State.PERFORM else None
+        self.regard.update(
+            dt, self.t,
+            state=self.state.name,
+            pos=pos,
+            vel=body.vel[0],
+            cursor=perc.cursor_pos,
+            cursor_vel=perc.cursor_vel,
+            dist_cursor=float(perc.dist_cursor),
+            cursor_speed=float(perc.cursor_speed),
+            interest_radius=float(self.p.interest_radius),
+            energy=float(self.ctx.energy),
+            comfort=float(self.ctx.comfort),
+            engagement=float(self.ctx.engagement),
+            perched=bool(getattr(body, "perched", False)),
+            rest_age=float(self.t_state if self.state == State.REST else 0.0),
+            intent_dir=None if it is None else it.direction,
+            intent_phase=None if it is None else it.phase,
+            intent_anticipation=0.0 if it is None else float(it.anticipation),
+            touching=perc.contact == "touch",
+        )
+        if self.regard.consume_stir():
+            # Wake: one upward lift, deterministic (no rng). The light
+            # has already opened; the body follows. A distant glance
+            # does not reach this — Regard only stirs for a close wake.
+            lift = np.array([0.0, -58.0])
+            body.vel[0] += lift
+            body.vel[1:] += lift * 0.45
+
         return self._steer(dt, body, perc, pos)
 
     # ---- event delivery ------------------------------------------------
@@ -499,6 +542,8 @@ class Brain:
                 # the body notices the cursor before the mind commits.
                 if self.ctx.enabled:
                     self.ctx.arousal = min(1.0, self.ctx.arousal + 0.05)
+                if ev.pos is not None:
+                    self.regard.notice(ev.pos, self.t, salience=0.82)
             elif ev.kind.startswith("gesture_"):
                 self._gesture_ev[ev.kind] = ev
             elif ev.kind == "window_sweep" and ev.pos is not None:
@@ -529,7 +574,13 @@ class Brain:
         near = perc.cursor_pos is not None and \
             perc.dist_cursor < self.p.interest_radius
         if near and not self._was_near:
+            # Glance at the arrival before habituation spends it, so the
+            # first entrance is the strongest look.
+            h = self.ctx.habit("approach")
             self.ctx.note_event("approach", 0.7, self.t)
+            if perc.cursor_pos is not None:
+                self.regard.notice(perc.cursor_pos, self.t,
+                                   salience=0.72 * h)
         self._was_near = bool(near)
 
         # V1.5 spatial env change: a window appearing/shifting nearby is
@@ -543,12 +594,17 @@ class Brain:
             chg = sp.detect_env_change(
                 pos[0], pos[1], interest_r=self.p.interest_radius * 1.5)
             if chg is not None:
-                self._env_anchor = (np.asarray(chg["point"], dtype=float),
-                                    self.t)
+                pt = np.asarray(chg["point"], dtype=float)
+                self._env_anchor = (pt, self.t)
+                # Habit before the note: the first change is fully novel.
+                # env_change is its own stimulus (it used to be stored as
+                # "approach", so windows never became familiar).
+                h = self.ctx.habit("env_change")
                 self.ctx.note_event("env_change", 0.6, self.t)
+                self.regard.notice(pt, self.t, salience=0.95 * h)
                 if self.ctx.enabled:
                     self.ctx.arousal = min(
-                        1.0, self.ctx.arousal + 0.10)
+                        1.0, self.ctx.arousal + 0.10 * h)
 
         if near and perc.cursor_pos is not None:
             # pursuit: cursor moving fast and roughly toward the body
@@ -824,12 +880,17 @@ class Brain:
                         1.0, self.ctx.comfort + 0.10 * gm)
                     self.ctx.engagement = min(
                         1.0, self.ctx.engagement + 0.15 * gm)
+                    self.regard.notice(ev.pos, self.t,
+                                       salience=min(1.0, 0.85 * gm))
                     toward = ev.pos - pos
                     body.impulse(toward * 0.20 * gm +
                                  np.array([0.0, -28.0 * gm]))
                 elif kind == "gesture_scoop" and gm > 0:
                     # an under-hand lift: hop with it — a playful dart if
-                    # the playground is wide open
+                    # the playground is wide open. Look at the hand first.
+                    if ev.pos is not None:
+                        self.regard.notice(ev.pos, self.t,
+                                           salience=min(1.0, 0.75 * gm))
                     body.impulse(np.array([0.0, -1.0]) *
                                  self.rng.uniform(140, 220) * gm)
                     if self._ilevel("play") > 0 and \
@@ -1119,10 +1180,19 @@ class Brain:
                                 0.15 * self.ctx.comfort)
                 else:
                     brush = -0.15       # wary creatures still dimple
+        # Notice-only pointing. Other looks are the shader's job —
+        # shaping the springs during flight or flight-from-threat would
+        # fight anticipation and evasion.
+        gaze_dir = None
+        gaze_shape = 0.0
+        if self.regard.enabled and self.regard.mode == "notice":
+            gaze_dir = self.regard.dir.copy()
+            gaze_shape = float(self.regard.interest)
         return SomaticState(
             breath_rate=breath_rate, breath_amp=breath_amp,
             tension=tension, buoyancy_scale=buoy,
-            perch_y=perch_y, cursor_pos=cursor_pos, cursor_brush=brush)
+            perch_y=perch_y, cursor_pos=cursor_pos, cursor_brush=brush,
+            gaze_dir=gaze_dir, gaze_shape=gaze_shape)
 
     def _steer(self, dt, body, perc, pos) -> Output:
         out = Output(state=self.state)
@@ -1156,6 +1226,13 @@ class Brain:
                 n = np.linalg.norm(toward)
                 if n > 4:
                     out.drive += toward / n * 900.0
+            # A glance has weight: while wandering slowly, a fresh notice
+            # eases the body toward what the eyes just found. Fast flight
+            # and every other state are left alone — this is not a decision.
+            if self.regard.enabled and self.regard.mode == "notice" and \
+                    self.regard.interest > 0.40 and speed < 220.0:
+                out.drive = out.drive + self.regard.dir * (
+                    240.0 * float(self.regard.interest))
 
         elif self.state == State.CURIOUS and perc.cursor_pos is not None:
             # standoff target: beside/behind cursor, biased by its motion,

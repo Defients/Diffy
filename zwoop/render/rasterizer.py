@@ -171,12 +171,25 @@ class Rasterizer:
             * self.opacity * 0.88
         inner = _smoothstep(thr, thr + 1.4, field)       # 0 rim ->1 core
 
+        # Regard shifts only the *core* field. Alpha stays on the
+        # unshifted metaball, so a look never bulges the silhouette.
+        gaze_kern = None
+        gaze_shade = None
+        gopen, ginterest, gmode = 1.0, 0.0, ""
+        if self.effects >= 1:
+            core_lo, gaze_kern, gaze_shade, gopen, ginterest, gmode = \
+                self._regard_core(field, snap, ox, oy, core_lo)
+
         if self.effects >= 1:
             depth = np.clip(field * 0.33, 0, 1)
             rgb = self.c_deep[None, None] + \
                 (self.c_mid - self.c_deep)[None, None] * depth[..., None]
-            # core dilates with engagement/arousal — an attentive pupil
-            core_mask = _smoothstep(core_lo, 3.4, field)
+            # core dilates with engagement/arousal — an attentive pupil.
+            # When Regard is present the pupil is evaluated on a field
+            # pooled toward the gaze (see _regard_core).
+            core_src = field if gaze_kern is None else field + gaze_kern * (
+                0.62 * (0.25 + 0.75 * gopen) * (0.30 + 0.70 * ginterest))
+            core_mask = _smoothstep(core_lo, 3.4, core_src)
             rgb += (self.c_core[None, None] - rgb) * core_mask[..., None]
         else:
             rgb = np.broadcast_to(self.c_mid, (*field.shape, 3)).copy()
@@ -234,6 +247,21 @@ class Rasterizer:
             hi = heat * inner
             rgb += (self.c_spark[None, None] - rgb) * hi[..., None]
 
+            # Regard: the inner light pools toward what is being looked
+            # at, and the far side cools, so the core reads as a gaze
+            # rather than a centered lamp. Doze closes it.
+            if gaze_kern is not None:
+                pool = gaze_kern * inner * (0.18 + 0.42 * ginterest) * (
+                    0.35 + 0.65 * gopen)
+                rgb += pool[..., None] * self.c_core[None, None]
+                if gmode in ("notice", "touch"):
+                    rgb += (gaze_kern * inner * ginterest * 0.28)[..., None] \
+                        * self.c_spark[None, None]
+                if gaze_shade is not None:
+                    rgb *= 1.0 - (0.20 * gaze_shade * inner * gopen)[..., None]
+                if gmode == "doze":
+                    rgb *= 1.0 - (0.32 * (1.0 - gopen) * inner)[..., None]
+
             # gentle breathing pulse — rate follows felt state
             rgb *= 1.0 + 0.05 * math.sin(self._breath_phase)
 
@@ -253,6 +281,46 @@ class Rasterizer:
             frame[:] = out
         else:
             frame.reshape(self.isize, rs, self.isize, rs, 4)[:] = out[:, None, :, None, :]
+
+    def _regard_core(self, field, snap, ox, oy, core_lo):
+        """Pool the bright core along the gaze without touching alpha.
+
+        Returns (core_lo, kern, shade, openness, interest, mode).
+        kern/shade are None when the snapshot has no look — the caller
+        then shades exactly as before.
+        """
+        reg = snap.get("regard") or {}
+        gdir = reg.get("dir") if reg else None
+        if not gdir or len(gdir) < 2:
+            return core_lo, None, None, 1.0, 0.0, ""
+        try:
+            dx, dy = float(gdir[0]), float(gdir[1])
+        except (TypeError, ValueError):
+            return core_lo, None, None, 1.0, 0.0, ""
+        gn = math.hypot(dx, dy)
+        if gn < 1e-6:
+            return core_lo, None, None, 1.0, 0.0, ""
+        dx, dy = dx / gn, dy / gn
+        gopen = float(np.clip(reg.get("openness", 1.0), 0.0, 1.0))
+        ginterest = float(np.clip(reg.get("interest", 0.0), 0.0, 1.0))
+        gmode = str(reg.get("mode") or "")
+        if gmode == "doze":
+            # Higher threshold shrinks the bright core as sleep settles.
+            core_lo = core_lo + (2.70 - core_lo) * (1.0 - gopen)
+        elif gmode in ("notice", "touch", "watch"):
+            core_lo = max(1.12, core_lo - 0.42 * ginterest)
+        shift = (9.0 + 16.0 * ginterest) * max(gopen, 0.15) * self.scale
+        ccx = float(snap["center"][0]) - ox
+        ccy = float(snap["center"][1]) - oy
+        sig = 30.0 * self.scale
+        px = self.gx - ccx - dx * shift
+        py = self.gy - ccy - dy * shift
+        kern = np.exp(-(px * px + py * py) / (sig * sig)).astype(np.float32)
+        qx = self.gx - ccx + dx * shift * 0.85
+        qy = self.gy - ccy + dy * shift * 0.85
+        shade = np.exp(-(qx * qx + qy * qy) / ((sig * 1.15) ** 2)).astype(
+            np.float32)
+        return core_lo, kern, shade, gopen, ginterest, gmode
 
     def _debug_overlay(self, rgb, alpha, snap, ox, oy):
         """Particle dots, core marker, waypoint X."""
@@ -275,3 +343,10 @@ class Rasterizer:
         if snap.get("waypoint") is not None:
             w = snap["waypoint"]
             dot(w[0] - ox, w[1] - oy, (0, 1, 0.3), 4)
+        reg = snap.get("regard") or {}
+        gd = reg.get("dir")
+        if gd is not None and len(gd) >= 2:
+            c = snap["center"]
+            dot(c[0] - ox + float(gd[0]) * 36,
+                c[1] - oy + float(gd[1]) * 36,
+                (1.0, 0.85, 0.2), 3)

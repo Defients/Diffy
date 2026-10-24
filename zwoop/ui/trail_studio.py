@@ -148,6 +148,24 @@ def _demo_behavior(path_name: str, t: float) -> dict[str, float]:
             "habit_approach": 0.50 + 0.40 * math.sin(t * 0.5)}
 
 
+def _demo_regard(state: str, dirx: float, diry: float, wind: float) -> dict:
+    """Preview gaze so the dock creature isn't a lamp with no attention."""
+    if state == "REST":
+        return {"mode": "doze", "dir": (0.0, 1.0), "openness": 0.30,
+                "interest": 0.12, "hold": 0.8}
+    if state in ("STARTLE", "EVADE"):
+        return {"mode": "watch", "dir": (dirx, diry), "openness": 1.0,
+                "interest": 0.95, "hold": 0.9}
+    if state == "CURIOUS":
+        return {"mode": "pursuit", "dir": (dirx, diry), "openness": 0.90,
+                "interest": 0.70, "hold": 0.85}
+    if state == "PERFORM":
+        return {"mode": "intent", "dir": (dirx, diry), "openness": 0.94,
+                "interest": 0.80 if wind > 0.15 else 0.60, "hold": 0.9}
+    return {"mode": "drift", "dir": (dirx, diry), "openness": 0.72,
+            "interest": 0.30, "hold": 0.5}
+
+
 def generate_demo_snapshot(
     path_name: str,
     t: float,
@@ -293,6 +311,9 @@ def generate_demo_snapshot(
             "perched": state == "REST",
             "cursor_pos": None,
         },
+        # Regard parity: the preview creature looks along what it's doing,
+        # and a rest closes the inner light.
+        "regard": _demo_regard(state, dirx, diry, wind),
     }
 
 
@@ -2857,6 +2878,7 @@ class TrailStudio:
                 f"Body {int(round(st.get('size', 1.0) * 100))}% · viewport "
                 f"{st.get('viewport', 0)}px · samples {st.get('samples', 0)} "
                 f"· particles {st.get('particles', 0)}"
+                + (f" · look {st['regard']}" if st.get("regard") else "")
             )
         )
 

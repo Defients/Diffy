@@ -102,6 +102,7 @@ class Percept:
     # leave these unset — somatic code falls back to center distance.
     contact: str = "none"
     contact_pos: np.ndarray | None = None
+    lmb_down: bool = False              # left button held (drag detect)
 
 
 @dataclass
@@ -112,6 +113,17 @@ class Output:
     state: State = State.WANDER
     maneuver: str | None = None
     somatic: object = None           # body.SomaticState (V1.4)
+
+
+# Interaction Playground intensity (Stage E): how much *play* a tactile
+# stimulus earns. Reflexes (recoils, skin dimples) are never gated —
+# only the playful responses on top of them.
+_ILEVEL = {
+    "passive":     {"play": 0.0,  "gesture": 0.0,  "session": 0.6},
+    "gentle":      {"play": 0.45, "gesture": 0.5,  "session": 0.8},
+    "playful":     {"play": 1.0,  "gesture": 1.0,  "session": 1.0},
+    "interactive": {"play": 1.4,  "gesture": 1.5,  "session": 1.4},
+}
 
 
 class Brain:
@@ -170,6 +182,14 @@ class Brain:
         self._circle_ready = False       # sustained swirl -> invite a dance
         self._perch_y = None             # ledge surface under a REST perch
         self._visited = {}               # cell -> last visit time (bounded)
+        # V1.5 Interaction Playground: gesture detection state + the
+        # engagement session that repeated touch extends.
+        self._pet_hold = 0.0             # sustained skin-contact time
+        self._pet_fired = False          # one pet event per hold
+        self._scoop_t = -9.0             # last scoop detection (dedup)
+        self._dragging = False           # lmb held while touching
+        self._session_until = -9.0       # interaction session expiry
+        self._session_focus = None       # cursor pos to orbit play around
         self._env_anchor = None          # latched env-change peek point
         self._env_check_t = -1e9         # last obs_t we scanned for change
         # V1.3: desktop spatial model — assigned by Sim (or a test) after
@@ -443,6 +463,11 @@ class Brain:
         # ---- context evolution + stimulus event detection --------------
         self._detect_stimuli(dt, pos, perc)
         self.ctx.update(dt, self.p, perc, body, self.state.name)
+        # interaction session (Stage E): sustained play keeps engagement
+        # topped up — the creature stays invested while you play with it
+        if self.in_session() and self.ctx.enabled:
+            self.ctx.engagement = min(
+                1.0, self.ctx.engagement + dt * 0.10)
 
         # ---- reflexes: every step, never queued behind planning -------
         self._reflex(dt, body, perc)
@@ -560,6 +585,74 @@ class Brain:
             self._cursor_angle = None
             self._circle_accum = 0.0
 
+        # ---- playground gestures (Stage E) ---------------------------
+        # Platform-free detection on the cursor stream; each recognized
+        # gesture posts a latched gesture_* event — the director consumes
+        # it next tick like any other stimulus.
+        if perc.cursor_pos is not None:
+            cx, cy = float(perc.cursor_pos[0]), float(perc.cursor_pos[1])
+            touch = perc.contact == "touch"
+            # pet: a sustained rest on the skin reads as stroking
+            if touch:
+                self._pet_hold += dt
+                if self._pet_hold >= 0.7 and not self._pet_fired:
+                    self._pet_fired = True
+                    self.events.post("gesture_pet", self.t,
+                                     pos=perc.cursor_pos,
+                                     priority=PRI_GESTURE, ttl=0.6)
+            else:
+                self._pet_hold = 0.0
+                self._pet_fired = False
+            # scoop: cursor sweeping up under the body = a lift
+            if perc.cursor_vel is not None and \
+                    perc.cursor_vel[1] < -160.0 and \
+                    cy > pos[1] + 30.0 and \
+                    abs(cx - pos[0]) < 100.0 * self.p.size_scale and \
+                    self.t - self._scoop_t > 1.0:
+                self._scoop_t = self.t
+                self.events.post("gesture_scoop", self.t,
+                                 pos=perc.cursor_pos,
+                                 priority=PRI_GESTURE, ttl=0.6)
+            # drag: button held on the skin while moving = grabbed
+            dragging = perc.lmb_down and touch and \
+                perc.cursor_speed > 50.0
+            if dragging and not self._dragging:
+                self.events.post("gesture_drag", self.t,
+                                 pos=perc.cursor_pos,
+                                 priority=PRI_GESTURE, ttl=0.6)
+            elif self._dragging and not (perc.lmb_down and touch):
+                # released (or slipped off) — freedom!
+                self.events.post("gesture_release", self.t,
+                                 pos=perc.cursor_pos,
+                                 priority=PRI_GESTURE, ttl=0.6)
+            self._dragging = bool(dragging)
+        else:
+            self._pet_hold = 0.0
+            self._pet_fired = False
+            if self._dragging:
+                self.events.post("gesture_release", self.t,
+                                 priority=PRI_GESTURE, ttl=0.6)
+            self._dragging = False
+
+    # ---- playground helpers (Stage E) ---------------------------------
+    def _ilevel(self, key: str) -> float:
+        """Interaction-level multiplier; interact off == zero play."""
+        if not self.p.interact:
+            return 0.0
+        return _ILEVEL.get(self.p.interaction_level,
+                           _ILEVEL["playful"]).get(key, 1.0)
+
+    def _extend_session(self, pos=None) -> None:
+        """A tactile/gesture stimulus extends the engagement session —
+        sustained play keeps the creature nearby and invested."""
+        if self.p.interact:
+            self._session_until = self.t + 6.0 * self._ilevel("session")
+            if pos is not None:
+                self._session_focus = np.asarray(pos, dtype=float).copy()
+
+    def in_session(self) -> bool:
+        return self.t < self._session_until
+
     # ---- reflexes ------------------------------------------------------
     def _reflex(self, dt: float, body, perc: Percept) -> None:
         """Urgent reactions — evaluated EVERY sim step, not queued behind
@@ -580,6 +673,16 @@ class Brain:
                 if self.state == State.REST:
                     self._enter(State.WANDER)
                 self.waypoint = None
+        # drag pull (Stage E): while the user holds the creature and
+        # moves, the body squirms after the hand — a physical tug, not a
+        # decision (works even with interaction toned down; the *release
+        # response* is the gated part).
+        if self._dragging and perc.cursor_pos is not None:
+            pull = perc.cursor_pos - pos
+            body.force[0] += pull * 28.0 * body.mass[0]
+            if self.ctx.enabled:
+                self.ctx.arousal = min(
+                    1.0, self.ctx.arousal + dt * 0.35)
         cursor_near = perc.cursor_pos is not None and \
             perc.dist_cursor < p.scare_radius
         cursor_fast = perc.cursor_speed > 900.0
@@ -650,13 +753,16 @@ class Brain:
                 self._abort_intent("poke")
                 s = self.state
             h_poke = self.ctx.habit("poke")
+            self._extend_session(perc.cursor_pos)
             away = pos - perc.cursor_pos
             n = np.linalg.norm(away)
             d = away / n if n > 1 else np.array([0.0, -1.0])
             if self.ctx.comfort >= 0.55 and p.shyness < 0.5:
                 if h_poke > 0.45 and self.t_since_maneuver > 1.0 and \
                         self.ctx.can_perform() and \
-                        self.rng.random() < 0.30 + 0.30 * p.expressiveness:
+                        self.rng.random() < (0.30 + 0.30 *
+                                             p.expressiveness) * \
+                        self._ilevel("play"):
                     m = st.REGISTRY["dart"](pos, self.rng, self.region,
                                             scale=p.size_scale)
                     self.t_since_maneuver = 0.0
@@ -702,6 +808,50 @@ class Brain:
                 self.ctx.note_event("maneuver", 0.5, self.t)
                 self.history.append(m.name)
                 return self._enter(State.PERFORM, maneuver=m)
+
+        # --- playground gestures (Stage E): consume the latched events.
+        # `gesture` level scales responses; `play` gates the big ones
+        # (dances/maneuvers). Sessions keep the creature invested.
+        gev = self._gesture_ev
+        self._gesture_ev = {}
+        if gev and self.p.interact:
+            gm = self._ilevel("gesture")
+            for kind, ev in gev.items():
+                self._extend_session(ev.pos)
+                if kind == "gesture_pet" and ev.pos is not None and gm > 0:
+                    # a sustained rest on the skin: lean in, melt a little
+                    self.ctx.comfort = min(
+                        1.0, self.ctx.comfort + 0.10 * gm)
+                    self.ctx.engagement = min(
+                        1.0, self.ctx.engagement + 0.15 * gm)
+                    toward = ev.pos - pos
+                    body.impulse(toward * 0.20 * gm +
+                                 np.array([0.0, -28.0 * gm]))
+                elif kind == "gesture_scoop" and gm > 0:
+                    # an under-hand lift: hop with it — a playful dart if
+                    # the playground is wide open
+                    body.impulse(np.array([0.0, -1.0]) *
+                                 self.rng.uniform(140, 220) * gm)
+                    if self._ilevel("play") > 0 and \
+                            self.ctx.comfort >= 0.55 and \
+                            self.ctx.can_perform() and \
+                            self.rng.random() < 0.22 * gm:
+                        m = st.REGISTRY["swoop"](
+                            pos, self.rng, self.region, scale=p.size_scale)
+                        if self._path_ok(m):
+                            self.t_since_maneuver = 0.0
+                            self.energy_debt += 0.8
+                            self.ctx.spend_energy(0.10)
+                            self.history.append(m.name)
+                            return self._enter(State.PERFORM, maneuver=m)
+                elif kind == "gesture_release" and gm > 0:
+                    # slipped free: a wiggle away, scaled by how much the
+                    # creature enjoyed the grab
+                    if ev.pos is not None:
+                        away = pos - ev.pos
+                        n = float(np.linalg.norm(away)) or 1.0
+                        body.impulse(away / n * self.rng.uniform(90, 160)
+                                     * gm + np.array([0.0, -50.0 * gm]))
 
         if s == State.STARTLE:
             return  # hold time handled in _steer
@@ -838,6 +988,8 @@ class Brain:
             if perc.dist_cursor < p.preferred_distance * 1.5:
                 u += p.curiosity * 0.10       # it got close: interesting
             u *= c.comfort_factor()
+            if self.in_session():
+                u *= 1.3            # playing already — stay invested
             if perc.dist_cursor < p.interest_radius:
                 beats["curious"] = u
         # PERFORM — eagerness ramps in over ~9s after the cooldown so
@@ -862,6 +1014,12 @@ class Brain:
     def _new_waypoint(self, pos):
         near_r = self.rng.uniform(380, 1100) * (0.7 + self.p.activity) * \
             self.ctx.roam_scale()
+        # session gravity (Stage E): during an interaction session the
+        # creature roams near the person playing with it, not the void
+        near = pos
+        if self.in_session() and self._session_focus is not None:
+            near = self._session_focus
+            near_r = min(near_r, 700.0)
         sp = self._sp()
         # V3 novelty: sample up to 3 candidates, commit to the least
         # recently visited region — wandering explores instead of pacing
@@ -871,11 +1029,11 @@ class Brain:
         for _ in range(3):
             if sp is not None and self.p.spatial_avoid:
                 cand = np.array(sp.sample_waypoint(
-                    self.rng, self.region, margin=130, near=pos,
+                    self.rng, self.region, margin=130, near=near,
                     radius=near_r, avoid=True))
             else:
                 cand = np.array(self.region.random_point(
-                    self.rng, margin=130, near=pos, radius=near_r))
+                    self.rng, margin=130, near=near, radius=near_r))
             nov = self._novelty((int(cand[0]) // 320, int(cand[1]) // 320))
             if nov > best_nov:
                 best, best_nov = cand, nov

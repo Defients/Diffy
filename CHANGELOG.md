@@ -2,6 +2,39 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [Unreleased] — Interaction Playground (PROJECT PRELUDE, Stage E)
+
+*The mouse is a hand now: you can stroke, scoop, and grab Zwoop — and
+it remembers that you're playing, staying near and invested instead of
+wandering off.*
+
+### Added
+- **Gesture detection** (platform-free, in `_detect_stimuli`):
+  - **pet** — a sustained rest on the skin (~0.7 s) reads as stroking:
+    the creature leans in, melts (comfort/engagement up), one event per
+    continuous hold.
+  - **scoop** — a fast under-hand lift earns a hop, and on open
+    playgrounds a full swoop.
+  - **drag** — button held on the skin while moving: a physical tug
+    pulls the body after the hand every step (not gated by level —
+    it's physics, not a decision); releasing posts `gesture_release`
+    and the creature slips free with a wiggle.
+  - All gestures arrive as latched `gesture_*` events on the brain's
+    event bus — deterministic delivery, TTL-bounded.
+- **Interaction sessions**: pokes and gestures extend a rolling
+  session (~6 s, level-scaled). During a session engagement stays
+  topped up, the curious beat is boosted, and waypoint selection is
+  biased within ~700 px of the player — the creature plays *with* you.
+- **`interaction.level` is live now** (it was dead config): passive /
+  gentle / playful / interactive scale gesture responses and play
+  (dances, dart-hops) via the `_ILEVEL` table — reflexes are never
+  gated. Tray → Senses → Intensity submenu.
+- `Percept.lmb_down` — left-button state flows into perception for
+  drag detection.
+- `tests/test_playground.py` — 12 tests: gesture edge cases, level
+  gating (passive blocks play, never reflexes), session mechanics,
+  drag-pull physics.
+
 ## [Unreleased] — Spatial Intelligence V2 (PROJECT PRELUDE, Stage D)
 
 *The desktop is no longer just an obstacle field — it changes, and

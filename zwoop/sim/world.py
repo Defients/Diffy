@@ -69,7 +69,8 @@ class Sim:
             user_idle_s=self.last_percept.user_idle_s,
             contact=level, contact_pos=(
                 None if self.contact.nearest is None else
-                np.array(self.contact.nearest[1:], dtype=np.float64)))
+                np.array(self.contact.nearest[1:], dtype=np.float64)),
+            lmb_down=self._click_prev)
         # Rising-edge contact events — posted to the brain's bus so a
         # cursor arriving at the skin can prime anticipation even when
         # no decision tick lands on this step.

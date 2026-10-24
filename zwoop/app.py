@@ -71,9 +71,11 @@ CMD_SIZE = 900
 CMD_SIZE_SETTINGS = 910
 CMD_THEME_RANDOM = 960
 CMD_MOTION = 1000
+CMD_ILEVEL = 1100
 
 PERS_NAMES = ["chill", "playful", "hyper", "shy"]
 MOTION_NAMES = ["minimal", "natural", "expressive", "theatrical"]
+ILEVEL_NAMES = ["passive", "gentle", "playful", "interactive"]
 THEME_NAMES = list(THEMES)   # menu order = palette declaration order
 FPS_NAMES = [30, 60, 120]
 FX_NAMES = [0, 1, 2]
@@ -761,6 +763,10 @@ class ZwoopApp:
                  bool(cfg.get("spatial.avoid_windows", True))),
                 ("Playful interactions", CMD_INTERACT,
                  bool(cfg.get("interaction.enabled", True))),
+                ("Intensity", [
+                    (n.capitalize(), CMD_ILEVEL + i,
+                     cfg.get("interaction.level", "playful") == n)
+                    for i, n in enumerate(ILEVEL_NAMES)], None),
             ], None),
             ("Personality", [
                 (n.capitalize(), CMD_PERS + i,
@@ -905,6 +911,13 @@ class ZwoopApp:
             self.sim.p = self.sim.brain.p = p_new
             cfg.save()
             log.info("motion style=%s", name)
+        elif CMD_ILEVEL <= cid < CMD_ILEVEL + len(ILEVEL_NAMES):
+            name = ILEVEL_NAMES[cid - CMD_ILEVEL]
+            cfg.set("interaction.level", name)
+            p_new = self._build_params()
+            self.sim.p = self.sim.brain.p = p_new
+            cfg.save()
+            log.info("interaction level=%s", name)
         elif cid == CMD_THEME_RANDOM:
             pal = random_palette()
             set_custom_palette(pal)

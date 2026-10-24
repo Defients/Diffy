@@ -281,6 +281,10 @@ class TestToggleSemantics(unittest.TestCase):
 
     def test_interact_off_circle_gets_no_dance(self):
         sim = _sim(interact=False, curiosity=0.0)
+        # suppress spontaneous shows for the gesture window — otherwise a
+        # random perform is a probabilistic confound, not the gate under
+        # test (t_since_maneuver starts at 999 so the ramp is saturated)
+        sim.brain.t_since_maneuver = -999.0
         c = sim.body.center
         r = 120.0
         steps = int((1.3 * 2 * math.pi) / (2.4 * DT))

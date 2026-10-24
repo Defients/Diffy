@@ -2,6 +2,61 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [1.5.0] — Motion Anticipation (PROJECT PRELUDE, Stage B)
+
+*The headline PRELUDE feature: Zwoop now shows what it's about to do.
+Every deliberate action reads as preparation → commitment → consequence
+→ recovery — and all of it emerges from the soft body, not scripted
+poses.*
+
+### Added
+- **MotionIntent** (`sim/intent.py`): the single authoritative owner of
+  an in-progress action (kind, source, priority, direction, origin,
+  phase, urgency, interruptibility). An `IntentArbiter` enforces
+  priority — reflex > user > committed maneuver > sequence > ambient —
+  and protects committed flight from interruption below reflex level.
+- **Stage-based anticipation lifecycle** in the PERFORM pipeline:
+  ORIENT (turn + drift toward the launch tangent) → ANTICIPATE (brace +
+  crouch + reach) → FLIGHT (commit boost + velocity-driven elongation)
+  → FOLLOW-THROUGH (decaying elastic wobble along the last travel
+  direction) → RECOVER (soft settle back to baseline).
+- **Directional somatic shaping** (`sim/body.py`): anticipation is
+  expressed as *rest-length modulation* of the radial springs — leading
+  spokes lengthen (reach), trailing spokes shorten (crouch), flight
+  stretches the axis of travel. Springs are internal, so the shape
+  skews without dragging the mass — zero net-force drift, canonical
+  geometry untouched. A bounded damped spring leans the core ~0.3
+  ring-radii toward the windup origin.
+- **Per-kind anticipation profiles** (swoop, arc, dive, dart, orbit,
+  peek, figure8, corkscrew, recoil, perch, rest): each action has its
+  own prepare timing, lean/gather gains, launch boost, follow-through
+  amplitude/frequency and urgency. Reflexes bypass nearly all theatre.
+- **"The Exhale"**: REST buoyancy now eases down over ~1.2 s (smoothstep)
+  instead of snapping — approach, gentle contact, compression, settle.
+- **Behavioral sequences**: after a showy maneuver the brain may queue
+  a thematically-linked follow-up (swoop→corkscrew, peek→orbit…), so
+  the follow-through of one beat becomes the orient of the next.
+- **Expressiveness controls**: `motion` config section (style,
+  anticipation, anticipation_time, follow_through, elasticity,
+  recovery_softness, per-maneuver overrides), four presets
+  (minimal/natural/expressive/theatrical) via
+  `Config.apply_motion_style`, and a tray → "Motion style" submenu.
+- **Snapshot intent block** (`sim/world.py`): renderers, trails and
+  diagnostics can read kind/phase/direction/anticipation live.
+- **Trail reactivity** (`trails/reactive.py`): authoritative intent
+  phase/orientation/follow-through modulate trail response — a windup
+  reads differently than a landing.
+- `tests/test_anticipation.py` — 16 tests: phase lifecycle, directional
+  skew, per-kind profiles, expressiveness scaling, poke interruption
+  (prepare aborts, flight protected), drift-free somatics, determinism,
+  snapshot schema, bounded/finite physics across body scales.
+
+### Fixed
+- `Config.apply_personality` regression: the invalid-name guard and
+  personality assignment are restored.
+- Version/consistency: `test_version_stamps_current` now compares
+  against `zwoop.__version__` instead of a hardcoded string.
+
 ## [1.4.1] — Reliable Stimulus & Contact (PROJECT PRELUDE, Stage A)
 
 *The first PRELUDE milestone: nothing Zwoop feels can be lost to timing,

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
 import numpy as np
@@ -30,6 +30,8 @@ from . import steering as st
 from .context import BehavioralContext
 from .events import EventBus, StimEvent, PRI_TOUCH, PRI_GESTURE, \
     PRI_DECISION, PRI_AMBIENT
+from .intent import AnticipationProfile, IntentArbiter, MotionIntent, \
+    PROFILES, SEQUENCE_NEXT, launch_direction
 from .region import Region
 
 
@@ -68,6 +70,21 @@ class Params:
     # physical skin response (cursor dimple) are unaffected.
     interact: bool = True
     interaction_level: str = "playful"   # passive|gentle|playful|interactive
+    # V1.5 Motion Anticipation (PRELUDE §9.1) — how loudly the body
+    # announces intent before acting. `anticipation` scales the lean/
+    # gather shaping; `anticipation_time` stretches the prepare phases;
+    # `follow_through`/`elasticity` shape the after-action wobble and
+    # in-flight elongation; `recovery_softness` adds settle damping.
+    anticipation: float = 0.7
+    anticipation_time: float = 1.0
+    follow_through: float = 0.7
+    elasticity: float = 0.7
+    recovery_softness: float = 0.5
+    motion_style: str = "expressive"     # minimal|natural|expressive|
+                                         # theatrical|custom
+    motion_per_maneuver: dict = None     # kind -> profile-field overrides
+                                         # theatrical (label; knobs are
+                                         # the live values)
 
 
 @dataclass
@@ -137,6 +154,13 @@ class Brain:
         self._near_ev = None             # latched near-touch priming
         self._gesture_ev = {}            # kind -> latest gesture event
         self._sweep_ev = None            # latched window-sweep push
+        # V1.5 Motion Anticipation: the single authoritative owner of
+        # deliberate action + a short bounded look-ahead queue for
+        # coherent multi-step sequences.
+        self.intent_arb = IntentArbiter()
+        self._intent_seq = deque(maxlen=4)
+        self._last_pos = None          # last known body center
+        self._last_prof = None         # profile of the last intent (RECOVER damp)
         # V1.3 continuous behavioral context — modulates, never replaces,
         # the discrete utility machine.
         self.ctx = BehavioralContext(enabled=bool(getattr(params, "adaptive", True)))
@@ -162,8 +186,22 @@ class Brain:
                 self.ctx.attention_scale()
             self.orbit_side = self.rng.choice([-1.0, 1.0])
         if s == State.PERFORM:
-            self.maneuver = kw.get("maneuver")
+            # One authoritative intention owns this action (V1.5).
+            # Callers may pass a ready MotionIntent or a bare Maneuver —
+            # the latter gets wrapped with its kind's profile so the
+            # anticipation pipeline always applies.
+            it = kw.get("intent")
+            if it is None:
+                m = kw.get("maneuver")
+                if m is None:
+                    return            # nothing to perform — stay put
+                it = self._make_intent(
+                    m, source=kw.get("source", "spontaneous"),
+                    priority=IntentArbiter.MANEUVER)
+            self.intent_arb.active = it
+            self.maneuver = it.maneuver
             self.maneuver_t = 0.0
+            self._last_prof = it.profile
 
     def _pick_maneuver(self, pos, perc: Percept):
         """Weighted choice with anti-repetition and context gating."""
@@ -249,14 +287,113 @@ class Brain:
             return np.asarray(center) + rr * np.array([math.cos(a), math.sin(a)])
         return fn
 
+    # ---- intent helpers --------------------------------------------------
+    def _make_intent(self, m, source: str, priority: int) -> MotionIntent:
+        """Wrap a maneuver in a MotionIntent: kind profile + launch
+        direction derived from the trajectory's initial tangent."""
+        prof = PROFILES.get(m.name, AnticipationProfile())
+        ov = (getattr(self.p, "motion_per_maneuver", None) or {}).get(m.name)
+        if isinstance(ov, dict) and ov:
+            # per-kind user overrides (config motion.per_maneuver): only
+            # real profile fields, values clamped into sane ranges
+            valid = {k: v for k, v in ov.items()
+                     if k in AnticipationProfile.__dataclass_fields__}
+            if valid:
+                prof = replace(prof, **{k: float(v) for k, v in
+                                        valid.items()})
+        d = launch_direction(m, self._last_pos
+                             if self._last_pos is not None else m.target(0.0))
+        return self.intent_arb.issue(
+            m.name, source, priority, m, prof, d, self.t)
+
+    def _motion_gains(self):
+        """(strength, time_scale, follow, elasticity, recover_softness)."""
+        p = self.p
+        return (float(np.clip(getattr(p, "anticipation", 0.7), 0.0, 1.0)),
+                float(np.clip(getattr(p, "anticipation_time", 1.0), 0.4, 2.0)),
+                float(np.clip(getattr(p, "follow_through", 0.7), 0.0, 1.0)),
+                float(np.clip(getattr(p, "elasticity", 0.7), 0.0, 1.0)),
+                float(np.clip(getattr(p, "recovery_softness", 0.5), 0.0, 1.0)))
+
+    def _abort_intent(self, reason: str = "") -> None:
+        """Interrupt the active intent safely: mark it aborted and hand
+        control to RECOVER — never teleport, never zero velocities."""
+        it = self.intent_arb.abort(reason)
+        if it is not None:
+            self.log.append((self.t, f"intent:{it.kind}:abort:{reason}"))
+        self._intent_seq.clear()
+        self.maneuver = None
+        self._enter(State.RECOVER)
+
+    def _chain_sequence(self, pos, perc) -> bool:
+        """Pull the next queued sequence step into a fresh PERFORM.
+
+        Returns True when a follow-up was committed. Bounded look-ahead:
+        `_intent_seq` holds at most a few continuation kinds picked when
+        the parent maneuver was selected."""
+        while self._intent_seq:
+            name = self._intent_seq.popleft()
+            mk = st.REGISTRY.get(name)
+            if mk is None:
+                continue
+            try:
+                if name == "orbit" and perc.cursor_pos is not None:
+                    m0 = mk(pos, self.rng, self.region,
+                            scale=self.p.size_scale)
+                    m = st.Maneuver("orbit", m0.duration, 0.0, m0.cruise,
+                                    m0.max_accel,
+                                    self._orbit_fn(perc.cursor_pos
+                                                   .astype(float)))
+                elif name == "peek" and perc.cursor_pos is not None:
+                    m = mk(pos, self.rng, self.region,
+                           scale=self.p.size_scale, at=perc.cursor_pos)
+                else:
+                    m = mk(pos, self.rng, self.region,
+                           scale=self.p.size_scale)
+            except Exception:
+                continue
+            if not self._path_ok(m):
+                continue
+            self.energy_debt += 0.6
+            self.ctx.spend_energy(0.08)
+            self.ctx.note_event("maneuver", 0.3, self.t)
+            self.history.append(m.name)
+            self._enter(State.PERFORM, maneuver=m, source="sequence")
+            return True
+        return False
+
+    def _path_ok(self, m, samples: int = 7) -> bool:
+        """Swept-path clearance (V1.5 §11.2): reject trajectories whose
+        bulk runs through covered user windows. Advisory only when the
+        spatial model is absent/stale."""
+        sp = self._sp()
+        if sp is None or not self.p.spatial_avoid:
+            return True
+        try:
+            cover = sum(
+                1 for i in range(samples)
+                if sp.covered(*m.target((i + 0.5) / samples)))
+        except Exception:
+            return True
+        return cover <= max(1, samples // 3)
+
     def _try_perform(self, pos, perc):
         m = self._pick_maneuver(pos, perc)
-        if m is not None:
+        if m is not None and self._path_ok(m):
             self.t_since_maneuver = 0.0
             self.energy_debt += 1.0
             self.ctx.spend_energy(0.13)
             self.ctx.note_event("maneuver", 0.5, self.t)
             self.history.append(m.name)
+            # Director V3: occasionally plan a two/three-beat story —
+            # the follow-up kind is queued now so the sequence reads as
+            # one intention, not two unrelated tricks.
+            self._intent_seq.clear()
+            nxt = SEQUENCE_NEXT.get(m.name, ())
+            if nxt and self.ctx.enabled and self.ctx.energy > 0.35 and \
+                    self.rng.random() < 0.18 + 0.30 * self.p.expressiveness:
+                pick = self.rng.integers(0, len(nxt))
+                self._intent_seq.append(nxt[int(pick)])
             self._enter(State.PERFORM, maneuver=m)
             return True
         return False
@@ -270,6 +407,7 @@ class Brain:
         self.t_since_perform_end += dt
         self.energy_debt = max(0.0, self.energy_debt - dt * 0.03)
         pos = body.center
+        self._last_pos = pos
 
         if perc.cursor_sudden:
             self._sudden_t = self.t
@@ -415,7 +553,14 @@ class Brain:
 
         if sudden and not self._sudden_handled:
             self._sudden_handled = True        # one roll per jerk — dedup
+            # a reflex outranks a not-yet-committed intention: preparing
+            # (orient/anticipate) may be aborted; committed flight is
+            # protected by momentum (PRELUDE §10.4)
+            prep = self.state == State.PERFORM and \
+                self.intent_arb.active is not None and \
+                self.intent_arb.active.phase in ("orient", "anticipate")
             if self.state != State.STARTLE and \
+                    (self.state != State.PERFORM or prep) and \
                     self.rng.random() < (0.45 + p.shyness * 0.4) * \
                     self.ctx.fear_factor() * \
                     (0.4 + 0.6 * self.ctx.habit("sudden")):
@@ -424,6 +569,8 @@ class Brain:
                 d = away / n if n > 1 else np.array([0.0, -1.0])
                 body.impulse(
                     d * self.rng.uniform(220, 330) * (0.6 + p.shyness))
+                if prep:
+                    self._abort_intent("startle")
                 self.startle_hold = 0.28
                 self._enter(State.STARTLE)
                 return
@@ -455,8 +602,18 @@ class Brain:
                 eid=0, kind="poke", t=self.t, pos=perc.cursor_pos,
                 source="percept", priority=PRI_TOUCH, ttl=0.8)
         self._poke_ev = None              # consume the latch either way
-        if s not in (State.STARTLE, State.PERFORM) and poke is not None \
-                and perc.cursor_pos is not None and p.interact:
+        # user touch outranks a not-yet-committed intention (§10.4):
+        # a poke may interrupt ORIENT/ANTICIPATE; committed flight is
+        # protected until the maneuver lands.
+        prep = s == State.PERFORM and \
+            self.intent_arb.active is not None and \
+            self.intent_arb.active.phase in ("orient", "anticipate")
+        if s != State.STARTLE and (s != State.PERFORM or prep) and \
+                poke is not None and perc.cursor_pos is not None and \
+                p.interact:
+            if prep:
+                self._abort_intent("poke")
+                s = self.state
             h_poke = self.ctx.habit("poke")
             away = pos - perc.cursor_pos
             n = np.linalg.norm(away)
@@ -646,7 +803,12 @@ class Brain:
 
         perch_y = None
         if self.state == State.REST:
-            buoy = min(buoy, 0.20)      # settle weight onto the ledge
+            # "The Exhale" (§8.10): buoyancy ramps down over ~1.2 s as
+            # the creature settles onto the ledge — approach, gentle
+            # contact, compression, rest. No instant weight shift.
+            settle_u = min(1.0, self.t_state / 1.2)
+            settle_u = settle_u * settle_u * (3.0 - 2.0 * settle_u)
+            buoy = buoy + (min(buoy, 0.20) - buoy) * settle_u
             if self._perch_y is not None and \
                     0.0 <= self._perch_y - pos[1] < ring * 1.6:
                 perch_y = self._perch_y
@@ -774,31 +936,138 @@ class Brain:
                                   gain=7.0, max_accel=6800)
 
         elif self.state == State.PERFORM and self.maneuver is not None:
+            # V1.5 intent-to-motion pipeline: ORIENT -> ANTICIPATE ->
+            # (COMMIT) -> EXECUTE -> FOLLOW -> RECOVER. The trajectory is
+            # still executed purely by steering forces; the phases only
+            # shape *how* the body prepares, releases, and settles.
             m = self.maneuver
+            it = self.intent_arb.active
+            if it is None:
+                it = self._make_intent(m, source="spontaneous",
+                                       priority=IntentArbiter.MANEUVER)
+            prof = it.profile if it is not None else \
+                PROFILES.get(m.name, AnticipationProfile())
+            strength, tsc, ft_s, el_s, rs_s = self._motion_gains()
+            som = out.somatic
             t = self.maneuver_t
             self.maneuver_t += dt
-            if t < m.windup:
-                out.brace = t / m.windup          # compress, lean in
+
+            orient_span = prof.orient_s * tsc
+            antic_span = m.windup * tsc
+            flight_t0 = orient_span + antic_span
+            name = m.name
+
+            if t < flight_t0:
+                # ---- ORIENT + ANTICIPATE ------------------------------
                 out.extra_damping = 5.0
-                out.maneuver = m.name + ":windup"
+                if t < orient_span and orient_span > 1e-4:
+                    it.phase = "orient"
+                    u = t / orient_span
+                    # gentle alignment drift toward the launch tangent —
+                    # the creature physically turns toward its intent
+                    aim = pos + it.direction * (55.0 + 45.0 * u)
+                    out.drive = st.arrive(
+                        pos, body.vel[0], aim, cruise=105.0,
+                        slow_radius=80.0, gain=3.0, max_accel=850.0)
+                    lean = prof.lean_gain * 0.45 * u * strength
+                    gath = prof.gather_gain * 0.35 * u * strength
+                    it.anticipation = 0.5 * u
+                    out.maneuver = f"{name}:orient"
+                else:
+                    it.phase = "anticipate"
+                    u = min(1.0, (t - orient_span) /
+                            max(antic_span, 1e-4))
+                    out.brace = u                  # uniform compression
+                    lean = prof.lean_gain * (0.45 + 0.55 * u) * strength
+                    gath = prof.gather_gain * u * strength
+                    it.anticipation = 0.5 + 0.5 * u
+                    out.maneuver = f"{name}:windup"
+                if som is not None:
+                    som.anticipate_dir = it.direction
+                    som.anticipate_origin = it.origin
+                    som.anticipate = float(np.clip(lean, 0.0, 1.0))
+                    som.gather = float(np.clip(gath, 0.0, 1.0))
             else:
-                tau = (t - m.windup) / m.duration
+                tau = (t - flight_t0) / m.duration
                 if tau >= 1.0:
-                    self.t_since_perform_end = 0.0
-                    self._enter(State.RECOVER)
-                    return out
-                target = m.target(tau)
-                target = np.array(self.region.project_inside(*target, 40))
-                out.drive = st.arrive(pos, body.vel[0], target,
-                                      cruise=m.cruise, slow_radius=150,
-                                      gain=7.5, max_accel=m.max_accel)
-                out.maneuver = m.name
+                    # ---- FOLLOW THROUGH -------------------------------
+                    if it is not None and it.phase != "follow":
+                        it.advance_phase("follow")
+                    follow_len = prof.follow_s * (0.25 + 0.75 * ft_s)
+                    ft = it.phase_t if it is not None else 0.0
+                    if it is not None:
+                        it.phase_t += dt
+                    if ft >= follow_len:
+                        self.t_since_perform_end = 0.0
+                        # a queued continuation turns this beat into the
+                        # next intention's ORIENT — one unfolding story
+                        if not (self._intent_seq and
+                                self.ctx.can_perform() and
+                                self._chain_sequence(pos, perc)):
+                            self._enter(State.RECOVER)
+                        return out
+                    # momentum carry-through: decaying elastic wobble
+                    # along the last real travel direction
+                    fdir = it.follow_dir if it is not None and \
+                        np.linalg.norm(it.follow_dir) > 1e-3 \
+                        else it.direction if it is not None else \
+                        np.array([0.0, -1.0])
+                    wob = prof.follow_amp * math.exp(-ft / 0.30) * \
+                        math.cos(2 * math.pi * prof.follow_freq * ft) * \
+                        (0.3 + 0.7 * el_s)
+                    out.drive = st.arrive(
+                        pos, body.vel[0], pos + fdir * 12.0,
+                        cruise=60.0, slow_radius=200.0, gain=2.4,
+                        max_accel=1400.0)
+                    out.extra_damping = 2.0
+                    if som is not None:
+                        som.anticipate_dir = fdir
+                        som.elongate = float(np.clip(wob, -1.0, 1.0))
+                    out.maneuver = f"{name}:follow"
+                    if it is not None:
+                        it.anticipation = 0.0
+                else:
+                    # ---- COMMIT + EXECUTE -----------------------------
+                    it.phase = "flight"
+                    target = m.target(tau)
+                    target = np.array(
+                        self.region.project_inside(*target, 40))
+                    out.drive = st.arrive(
+                        pos, body.vel[0], target,
+                        cruise=m.cruise, slow_radius=150,
+                        gain=7.5, max_accel=m.max_accel)
+                    if tau < 0.12:
+                        # commit: release the crouch into the tangent
+                        out.drive += it.direction * (
+                            prof.launch_boost * m.max_accel * 0.35 *
+                            (0.3 + 0.7 * el_s))
+                    v = body.vel[0]
+                    spd = float(np.linalg.norm(v))
+                    if spd > 60.0:
+                        edir = v / spd
+                        if it is not None:
+                            it.follow_dir = edir
+                        if som is not None:
+                            som.anticipate_dir = edir
+                            som.elongate = prof.elongate * \
+                                (0.3 + 0.7 * el_s) * \
+                                min(1.0, spd / 500.0)
+                    out.maneuver = name
+                    if it is not None:
+                        it.anticipation = 0.0
 
         elif self.state == State.RECOVER:
             out.drive = st.arrive(pos, body.vel[0], pos + np.array([0, -30]),
                                   cruise=140, slow_radius=240,
                                   gain=3.2, max_accel=2200)
-            out.extra_damping = 2.6
+            rs_s = float(np.clip(getattr(self.p, "recovery_softness", 0.5),
+                                 0.0, 1.0))
+            # recovery damping follows the last intent's profile — a
+            # hard dive settles harder than a lazy arc
+            prof_damp = 0.0
+            if self._last_prof is not None:
+                prof_damp = self._last_prof.recover_damp
+            out.extra_damping = 2.6 + prof_damp * (0.4 + 0.6 * rs_s)
 
         elif self.state == State.REST:
             if self.waypoint is None or self.t_state < 0.1:

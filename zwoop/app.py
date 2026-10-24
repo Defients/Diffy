@@ -70,8 +70,10 @@ CMD_TRAIL_PRESET = 800
 CMD_SIZE = 900
 CMD_SIZE_SETTINGS = 910
 CMD_THEME_RANDOM = 960
+CMD_MOTION = 1000
 
 PERS_NAMES = ["chill", "playful", "hyper", "shy"]
+MOTION_NAMES = ["minimal", "natural", "expressive", "theatrical"]
 THEME_NAMES = list(THEMES)   # menu order = palette declaration order
 FPS_NAMES = [30, 60, 120]
 FX_NAMES = [0, 1, 2]
@@ -124,6 +126,7 @@ class ZwoopApp:
     # ------------------------------------------------------------ setup
     def _build_params(self) -> Params:
         b = self.cfg.data["behavior"]
+        mo = self.cfg.data.get("motion", {})
         return Params(
             activity=b["activity"], curiosity=b["curiosity"],
             shyness=b["shyness"], expressiveness=b["expressiveness"],
@@ -139,7 +142,14 @@ class ZwoopApp:
             interact=bool(
                 self.cfg.data.get("interaction", {}).get("enabled", True)),
             interaction_level=str(
-                self.cfg.data.get("interaction", {}).get("level", "playful")))
+                self.cfg.data.get("interaction", {}).get("level", "playful")),
+            anticipation=float(mo.get("anticipation", 0.7)),
+            anticipation_time=float(mo.get("anticipation_time", 1.0)),
+            follow_through=float(mo.get("follow_through", 0.7)),
+            elasticity=float(mo.get("elasticity", 0.7)),
+            recovery_softness=float(mo.get("recovery_softness", 0.5)),
+            motion_style=str(mo.get("style", "expressive")),
+            motion_per_maneuver=dict(mo.get("per_maneuver", {})))
 
     def _build_region(self):
         pref = self.cfg.get("platform.monitor", "auto")
@@ -756,6 +766,10 @@ class ZwoopApp:
                 (n.capitalize(), CMD_PERS + i,
                  cfg.get("personality") == n) for i, n in
                 enumerate(PERS_NAMES)], None),
+            ("Motion style", [
+                (n.capitalize(), CMD_MOTION + i,
+                 cfg.get("motion.style") == n) for i, n in
+                enumerate(MOTION_NAMES)], None),
             ("Zwoop Size", self._build_size_submenu(), None),
             ("Theme", [(n.capitalize(), CMD_THEME + i,
                         cfg.get("render.theme") == n) for i, n in
@@ -884,6 +898,13 @@ class ZwoopApp:
             self.sim.brain.ctx.enabled = p_new.adaptive
             cfg.save()
             log.info("personality=%s", name)
+        elif CMD_MOTION <= cid < CMD_MOTION + len(MOTION_NAMES):
+            name = MOTION_NAMES[cid - CMD_MOTION]
+            cfg.apply_motion_style(name)
+            p_new = self._build_params()
+            self.sim.p = self.sim.brain.p = p_new
+            cfg.save()
+            log.info("motion style=%s", name)
         elif cid == CMD_THEME_RANDOM:
             pal = random_palette()
             set_custom_palette(pal)

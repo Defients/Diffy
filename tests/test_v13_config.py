@@ -34,8 +34,9 @@ class TestConfigV13(unittest.TestCase):
             os.unlink(path)
 
     def test_version_stamps_current(self):
+        import zwoop
         cfg = self._cfg({"version": "1.2.0"})
-        self.assertEqual(cfg.get("version"), "1.4.0")
+        self.assertEqual(cfg.get("version"), zwoop.__version__)
 
     def test_spatial_defaults_materialize(self):
         # a V1.2 file has no spatial block -> defaults appear on load

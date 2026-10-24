@@ -70,7 +70,16 @@ class ReactiveController:
         state = str(snap.get("state", "WANDER")).upper()
         maneuver_raw = str(snap.get("maneuver") or "").lower()
         maneuver = maneuver_raw.split(":")[0] if maneuver_raw else ""
-        is_windup = ":windup" in maneuver_raw
+        # V1.5: the snapshot's intent block is the authoritative phase
+        # source (orient|anticipate|flight|follow); fall back to the
+        # "name:phase" string for snapshots without it.
+        intent = snap.get("intent") or {}
+        phase = str(intent.get("phase", "")).lower()
+        is_windup = (":windup" in maneuver_raw or ":orient" in maneuver_raw
+                     or phase in ("orient", "anticipate"))
+        is_follow = (":follow" in maneuver_raw or phase == "follow")
+        if phase == "flight" and maneuver:
+            is_windup = False
 
         vel = snap.get("vel")
         if vel is not None and len(vel) > 0:
@@ -165,7 +174,14 @@ class ReactiveController:
             t_glow = 1.35
             t_prate = 1.65
         elif state == "PERFORM":
-            if is_windup:
+            if is_follow:
+                # follow-through: energy released, trail decays gracefully
+                t_int = 0.80
+                t_len = 0.85
+                t_wid = 1.05
+                t_glow = 1.05
+                t_prate = 0.75
+            elif is_windup:
                 t_int = 0.85
                 t_len = 0.70
                 t_wid = 1.15

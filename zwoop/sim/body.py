@@ -37,6 +37,14 @@ class SomaticState:
     perch_y        world-Y of the ledge surface under the body when resting
     cursor_pos     world-space cursor position (None = no touch field)
     cursor_brush   -1.0 (indent/repel the skin) .. +1.0 (curious reach)
+
+    V1.5 Motion Anticipation (PRELUDE §7) — directional body language:
+    anticipate_dir unit vector of the intended action (None = undirected)
+    anticipate     0..1 leading-edge reach toward anticipate_dir
+    gather         0..1 trailing-side compression ("crouch")
+    elongate       -1..1 signed stretch along anticipate_dir (+stretch /
+                   -contract); driven by actual velocity in flight and by
+                   a decaying oscillation during follow-through
     """
     breath_rate: float = 1.9
     breath_amp: float = 1.0
@@ -45,6 +53,11 @@ class SomaticState:
     perch_y: float | None = None
     cursor_pos: object = None          # np.ndarray | None
     cursor_brush: float = 0.0
+    anticipate_dir: object = None      # np.ndarray | None (unit vector)
+    anticipate_origin: object = None   # np.ndarray | None (windup anchor)
+    anticipate: float = 0.0
+    gather: float = 0.0
+    elongate: float = 0.0
 
 
 @dataclass
@@ -261,6 +274,32 @@ class SoftBody:
                 rest = np.where(low_spoke, rest * 0.88, rest)
                 rest = np.where(deep_spoke, rest * 0.82 / 0.88, rest)
 
+            # directional anticipation (V1.5): rest-length shaping, not
+            # raw force — springs are internal so the shape skews without
+            # dragging the mass. reach stretches leading spokes, gather
+            # shortens trailing spokes (the crouch), elongate stretches
+            # the axis of travel. Transient; canonical rests untouched.
+            adir = getattr(somatic, "anticipate_dir", None)
+            reach = float(np.clip(somatic.anticipate, 0.0, 1.0))
+            gather = float(np.clip(somatic.gather, 0.0, 1.0))
+            elon = float(np.clip(somatic.elongate, -1.0, 1.0))
+            if adir is not None and \
+                    (reach > 1e-3 or gather > 1e-3 or abs(elon) > 1e-3):
+                dd = np.asarray(adir, dtype=np.float64)
+                dn = float(np.linalg.norm(dd))
+                spk = si == 0
+                if dn > 1e-6 and spk.any():
+                    dd /= dn
+                    rel_j = self.pos[1:] - self.pos[0]
+                    ax_j = (rel_j / np.maximum(
+                        np.linalg.norm(rel_j, axis=1), 1e-6)[:, None]) @ dd
+                    shape = 1.0 \
+                        + 0.28 * reach * np.clip(ax_j, 0.0, 1.0) \
+                        - 0.30 * gather * np.clip(-ax_j, 0.0, 1.0) \
+                        + 0.30 * elon * ax_j
+                    idx = np.nonzero(spk)[0]
+                    rest[idx] *= shape[sj[idx] - 1]
+
         dvec = self.pos[sj] - self.pos[si]
         dist = np.linalg.norm(dvec, axis=1)
         safe = np.maximum(dist, 1e-6)
@@ -278,6 +317,27 @@ class SoftBody:
         dir_core = to_core / np.maximum(dcore, 1e-6)[:, None]
         cf = dir_core * (p.cohesion * (0.55 + dcore / p.ring_radius))[:, None]
         self.force[1:] += cf * self.mass[1:, None]
+
+        # --- directional anticipation (V1.5): center-of-mass lean ------
+        # A damped spring to a point ~0.3 ring-radii ahead of the windup
+        # origin — bounded, so the creature holds the lean instead of
+        # drifting. The ring's shape skew is done via rest-length
+        # modulation in the spring pass above (internal, drift-free).
+        if somatic is not None:
+            adir = getattr(somatic, "anticipate_dir", None)
+            reach = float(np.clip(somatic.anticipate, 0.0, 1.0))
+            origin = getattr(somatic, "anticipate_origin", None)
+            if adir is not None and origin is not None and reach > 1e-3:
+                adir = np.asarray(adir, dtype=np.float64)
+                an = float(np.linalg.norm(adir))
+                if an > 1e-6:
+                    d = adir / an
+                    rr = p.ring_radius
+                    tgt = np.asarray(origin, dtype=np.float64) + \
+                        d * (reach * rr * 0.30)
+                    err = tgt - self.pos[0]
+                    self.force[0] += (err * 60.0 - self.vel[0] * 14.0) * \
+                        self.mass[0]
 
         # --- buoyancy + idle wobble (keeps it alive at rest) -----------
         buoy_scale = float(somatic.buoyancy_scale) \

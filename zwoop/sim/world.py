@@ -143,6 +143,17 @@ class Sim:
             "energy": self.body.kinetic_energy(),
             "state": self.brain.state.name,
             "maneuver": self.last_out.maneuver if self.last_out else None,
+            # V1.5: authoritative intent/phase for trails + Studio debug —
+            # consumers no longer parse "name:phase" strings.
+            "intent": ({} if self.brain.intent_arb.active is None else {
+                "kind": self.brain.intent_arb.active.kind,
+                "phase": self.brain.intent_arb.active.phase,
+                "dir": tuple(float(x) for x in
+                             self.brain.intent_arb.active.direction),
+                "anticipation": float(
+                    self.brain.intent_arb.active.anticipation),
+                "source": self.brain.intent_arb.active.source,
+            }) if self.brain.state.name == "PERFORM" else {},
             "waypoint": None if self.brain.waypoint is None else
                         self.brain.waypoint.copy(),
             "edge_hit": self.body.edge_hit,

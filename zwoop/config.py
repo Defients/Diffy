@@ -17,7 +17,7 @@ from .trails.schema import default_trails_config, migrate_legacy_config
 log = logging.getLogger("zwoop.config")
 
 DEFAULTS = {
-    "version": "1.4.1",
+    "version": "1.5.0",
     "personality": "playful",          # chill | playful | hyper | shy | custom
     "creature": {
         "size": 1.0,                   # live body scale (0.5–2.0 normal)
@@ -74,6 +74,16 @@ DEFAULTS = {
         "enabled": True,
         "level": "playful",            # passive|gentle|playful|interactive
     },
+    "motion": {
+        # V1.5 Motion Anticipation (PRELUDE §9.1) — readable intent.
+        "style": "expressive",         # minimal|natural|expressive|theatrical
+        "anticipation": 0.7,           # lean/gather strength 0..1
+        "anticipation_time": 1.0,      # prepare-phase duration scale
+        "follow_through": 0.7,         # after-action wobble 0..1
+        "elasticity": 0.7,             # in-flight elongation 0..1
+        "recovery_softness": 0.5,      # extra settle damping 0..1
+        "per_maneuver": {},            # optional per-kind overrides
+    },
     "studio": {
         "expert_mode": True,           # False hides Advanced/Manage tabs
     },
@@ -96,6 +106,23 @@ PERSONALITIES = {
 # Every key a personality preset can set — the union of PERSONALITIES
 # keys. Used by apply_personality to leave untouched keys alone.
 _PERS_KNOBS = frozenset(k for pers in PERSONALITIES.values() for k in pers)
+
+# Motion expressiveness presets (PRELUDE §9.1) — style names map onto
+# the five anticipation knobs; custom knob edits set style="custom".
+MOTION_STYLES = {
+    "minimal":    {"anticipation": 0.15, "anticipation_time": 0.65,
+                   "follow_through": 0.20, "elasticity": 0.30,
+                   "recovery_softness": 0.65},
+    "natural":    {"anticipation": 0.50, "anticipation_time": 0.90,
+                   "follow_through": 0.50, "elasticity": 0.60,
+                   "recovery_softness": 0.60},
+    "expressive": {"anticipation": 0.70, "anticipation_time": 1.00,
+                   "follow_through": 0.70, "elasticity": 0.70,
+                   "recovery_softness": 0.50},
+    "theatrical": {"anticipation": 1.00, "anticipation_time": 1.35,
+                   "follow_through": 1.00, "elasticity": 0.90,
+                   "recovery_softness": 0.30},
+}
 
 DEFAULT_PATH = None
 
@@ -201,6 +228,25 @@ class Config:
         if it.get("level") not in ("passive", "gentle", "playful",
                                    "interactive"):
             it["level"] = "playful"
+        mo = self.data.setdefault("motion", {})
+        if not isinstance(mo, dict):
+            mo = {}
+            self.data["motion"] = mo
+        if mo.get("style") not in MOTION_STYLES and \
+                mo.get("style") != "custom":
+            mo["style"] = "expressive"
+        for k, lo, hi in (("anticipation", 0.0, 1.0),
+                          ("anticipation_time", 0.4, 2.0),
+                          ("follow_through", 0.0, 1.0),
+                          ("elasticity", 0.0, 1.0),
+                          ("recovery_softness", 0.0, 1.0)):
+            try:
+                mo[k] = min(max(float(mo.get(k, DEFAULTS["motion"][k])),
+                                lo), hi)
+            except (TypeError, ValueError):
+                mo[k] = DEFAULTS["motion"][k]
+        if not isinstance(mo.get("per_maneuver"), dict):
+            mo["per_maneuver"] = {}
         st = self.data.setdefault("studio", {})
         if not isinstance(st, dict):
             st = {}
@@ -228,6 +274,18 @@ class Config:
             self.data.setdefault("render", {}).setdefault("trails", {})["enabled"] = bool(value)
         elif dotted == "render.trails.enabled":
             self.data.setdefault("render", {})["trail"] = bool(value)
+
+    def apply_motion_style(self, name: str) -> bool:
+        """Apply a motion expressiveness preset (PRELUDE §9.1). Writes the
+        five anticipation knobs and records the style name; per-maneuver
+        overrides are preserved."""
+        if name not in MOTION_STYLES:
+            return False
+        mo = self.data.setdefault("motion", {})
+        mo.update(MOTION_STYLES[name])
+        mo["style"] = name
+        self._normalize()
+        return True
 
     def apply_personality(self, name: str):
         if name not in PERSONALITIES:

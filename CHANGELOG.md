@@ -2,6 +2,25 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [Unreleased] — Behavioral Director V3 (PROJECT PRELUDE, Stage C)
+
+*Desires now compete instead of taking turns — Zwoop commits to the
+strongest want, explores fresh territory, and occasionally plans a
+two-or-three-beat story rather than isolated tricks.*
+
+### Added
+- **Scored candidate beats** (`Brain._score_beats`): the curiosity pull
+  and the perform urge are evaluated on one utility scale each decision
+  tick and rolled *ranked* — the stronger want commits first. Hard
+  rules (rest exits, dwell, reflexes, state holds) remain rules.
+- **Waypoint novelty**: the director tracks a bounded map of recently
+  visited screen regions (320 px cells, 96-entry cap) and picks the
+  least-recently-visited of up to three sampled candidates — wandering
+  explores instead of pacing the same patch.
+- **Deeper behavioral stories**: sequence planning can now queue a
+  third beat (variety-checked, energy-gated), so a swoop may bloom into
+  corkscrew into dart — one unfolding intention, not three coin flips.
+
 ## [1.5.0] — Motion Anticipation (PROJECT PRELUDE, Stage B)
 
 *The headline PRELUDE feature: Zwoop now shows what it's about to do.

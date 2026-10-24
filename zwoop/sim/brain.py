@@ -169,6 +169,7 @@ class Brain:
         self._circle_accum = 0.0         # signed angular sweep (rad)
         self._circle_ready = False       # sustained swirl -> invite a dance
         self._perch_y = None             # ledge surface under a REST perch
+        self._visited = {}               # cell -> last visit time (bounded)
         # V1.3: desktop spatial model — assigned by Sim (or a test) after
         # construction. Disabled/empty model => pure V1.2 spatial-agnostic
         # behavior; M7 consults it for waypoint sampling and perch/peek.
@@ -393,7 +394,17 @@ class Brain:
             if nxt and self.ctx.enabled and self.ctx.energy > 0.35 and \
                     self.rng.random() < 0.18 + 0.30 * self.p.expressiveness:
                 pick = self.rng.integers(0, len(nxt))
-                self._intent_seq.append(nxt[int(pick)])
+                beat2 = nxt[int(pick)]
+                self._intent_seq.append(beat2)
+                # deeper story: a third beat may follow — variety-checked
+                # (never the parent's own kind), energy-gated
+                nxt2 = tuple(k for k in SEQUENCE_NEXT.get(beat2, ())
+                             if k != m.name)
+                if nxt2 and self.ctx.energy > 0.55 and \
+                        self.rng.random() < 0.10 + \
+                        0.20 * self.p.expressiveness:
+                    self._intent_seq.append(
+                        nxt2[int(self.rng.integers(0, len(nxt2)))])
             self._enter(State.PERFORM, maneuver=m)
             return True
         return False
@@ -701,20 +712,10 @@ class Brain:
             return
 
         # curiosity — a moving cursor is magnetic; a still one is still
-        # worth an occasional look (that's how the peek happens)
-        if perc.cursor_pos is not None and s != State.CURIOUS:
-            engaged = perc.dist_cursor < p.interest_radius
-            moving = 30 < perc.cursor_speed < 1400
-            # V1.3: felt safety scales the pull; repeated *approaches* lose
-            # novelty — but positional proximity stays relevant.
-            chance = p.curiosity * (0.5 if moving else 0.05) * \
-                (0.5 + 0.5 * self.ctx.habit("approach"))
-            if perc.dist_cursor < p.preferred_distance * 1.5:
-                chance += p.curiosity * 0.10       # it got close: interesting
-            chance *= self.ctx.comfort_factor()
-            if engaged and self.rng.random() < chance:
-                return self._enter(State.CURIOUS)
-
+        # worth an occasional look (that's how the peek happens).
+        # Director V3: the cursor pull is *scored* now (below) and competes
+        # against the perform urge on one utility scale — the stronger
+        # desire is committed to first, instead of a fixed-order roll.
         if s == State.CURIOUS:
             gone = perc.cursor_pos is None or \
                 perc.dist_cursor > p.interest_radius * 1.4
@@ -722,7 +723,8 @@ class Brain:
                 return self._enter(State.WANDER)
 
         # rest when the user is long idle (and we're not mid-interaction) —
-        # or when the context battery is genuinely drained.
+        # or when the context battery is genuinely drained. (exit rule —
+        # exhaustion outranks any desire, it is not a "want".)
         tired = self.energy_debt > 0.4 or \
             (self.ctx.enabled and self.ctx.energy < 0.15)
         if perc.user_idle_s > p.rest_after_idle and s == State.WANDER and tired:
@@ -730,24 +732,18 @@ class Brain:
         if perc.user_idle_s > p.rest_after_idle * 1.5 and s == State.WANDER:
             return self._enter(State.REST)
 
-        # spontaneous performance — the heart of "alive when idle".
-        # eagerness ramps in over ~9s after the cooldown, so maneuvers are
-        # spaced but not metronomic.
-        if s in (State.WANDER, State.CURIOUS) and \
-                self.t_since_maneuver > p.maneuver_cooldown and \
-                self.ctx.can_perform():
-            ramp = min(1.0, (self.t_since_maneuver - p.maneuver_cooldown) / 9.0)
-            idle_boost = 1.35 if perc.user_idle_s > 8 else 1.0
-            # aroused, energetic Zwoop performs more; drained Zwoop saves it
-            ctx_boost = 0.5 + 0.8 * self.ctx.arousal * self.ctx.energy \
-                if self.ctx.enabled else 1.0
-            # back-to-back shows lose their pull — habit("maneuver") paces
-            # spontaneous performance (identity when adaptive is off).
-            ctx_boost *= 0.65 + 0.35 * self.ctx.habit("maneuver")
-            eager = (0.05 + 0.30 * p.expressiveness) * ramp * \
-                idle_boost * ctx_boost
-            if self.rng.random() < eager:
-                if self._try_perform(pos, perc):
+        # --- Director V3: ranked candidate beats ----------------------
+        # `curious` (investigate) and `perform` (spontaneous show) compete
+        # on one scale; the stronger desire gets the first commitment
+        # roll, the loser still gets its own shot after. An energized,
+        # long-idle creature keeps dancing instead of drifting to a mild
+        # cursor wiggle — an irresistible cursor approach still wins.
+        for kind, u in sorted(self._score_beats(pos, perc).items(),
+                              key=lambda kv: -kv[1]):
+            if self.rng.random() < u:
+                if kind == "curious":
+                    return self._enter(State.CURIOUS)
+                if kind == "perform" and self._try_perform(pos, perc):
                     return
 
         # wandering: pick new waypoint on arrival or when stale
@@ -758,20 +754,73 @@ class Brain:
                     self.t > self.wp_deadline:
                 self._new_waypoint(pos)
 
+    def _score_beats(self, pos, perc):
+        """Director V3 (PRELUDE §10.2): the live candidate desires scored
+        on one utility scale. The caller rolls them ranked — strongest
+        want first. Hard rules (exits, dwell, reflexes) never compete.
+        """
+        p = self.p
+        c = self.ctx
+        s = self.state
+        beats: dict[str, float] = {}
+        # CURIOUS — felt safety scales the pull; repeated approaches lose
+        # novelty — but positional proximity stays relevant.
+        if perc.cursor_pos is not None and s != State.CURIOUS:
+            moving = 30 < perc.cursor_speed < 1400
+            u = p.curiosity * (0.5 if moving else 0.05) * \
+                (0.5 + 0.5 * c.habit("approach"))
+            if perc.dist_cursor < p.preferred_distance * 1.5:
+                u += p.curiosity * 0.10       # it got close: interesting
+            u *= c.comfort_factor()
+            if perc.dist_cursor < p.interest_radius:
+                beats["curious"] = u
+        # PERFORM — eagerness ramps in over ~9s after the cooldown so
+        # maneuvers are spaced but not metronomic.
+        if s in (State.WANDER, State.CURIOUS) and \
+                self.t_since_maneuver > p.maneuver_cooldown and \
+                c.can_perform():
+            ramp = min(1.0, (self.t_since_maneuver - p.maneuver_cooldown)
+                       / 9.0)
+            idle_boost = 1.35 if perc.user_idle_s > 8 else 1.0
+            ctx_boost = 0.5 + 0.8 * c.arousal * c.energy \
+                if c.enabled else 1.0
+            ctx_boost *= 0.65 + 0.35 * c.habit("maneuver")
+            beats["perform"] = (0.05 + 0.30 * p.expressiveness) * ramp * \
+                idle_boost * ctx_boost
+        return beats
+
+    def _novelty(self, cell) -> float:
+        """Seconds since this coarse region was last visited (inf => new)."""
+        return self.t - self._visited.get(cell, -1e9)
+
     def _new_waypoint(self, pos):
         near_r = self.rng.uniform(380, 1100) * (0.7 + self.p.activity) * \
             self.ctx.roam_scale()
         sp = self._sp()
-        if sp is not None and self.p.spatial_avoid:
-            # spatial roam: best-of-N sampling biased to uncovered desktop —
-            # soft avoidance (window flyovers still happen, they're just
-            # not chosen resting spots)
-            self.waypoint = np.array(sp.sample_waypoint(
-                self.rng, self.region, margin=130, near=pos,
-                radius=near_r, avoid=True))
-        else:
-            self.waypoint = np.array(self.region.random_point(
-                self.rng, margin=130, near=pos, radius=near_r))
+        # V3 novelty: sample up to 3 candidates, commit to the least
+        # recently visited region — wandering explores instead of pacing
+        # the same patch of screen. The spatial-aware sampler still does
+        # soft window avoidance per candidate.
+        best, best_nov = None, -1.0
+        for _ in range(3):
+            if sp is not None and self.p.spatial_avoid:
+                cand = np.array(sp.sample_waypoint(
+                    self.rng, self.region, margin=130, near=pos,
+                    radius=near_r, avoid=True))
+            else:
+                cand = np.array(self.region.random_point(
+                    self.rng, margin=130, near=pos, radius=near_r))
+            nov = self._novelty((int(cand[0]) // 320, int(cand[1]) // 320))
+            if nov > best_nov:
+                best, best_nov = cand, nov
+            if nov > 240.0:
+                break                      # fresh enough — stop early
+        self.waypoint = best
+        cell = (int(best[0]) // 320, int(best[1]) // 320)
+        self._visited[cell] = self.t
+        if len(self._visited) > 96:        # bounded: drop the oldest 25%
+            for k in sorted(self._visited, key=self._visited.get)[:24]:
+                del self._visited[k]
         self.wp_deadline = self.t + self.rng.uniform(7, 13)
 
     def _sp(self):

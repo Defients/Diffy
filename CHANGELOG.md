@@ -2,6 +2,31 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [Unreleased] — Studio Motion Tab (PROJECT PRELUDE, Stage F)
+
+*The anticipation system gets a real control surface: the same
+working/committed transaction, live preview, undo, and persistence as
+every other Studio tab.*
+
+### Added
+- **Motion tab** in Trail Studio: style preset combo (minimal /
+  natural / expressive / theatrical / custom), the five expressiveness
+  sliders (anticipation, windup duration, follow-through, elasticity,
+  recovery softness), and per-maneuver overrides (lean/gather/elongate
+  per maneuver kind, with clear-override).
+- Motion state participates in the unified editor transaction:
+  coalesced slider-drag undo steps, Apply/Revert commit path,
+  `sync_motion()` so tray style changes reflect instantly.
+- **Preview parity**: `generate_demo_snapshot` accepts `motion_ctx`
+  and synthesizes the windup envelope — the preview creature visibly
+  gathers and reaches forward along its heading before bursts, carries
+  an `intent` block, and wobbles on follow-through; `elasticity`
+  scales in-flight stretch.
+- App wiring: `on_motion_apply` binds knobs to the running sim live
+  (no config write); `on_motion_commit` persists `motion.*` and
+  rebuilds params.
+- 8 new Motion-tab tests (28 total in test_trail_studio.py).
+
 ## [Unreleased] — Interaction Playground (PROJECT PRELUDE, Stage E)
 
 *The mouse is a hand now: you can stroke, scoop, and grab Zwoop — and

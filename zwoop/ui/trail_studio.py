@@ -33,6 +33,8 @@ from ..render.theme import (THEME_KEYS, THEMES, normalize_hex_palette,
 from ..trails.engine import TrailEngine
 from ..trails.presets import BUNDLED_PRESETS, PresetStore
 from ..trails.randomizer import LOCK_KEYS, RANDOMIZER_MODES, TrailRandomizer
+from ..sim.intent import PROFILES
+from ..config import MOTION_STYLES
 from ..trails.schema import (
     BLEND_MODES,
     FADE_CURVES,
@@ -154,6 +156,7 @@ def generate_demo_snapshot(
     body_radius: float = 18.0,
     size_scale: float = 1.0,
     behavior_ctx: dict[str, float] | None = None,
+    motion_ctx: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Generate a deterministic synthetic simulation snapshot for previewing."""
     cx0, cy0 = w * 0.5, h * 0.5
@@ -221,14 +224,44 @@ def generate_demo_snapshot(
     vel[:] = (vx * 2.1, vy * 2.1)
     ring_r = body_radius * 1.13
     hdg = math.atan2(vy, vx) if speed > 5.0 else 0.0
-    stretch = min(0.35, speed / 1800.0)
+    mo = motion_ctx or {}
+    anticipation = float(mo.get("anticipation", 0.7))
+    elasticity = float(mo.get("elasticity", 0.7))
+    follow = float(mo.get("follow_through", 0.7))
+    stretch = min(0.35, speed / 1800.0) * (0.7 + 0.5 * elasticity)
+
+    # V1.5 Motion parity: the demo creature visibly prepares before
+    # bursts. `prep` is a 0..1 windup envelope: leading ring particles
+    # reach forward along the heading while the ring gathers smaller —
+    # the studio-side mirror of SomaticState.anticipate/gather.
+    if path_name in ("fast_dash", "dive"):
+        u = (t * (0.85 if path_name == "fast_dash" else 0.75)) % 1.0
+        prep = math.sin(math.pi * max(0.0, (u - 0.72) / 0.28)) if u > 0.72 \
+            else 0.0
+    else:
+        u = (t * 0.45) % 1.0
+        prep = math.sin(math.pi * min(u / 0.28, 1.0)) ** 1.5 \
+            if u < 0.28 else 0.0
+    wind = prep * anticipation
+    dirx, diry = math.cos(hdg), math.sin(hdg)
 
     for i in range(1, n_outer + 1):
         ang = (i - 1) * 2.0 * math.pi / n_outer
         da = ang - hdg
         r_i = ring_r * (1.0 + stretch * math.cos(2.0 * da))
-        pos[i, 0] = x1 + r_i * math.cos(ang)
-        pos[i, 1] = y1 + r_i * math.sin(ang)
+        r_i *= (1.0 - 0.30 * wind)                     # gather
+        px = x1 + r_i * math.cos(ang)
+        py = y1 + r_i * math.sin(ang)
+        lead = max(0.0, math.cos(da))                  # leading reach
+        px += dirx * ring_r * 0.85 * wind * lead
+        py += diry * ring_r * 0.85 * wind * lead
+        # follow-through wobble right after a burst
+        wob = follow * 0.10 * ring_r * math.sin(t * 9.0 + i) * \
+            max(0.0, 1.0 - prep - min(1.0, speed / 800.0))
+        px += wob * math.cos(ang)
+        py += wob * math.sin(ang)
+        pos[i, 0] = px
+        pos[i, 1] = py
 
     return {
         "pos": pos,
@@ -246,6 +279,12 @@ def generate_demo_snapshot(
         # V1.4: preview parity — live size + inner state so Motion
         # Composer links and the somatic shader respond in the dock.
         "size_scale": float(size_scale),
+        "intent": {
+            "phase": "anticipate" if wind > 0.15 else
+                     ("flight" if speed > 400.0 else "orient"),
+            "dir": (dirx, diry),
+            "anticipation": float(wind),
+        },
         "behavior": dict(bctx),
         "somatic": {
             "breath_rate": 1.1 + 1.8 * float(bctx.get("arousal", 0.3)) +
@@ -335,6 +374,9 @@ class TrailStudio:
         stats_provider: Callable[[], dict[str, Any]] | None = None,
         expert_mode: bool = True,
         on_mode_change: Callable[[bool], None] | None = None,
+        motion_state: dict[str, Any] | None = None,
+        on_motion_apply: Callable[[dict[str, Any]], None] | None = None,
+        on_motion_commit: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.store = preset_store or PresetStore()
         # on_apply  -> live preview only: update the running desktop engine.
@@ -364,6 +406,26 @@ class TrailStudio:
                 {k: v for k, v in body_state.items() if k in self.working_body})
         self.committed_body = copy.deepcopy(self.working_body)
         self._body_syncing = False
+
+        # Motion Anticipation state (V1.5): the five expressiveness
+        # knobs + per-maneuver overrides — same working/committed
+        # transaction and same live-preview-vs-Apply split as body.
+        self.on_motion_apply = on_motion_apply or (lambda mo: None)
+        self.on_motion_commit = on_motion_commit or self.on_motion_apply
+        self.working_motion: dict[str, Any] = {
+            "style": "expressive", "anticipation": 0.7,
+            "anticipation_time": 1.0, "follow_through": 0.7,
+            "elasticity": 0.7, "recovery_softness": 0.5,
+            "per_maneuver": {},
+        }
+        if isinstance(motion_state, dict):
+            for k, v in motion_state.items():
+                if k == "per_maneuver" and isinstance(v, dict):
+                    self.working_motion["per_maneuver"] = copy.deepcopy(v)
+                elif k in self.working_motion:
+                    self.working_motion[k] = v
+        self.committed_motion = copy.deepcopy(self.working_motion)
+        self._motion_syncing = False
 
         # Committed state (for Revert) vs Working state
         self.committed_cfg = copy.deepcopy(trails_cfg)
@@ -446,6 +508,7 @@ class TrailStudio:
             copy.deepcopy(self.working_cfg),
             copy.deepcopy(self.working_preset),
             copy.deepcopy(self.working_body),
+            copy.deepcopy(self.working_motion),
         ))
         if len(self.undo_stack) > 40:
             self.undo_stack.pop(0)
@@ -514,12 +577,14 @@ class TrailStudio:
         for _ in range(steps):
             self.preview_t += dt * self.preview_speed
             snap = generate_demo_snapshot(self.preview_path, self.preview_t, w=w, h=h,
-                                          body_radius=br, size_scale=ss)
+                                          body_radius=br, size_scale=ss,
+                                          motion_ctx=self._motion_ctx())
             self.preview_engine.step(dt * self.preview_speed, snap)
 
     def _restore_snapshot(self, snap: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
         self.working_cfg, self.working_preset, self.working_body = (
             copy.deepcopy(snap[0]), copy.deepcopy(snap[1]), copy.deepcopy(snap[2]))
+        self.working_motion = copy.deepcopy(snap[3]) if len(snap) > 3             else copy.deepcopy(self.working_motion)
         self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
         self.preview_engine.load_preset(
             copy.deepcopy(self.working_preset), clear_existing=False)
@@ -530,7 +595,8 @@ class TrailStudio:
         self.unsaved_changes = (
             self.working_cfg != self.committed_cfg
             or self.working_preset != self.committed_preset
-            or self.working_body != self.committed_body)
+            or self.working_body != self.committed_body
+            or self.working_motion != self.committed_motion)
         self._preview_dirty = True
         if self.live_desktop_apply:
             self.on_apply(copy.deepcopy(self.working_cfg),
@@ -544,7 +610,8 @@ class TrailStudio:
         self.redo_stack.append((
             copy.deepcopy(self.working_cfg),
             copy.deepcopy(self.working_preset),
-            copy.deepcopy(self.working_body)))
+            copy.deepcopy(self.working_body),
+            copy.deepcopy(self.working_motion)))
         self._restore_snapshot(self.undo_stack.pop())
         return True
 
@@ -554,7 +621,8 @@ class TrailStudio:
         self.undo_stack.append((
             copy.deepcopy(self.working_cfg),
             copy.deepcopy(self.working_preset),
-            copy.deepcopy(self.working_body)))
+            copy.deepcopy(self.working_body),
+            copy.deepcopy(self.working_motion)))
         self._restore_snapshot(self.redo_stack.pop())
         return True
 
@@ -563,10 +631,12 @@ class TrailStudio:
         self.committed_cfg = copy.deepcopy(self.working_cfg)
         self.committed_preset = copy.deepcopy(self.working_preset)
         self.committed_body = copy.deepcopy(self.working_body)
+        self.committed_motion = copy.deepcopy(self.working_motion)
         self.unsaved_changes = False
         self._gesture_key = None        # commit is a gesture boundary
         self.on_commit(copy.deepcopy(self.working_cfg), copy.deepcopy(self.working_preset))
         self.on_body_commit(copy.deepcopy(self.committed_body))
+        self.on_motion_commit(copy.deepcopy(self.committed_motion))
         self._refresh_status_bar()
 
     def revert_changes(self) -> None:
@@ -575,12 +645,14 @@ class TrailStudio:
         self.working_cfg = copy.deepcopy(self.committed_cfg)
         self.working_preset = copy.deepcopy(self.committed_preset)
         self.working_body = copy.deepcopy(self.committed_body)
+        self.working_motion = copy.deepcopy(self.committed_motion)
         self.unsaved_changes = False
         self.preview_engine.cfg = copy.deepcopy(self.working_cfg)
         self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=True)
         # Commit path so the desktop engine AND disk return to committed state
         self.on_commit(copy.deepcopy(self.committed_cfg), copy.deepcopy(self.committed_preset))
         self.on_body_commit(copy.deepcopy(self.committed_body))
+        self.on_motion_commit(copy.deepcopy(self.committed_motion))
         self._sync_all_widgets()
 
     def reset_to_bundled(self) -> None:
@@ -643,6 +715,23 @@ class TrailStudio:
     BODY_PRESETS = (("Tiny", 0.5), ("Small", 0.75), ("Normal", 1.0),
                     ("Large", 1.5), ("Giant", 2.0))
     BODY_SLIDER_MIN, BODY_SLIDER_MAX = 0.5, 2.0
+    # name -> (min, max): the five expressiveness knobs + UI ranges.
+    # anticipation_time is a duration multiplier (0.5 = snappy,
+    # 2.0 = long deliberate windups); the rest are 0..1 intensities.
+    MOTION_KNOBS: dict[str, tuple[float, float]] = {
+        "anticipation": (0.0, 1.0),
+        "anticipation_time": (0.5, 2.0),
+        "follow_through": (0.0, 1.0),
+        "elasticity": (0.0, 1.0),
+        "recovery_softness": (0.0, 1.0),
+    }
+    MOTION_KNOB_LABELS = {
+        "anticipation": "Anticipation (windup reach)",
+        "anticipation_time": "Windup duration",
+        "follow_through": "Follow-through overshoot",
+        "elasticity": "Elasticity (launch recoil)",
+        "recovery_softness": "Recovery softness",
+    }
 
     def _record_body_undo(self) -> None:
         """Snapshot editor state BEFORE a body mutation — MUST be called
@@ -656,6 +745,7 @@ class TrailStudio:
         self._preview_dirty = True
         if self._is_open:
             self._sync_body_widgets()
+        self._sync_motion_widgets()
         if sync_desktop and self.live_desktop_apply:
             self.on_body_apply(copy.deepcopy(self.working_body))
 
@@ -806,6 +896,114 @@ class TrailStudio:
     def _on_body_opacity_slider(self, *_args) -> None:
         if not self._body_syncing:
             self.set_body_opacity(self.var_body_opacity.get())
+
+    # ---- Motion Anticipation API (V1.5, Motion tab) ----------------------
+    def _motion_changed(self, sync_desktop: bool = True) -> None:
+        self.unsaved_changes = True
+        self._preview_dirty = True
+        if sync_desktop and self.live_desktop_apply:
+            self.on_motion_apply(copy.deepcopy(self.working_motion))
+        self._refresh_status_bar()
+
+    def set_motion_knob(self, name: str, value: float) -> None:
+        if name not in self.MOTION_KNOBS:
+            return
+        lo, hi = self.MOTION_KNOBS[name]
+        v = float(np.clip(value, lo, hi))
+        if self._motion_syncing or \
+                abs(v - float(self.working_motion[name])) < 1e-4:
+            return
+        self._record_undo_coalesced(f"motion:{name}")
+        self.working_motion[name] = v
+        if name == "anticipation" and v < 1e-4:
+            # Master gate at zero is the documented "custom/off" floor
+            pass
+        self._motion_changed()
+
+    def set_motion_style(self, name: str) -> None:
+        if name == self.working_motion.get("style"):
+            return
+        self._record_undo()
+        self.working_motion["style"] = name
+        if name in MOTION_STYLES:          # preset writes the five knobs
+            self.working_motion.update(
+                {k: float(MOTION_STYLES[name][k]) for k in self.MOTION_KNOBS})
+        self._motion_changed()
+        self._sync_motion_widgets()
+
+    def set_maneuver_override(self, kind: str, field: str,
+                              value: float) -> None:
+        """Per-maneuver anticipation override (lean/gather/elongate)."""
+        if kind not in PROFILES or field not in (
+                "lean_gain", "gather_gain", "elongate"):
+            return
+        self._record_undo_coalesced(f"motion:{kind}:{field}")
+        ov = self.working_motion["per_maneuver"].setdefault(kind, {})
+        ov[field] = float(np.clip(value, 0.0, 2.5))
+        self._motion_changed()
+
+    def clear_maneuver_override(self, kind: str) -> None:
+        if kind in self.working_motion["per_maneuver"]:
+            self._record_undo()
+            del self.working_motion["per_maneuver"][kind]
+            self._motion_changed()
+            self._sync_motion_widgets()
+
+    def _motion_ctx(self) -> dict[str, float]:
+        return {k: float(self.working_motion[k]) for k in self.MOTION_KNOBS}
+
+    def sync_motion(self, mo: dict[str, Any]) -> None:
+        """Adopt an externally-committed motion config (tray) — no dirty."""
+        for k in self.MOTION_KNOBS:
+            if k in mo:
+                self.working_motion[k] = self.committed_motion[k] = float(mo[k])
+        if "style" in mo:
+            self.working_motion["style"] = self.committed_motion["style"] = \
+                str(mo["style"])
+        if isinstance(mo.get("per_maneuver"), dict):
+            pm = copy.deepcopy(mo["per_maneuver"])
+            self.working_motion["per_maneuver"] = pm
+            self.committed_motion["per_maneuver"] = copy.deepcopy(pm)
+        self._preview_dirty = True
+        if self._is_open:
+            self._sync_motion_widgets()
+
+    def _sync_motion_widgets(self) -> None:
+        if not self._is_open or self.win is None or \
+                not hasattr(self, "var_motion_style"):
+            return
+        self._motion_syncing = True
+        try:
+            self.var_motion_style.set(str(self.working_motion["style"]))
+            for name, var in self._motion_vars.items():
+                var.set(float(self.working_motion[name]))
+            kind = self.var_mv_kind.get() if hasattr(
+                self, "var_mv_kind") else "swoop"
+            ov = self.working_motion["per_maneuver"].get(kind, {})
+            self._mv_vars["lean_gain"].set(float(ov.get(
+                "lean_gain", PROFILES[kind].lean_gain)))
+            self._mv_vars["gather_gain"].set(float(ov.get(
+                "gather_gain", PROFILES[kind].gather_gain)))
+            self._mv_vars["elongate"].set(float(ov.get(
+                "elongate", PROFILES[kind].elongate)))
+        finally:
+            self._motion_syncing = False
+
+    def _on_motion_style_changed(self, *_args) -> None:
+        if not self._motion_syncing:
+            self.set_motion_style(self.var_motion_style.get())
+
+    def _on_mv_kind_changed(self, *_args) -> None:
+        self._sync_motion_widgets()
+
+    def _on_motion_slider(self, name: str, *_args) -> None:
+        if not self._motion_syncing:
+            self.set_motion_knob(name, self._motion_vars[name].get())
+
+    def _on_mv_slider(self, field: str, *_args) -> None:
+        if not self._motion_syncing:
+            self.set_maneuver_override(
+                self.var_mv_kind.get(), field, self._mv_vars[field].get())
 
     # ---- Layer operations (Section 5.1) ------------------------------------
     def add_layer(self, family: str = "particles") -> dict[str, Any]:
@@ -1024,7 +1222,8 @@ class TrailStudio:
             self.preview_t += dt * self.preview_speed
         snap = generate_demo_snapshot(self.preview_path, self.preview_t,
                                       w=w, h=h, body_radius=br,
-                                      size_scale=size)
+                                      size_scale=size,
+                                      motion_ctx=self._motion_ctx())
         if not self.preview_paused:
             self.preview_engine.step(dt * self.preview_speed, snap)
         return render_preview_rgba(
@@ -1522,6 +1721,7 @@ class TrailStudio:
         self.notebook.pack(fill="both", expand=True)
 
         self.tab_appearance = ttk.Frame(self.notebook, style="Panel.TFrame")
+        self.tab_motion = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_presets = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_basic = ttk.Frame(self.notebook, style="Panel.TFrame")
         self.tab_advanced = ttk.Frame(self.notebook, style="Panel.TFrame")
@@ -1529,6 +1729,7 @@ class TrailStudio:
         self.tab_manage = ttk.Frame(self.notebook, style="Panel.TFrame")
 
         self.notebook.add(self.tab_appearance, text="  Appearance  ")
+        self.notebook.add(self.tab_motion, text="  Motion  ")
         self.notebook.add(self.tab_presets, text=f"  Presets ({len(BUNDLED_PRESETS)})  ")
         self.notebook.add(self.tab_basic, text="  Basic  ")
         self.notebook.add(self.tab_advanced, text="  Advanced & Layers  ")
@@ -1536,6 +1737,7 @@ class TrailStudio:
         self.notebook.add(self.tab_manage, text="  Manage & Randomize  ")
 
         self._build_appearance_tab()
+        self._build_motion_tab()
         self._build_presets_tab()
         self._build_basic_tab()
         self._build_advanced_tab()
@@ -1566,8 +1768,8 @@ class TrailStudio:
 
     # ------------------------------------------------- Simple/Expert mode
     # (attr name, tab label, position when restored)
-    _EXPERT_TABS = (("tab_advanced", "  Advanced & Layers  ", 3),
-                    ("tab_manage", "  Manage & Randomize  ", 5))
+    _EXPERT_TABS = (("tab_advanced", "  Advanced & Layers  ", 4),
+                    ("tab_manage", "  Manage & Randomize  ", 6))
 
     def set_mode(self, expert: bool) -> None:
         expert = bool(expert)
@@ -1706,6 +1908,92 @@ class TrailStudio:
             bg=C_PANEL, fg=C_MUTED, font=("Segoe UI", 8), anchor="w",
         ).grid(row=seed_row + 1, column=0, columnspan=4, sticky="w",
                pady=(14, 0))
+
+    # --------------------------------------------------- 1b. Motion Tab
+    def _build_motion_tab(self) -> None:
+        f = tk.Frame(self.tab_motion, bg=C_PANEL, padx=20, pady=16)
+        f.pack(fill="both", expand=True)
+
+        self._section(f, "Motion Anticipation").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        ttk.Label(f, text="Style:", style="Panel.TLabel").grid(
+            row=1, column=0, sticky="w", pady=5)
+        self.var_motion_style = tk.StringVar(
+            value=str(self.working_motion["style"]))
+        cb_style = ttk.Combobox(
+            f, textvariable=self.var_motion_style, state="readonly",
+            values=list(MOTION_STYLES) + ["custom"], width=16)
+        cb_style.grid(row=1, column=1, sticky="w", pady=5)
+        cb_style.bind("<<ComboboxSelected>>", self._on_motion_style_changed)
+        ttk.Label(
+            f, text="minimal…theatrical scale the five knobs at once",
+            style="Muted.TLabel").grid(
+            row=1, column=2, columnspan=2, sticky="w", padx=8)
+
+        self._motion_vars: dict[str, tk.DoubleVar] = {}
+        for i, (name, (lo, hi)) in enumerate(self.MOTION_KNOBS.items()):
+            row = 2 + i
+            ttk.Label(f, text=self.MOTION_KNOB_LABELS[name] + ":",
+                      style="Panel.TLabel").grid(
+                row=row, column=0, sticky="w", pady=4)
+            var = tk.DoubleVar(value=float(self.working_motion[name]))
+            self._motion_vars[name] = var
+            ttk.Scale(
+                f, from_=lo, to=hi, variable=var, orient="horizontal",
+                length=240,
+                command=lambda *_a, n=name: self._on_motion_slider(n),
+            ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
+            ttk.Label(
+                f, text=f"{lo:.2g} – {hi:.2g}",
+                style="Muted.TLabel").grid(row=row, column=3, sticky="w",
+                                          padx=6)
+
+        ttk.Separator(f, orient="horizontal").grid(
+            row=8, column=0, columnspan=4, sticky="ew", pady=12)
+        self._section(f, "Per-Maneuver Overrides").grid(
+            row=9, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        ttk.Label(
+            f, text="Fine-tune the windup for one maneuver kind:",
+            style="Muted.TLabel").grid(
+            row=10, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        ttk.Label(f, text="Maneuver:", style="Panel.TLabel").grid(
+            row=11, column=0, sticky="w", pady=4)
+        self.var_mv_kind = tk.StringVar(value="swoop")
+        cb_kind = ttk.Combobox(
+            f, textvariable=self.var_mv_kind, state="readonly",
+            values=sorted(PROFILES), width=16)
+        cb_kind.grid(row=11, column=1, sticky="w", pady=4)
+        cb_kind.bind("<<ComboboxSelected>>", self._on_mv_kind_changed)
+        ttk.Button(
+            f, text="Clear override",
+            command=lambda: self.clear_maneuver_override(
+                self.var_mv_kind.get()),
+        ).grid(row=11, column=2, sticky="w", padx=8)
+
+        self._mv_vars: dict[str, tk.DoubleVar] = {}
+        mv_labels = {"lean_gain": "Reach (lean toward launch)",
+                     "gather_gain": "Gather (windup crouch)",
+                     "elongate": "Elongation (flight stretch)"}
+        for i, (field, label) in enumerate(mv_labels.items()):
+            row = 12 + i
+            ttk.Label(f, text=label + ":", style="Panel.TLabel").grid(
+                row=row, column=0, sticky="w", pady=4)
+            var = tk.DoubleVar()
+            self._mv_vars[field] = var
+            ttk.Scale(
+                f, from_=0.0, to=2.5, variable=var, orient="horizontal",
+                length=240,
+                command=lambda *_a, fd=field: self._on_mv_slider(fd),
+            ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
+
+        tk.Label(
+            f,
+            text="Sliders preview live on the creature. Apply saves them.",
+            bg=C_PANEL, fg=C_MUTED, font=("Segoe UI", 8), anchor="w",
+        ).grid(row=16, column=0, columnspan=4, sticky="w", pady=(14, 0))
+        self._sync_motion_widgets()
 
     # -------------------------------------------------------- 1. Presets Tab
     def _build_presets_tab(self) -> None:
@@ -2384,6 +2672,7 @@ class TrailStudio:
             self._body_syncing = True
             try:
                 self._sync_body_widgets()
+                self._sync_motion_widgets()
             finally:
                 self._body_syncing = False
 

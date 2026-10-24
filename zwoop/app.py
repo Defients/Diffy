@@ -221,6 +221,9 @@ class ZwoopApp:
             },
             on_body_apply=self._on_body_apply,
             on_body_commit=self._on_body_commit,
+            motion_state=copy.deepcopy(self.cfg.data.get("motion", {})),
+            on_motion_apply=self._on_motion_apply,
+            on_motion_commit=self._on_motion_commit,
             stats_provider=self._live_stats,
             expert_mode=bool(self.cfg.get("studio.expert_mode", True)),
             on_mode_change=self._on_studio_mode,
@@ -413,6 +416,34 @@ class ZwoopApp:
                          normalize_hex_palette(body["palette"]))
         self.cfg.set("render.opacity",
                      float(np.clip(body.get("opacity", 0.92), 0.25, 1.0)))
+        self.cfg.save()
+
+    def _on_motion_apply(self, mo: dict):
+        """Motion-tab live preview — bind knobs to the running sim
+        WITHOUT writing config (Apply commits)."""
+        try:
+            p = self.sim.brain.p
+            for k in ("anticipation", "anticipation_time",
+                      "follow_through", "elasticity", "recovery_softness"):
+                if k in mo:
+                    setattr(p, k, float(mo[k]))
+            if "style" in mo:
+                p.motion_style = str(mo["style"])
+            if isinstance(mo.get("per_maneuver"), dict):
+                p.motion_per_maneuver = dict(mo["per_maneuver"])
+        except Exception as e:
+            log.warning("motion preview failed: %s", e)
+
+    def _on_motion_commit(self, mo: dict):
+        """Motion commit — apply live AND persist to config."""
+        for k in ("anticipation", "anticipation_time", "follow_through",
+                  "elasticity", "recovery_softness", "style"):
+            if k in mo:
+                self.cfg.set(f"motion.{k}", mo[k])
+        if isinstance(mo.get("per_maneuver"), dict):
+            self.cfg.data["motion"]["per_maneuver"] = dict(mo["per_maneuver"])
+        p_new = self._build_params()
+        self.sim.p = self.sim.brain.p = p_new
         self.cfg.save()
 
     def _on_clear_trails(self):
@@ -910,6 +941,8 @@ class ZwoopApp:
             p_new = self._build_params()
             self.sim.p = self.sim.brain.p = p_new
             cfg.save()
+            if self.studio:
+                self.studio.sync_motion(cfg.data["motion"])
             log.info("motion style=%s", name)
         elif CMD_ILEVEL <= cid < CMD_ILEVEL + len(ILEVEL_NAMES):
             name = ILEVEL_NAMES[cid - CMD_ILEVEL]

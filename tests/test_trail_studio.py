@@ -502,5 +502,99 @@ class TestStudioPreviewParity(unittest.TestCase):
         self.assertGreater(m_hot.intensity_mult, m_calm.intensity_mult)
 
 
+
+class TestMotionTab(unittest.TestCase):
+    """V1.5 / PRELUDE Stage F — Motion tab: the five anticipation
+    knobs, style presets, per-maneuver overrides, and preview parity."""
+
+    def _studio(self, **kw):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        store = PresetStore(user_dir=self._tmp.name)
+        return TrailStudio(validate_trails_config({}), preset_store=store, **kw)
+
+    def tearDown(self):
+        tmp = getattr(self, "_tmp", None)
+        if tmp is not None:
+            tmp.cleanup()
+
+    def test_knob_clamps_and_marks_dirty(self):
+        st = self._studio()
+        st.set_motion_knob("anticipation", 5.0)
+        self.assertEqual(st.working_motion["anticipation"], 1.0)
+        self.assertTrue(st.unsaved_changes)
+        st.set_motion_knob("anticipation", -1.0)
+        self.assertEqual(st.working_motion["anticipation"], 0.0)
+
+    def test_style_preset_writes_all_knobs(self):
+        st = self._studio()
+        st.set_motion_style("minimal")
+        from zwoop.config import MOTION_STYLES
+        for k in st.MOTION_KNOBS:
+            self.assertAlmostEqual(st.working_motion[k],
+                                   MOTION_STYLES["minimal"][k])
+        st.set_motion_style("theatrical")
+        self.assertEqual(st.working_motion["style"], "theatrical")
+
+    def test_live_preview_callback_fires(self):
+        sent = []
+        st = self._studio(on_motion_apply=lambda m: sent.append(m))
+        st.set_motion_knob("elasticity", 0.4)
+        self.assertTrue(sent)
+        self.assertAlmostEqual(sent[-1]["elasticity"], 0.4)
+
+    def test_maneuver_override_roundtrip_and_clear(self):
+        st = self._studio()
+        st.set_maneuver_override("swoop", "lean_gain", 2.0)
+        ov = st.working_motion["per_maneuver"]["swoop"]
+        self.assertAlmostEqual(ov["lean_gain"], 2.0)
+        st.set_maneuver_override("bogus", "lean_gain", 1.0)
+        self.assertNotIn("bogus", st.working_motion["per_maneuver"])
+        st.clear_maneuver_override("swoop")
+        self.assertNotIn("swoop", st.working_motion["per_maneuver"])
+
+    def test_undo_restores_motion(self):
+        st = self._studio()
+        st.set_motion_style("minimal")
+        self.assertTrue(st.undo())
+        self.assertEqual(st.working_motion["style"], "expressive")
+        self.assertAlmostEqual(st.working_motion["anticipation"], 0.7)
+
+    def test_apply_and_revert_commit_motion(self):
+        got = []
+        st = self._studio(on_motion_commit=lambda m: got.append(m))
+        st.set_motion_knob("follow_through", 0.2)
+        st.apply_changes()
+        self.assertTrue(got)
+        self.assertAlmostEqual(st.committed_motion["follow_through"], 0.2)
+        self.assertFalse(st.unsaved_changes)
+        st.set_motion_knob("follow_through", 0.9)
+        st.revert_changes()
+        self.assertAlmostEqual(st.working_motion["follow_through"], 0.2)
+
+    def test_sync_motion_adopts_without_dirty(self):
+        st = self._studio()
+        st.sync_motion({"anticipation": 0.3, "style": "natural"})
+        self.assertAlmostEqual(st.working_motion["anticipation"], 0.3)
+        self.assertEqual(st.committed_motion["style"], "natural")
+        self.assertFalse(st.unsaved_changes)
+
+    def test_demo_snapshot_windup_parity(self):
+        import numpy as np
+        # fast_dash cycle u=(t*0.85)%1 enters windup at u>0.72
+        hot = generate_demo_snapshot(
+            "fast_dash", 0.94, motion_ctx={"anticipation": 1.0})
+        self.assertGreater(hot["intent"]["anticipation"], 0.5)
+        self.assertEqual(hot["intent"]["phase"], "anticipate")
+        # leading edge reaches forward vs anticipation=0 baseline
+        cold = generate_demo_snapshot(
+            "fast_dash", 0.94, motion_ctx={"anticipation": 0.0})
+        d = np.array(hot["intent"]["dir"])
+        reach_h = ((hot["pos"][1:] - hot["pos"][0]) @ d).max()
+        reach_c = ((cold["pos"][1:] - cold["pos"][0]) @ d).max()
+        self.assertGreater(reach_h, reach_c + 3.0)
+        self.assertTrue(np.isfinite(hot["pos"]).all())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,33 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [Unreleased] — Spatial Intelligence V2 (PROJECT PRELUDE, Stage D)
+
+*The desktop is no longer just an obstacle field — it changes, and
+Zwoop notices. A new window earns an investigative peek; a window
+opening into a planned flight path aborts the windup.*
+
+### Added
+- **Environment-change detection** (`SpatialModel.detect_env_change`):
+  a window that appears or shifts near the creature (distinct from a
+  window *sweeping over* it) yields a peek anchor just outside the new
+  edge. Geometric rect matching (no handles cross the platform seam),
+  deduplicated per observation + cooldown.
+- **Env-change response**: the brain latches the anchor as a stimulus
+  (habituated like any other) and, while wandering, may commit an
+  investigative `peek` — stretch toward the change, approach, look.
+- **Mid-preparation path revalidation**: during ORIENT/ANTICIPATE the
+  planned trajectory is rechecked each decision tick; a window that
+  blocks it aborts the intent cleanly to RECOVER ("path_blocked").
+- **Coverage-based path clearance**: `_path_ok` now evaluates local
+  coverage (5-point stencil, focused-window weighted) instead of a bare
+  centerline test — trajectories that clip window edges are rejected.
+- **Longer-range perch seeking**: REST first seeks a ledge within the
+  usual radius, then up to ~1100 px — the flight *to* the ledge is part
+  of the settle behavior.
+- Still-cursor curiosity weight raised (0.05 -> 0.09) to keep the
+  V1.2/V1.4 notice-the-user feel under contested beat selection.
+
 ## [Unreleased] — Behavioral Director V3 (PROJECT PRELUDE, Stage C)
 
 *Desires now compete instead of taking turns — Zwoop commits to the

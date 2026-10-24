@@ -58,6 +58,7 @@ class SpatialModel:
     _prev_windows: tuple = field(default_factory=tuple)
     _prev_obs_t: float = -1e9
     _last_sweep_t: float = -1e9
+    _last_env_t: float = -1e9
 
     def update(self, snap: SpatialSnapshot) -> None:
         self._prev_windows = self.windows
@@ -77,6 +78,7 @@ class SpatialModel:
         self._prev_windows = ()
         self._prev_obs_t = -1e9
         self._last_sweep_t = -1e9
+        self._last_env_t = -1e9
 
     def is_stale(self, t: float | None = None) -> bool:
         """Stale if disabled or the last observation is older than
@@ -255,6 +257,56 @@ class SpatialModel:
         if best is None:
             return None
         return np.array([best[0], best[1]], dtype=float)
+
+    def detect_env_change(self, x: float, y: float,
+                          interest_r: float = 420.0,
+                          cooldown: float = 4.0) -> dict | None:
+        """A window appeared or moved *near* the creature — the desktop
+        changed. Distinct from `detect_window_sweep` (which only fires
+        when the creature itself is covered): this notices a new/shifted
+        window whose nearest edge is within `interest_r` and returns a
+        peek anchor for it — "something popped up over there."
+
+        Matching is geometric (no window handles cross the platform
+        seam): a current rect counts as changed when no previous rect
+        matches it within 10 px on all four sides.
+        """
+        if not self.windows:
+            return None
+        if self.obs_t - self._last_env_t < cooldown:
+            return None
+        if self.obs_t - self._prev_obs_t > 1.5:
+            return None          # model gap — everything looks "new"
+        changed = []
+        for w in self.windows:
+            for pw in self._prev_windows:
+                if abs(w.left - pw.left) < 10 and \
+                        abs(w.top - pw.top) < 10 and \
+                        abs(w.right - pw.right) < 10 and \
+                        abs(w.bottom - pw.bottom) < 10:
+                    break
+            else:
+                changed.append(w)
+        if not changed:
+            return None
+        best = None
+        for w in changed:
+            # candidate anchors: just outside each edge of this window
+            cx = min(max(x, w.left), w.right)
+            cy = min(max(y, w.top), w.bottom)
+            cands = [
+                ((w.left - 26.0, cy),  abs(x - w.left) + abs(y - cy)),
+                ((w.right + 26.0, cy), abs(x - w.right) + abs(y - cy)),
+                ((cx, w.top - 26.0),   abs(y - w.top) + abs(x - cx)),
+                ((cx, w.bottom + 26.0), abs(y - w.bottom) + abs(x - cx)),
+            ]
+            pt, d = min(cands, key=lambda c: c[1])
+            if d <= interest_r and (best is None or d < best[1]):
+                best = (pt, d, w)
+        if best is None:
+            return None
+        self._last_env_t = self.obs_t
+        return {"side": "near", "point": best[0], "rect": best[2]}
 
     def detect_window_sweep(self, x: float, y: float,
                             radius: float = 48.0,

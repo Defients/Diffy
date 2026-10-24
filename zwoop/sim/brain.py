@@ -170,6 +170,8 @@ class Brain:
         self._circle_ready = False       # sustained swirl -> invite a dance
         self._perch_y = None             # ledge surface under a REST perch
         self._visited = {}               # cell -> last visit time (bounded)
+        self._env_anchor = None          # latched env-change peek point
+        self._env_check_t = -1e9         # last obs_t we scanned for change
         # V1.3: desktop spatial model — assigned by Sim (or a test) after
         # construction. Disabled/empty model => pure V1.2 spatial-agnostic
         # behavior; M7 consults it for waypoint sampling and perch/peek.
@@ -371,9 +373,13 @@ class Brain:
         if sp is None or not self.p.spatial_avoid:
             return True
         try:
+            # V2: local coverage (5-point stencil, focused-weighted)
+            # instead of a bare centerline test — paths that clip a
+            # window edge or brush the user's active workspace count.
             cover = sum(
                 1 for i in range(samples)
-                if sp.covered(*m.target((i + 0.5) / samples)))
+                if sp.coverage_around(
+                    *m.target((i + 0.5) / samples), 45.0) > 0.4)
         except Exception:
             return True
         return cover <= max(1, samples // 3)
@@ -500,6 +506,24 @@ class Brain:
         if near and not self._was_near:
             self.ctx.note_event("approach", 0.7, self.t)
         self._was_near = bool(near)
+
+        # V1.5 spatial env change: a window appearing/shifting nearby is
+        # the desktop moving — noticed once per new observation, latched
+        # as a peek anchor for the director. Detection is cheap (only on
+        # a fresh obs_t) and habituated like any other stimulus.
+        sp = self._sp()
+        if sp is not None and self.p.spatial_avoid and \
+                sp.obs_t != self._env_check_t:
+            self._env_check_t = sp.obs_t
+            chg = sp.detect_env_change(
+                pos[0], pos[1], interest_r=self.p.interest_radius * 1.5)
+            if chg is not None:
+                self._env_anchor = (np.asarray(chg["point"], dtype=float),
+                                    self.t)
+                self.ctx.note_event("env_change", 0.6, self.t)
+                if self.ctx.enabled:
+                    self.ctx.arousal = min(
+                        1.0, self.ctx.arousal + 0.10)
 
         if near and perc.cursor_pos is not None:
             # pursuit: cursor moving fast and roughly toward the body
@@ -682,6 +706,14 @@ class Brain:
         if s == State.STARTLE:
             return  # hold time handled in _steer
         if s == State.PERFORM:
+            # path revalidation (V2): a window that opens into the
+            # planned path aborts preparation — commitment protects only
+            # committed flight, not intentions still on the runway.
+            it = self.intent_arb.active
+            if it is not None and it.phase in ("orient", "anticipate") \
+                    and it.maneuver is not None and \
+                    not self._path_ok(it.maneuver):
+                self._abort_intent("path_blocked")
             return  # maneuvers run to completion (short)
         if self.t_state < self.MIN_DWELL:
             return
@@ -732,18 +764,49 @@ class Brain:
         if perc.user_idle_s > p.rest_after_idle * 1.5 and s == State.WANDER:
             return self._enter(State.REST)
 
+        # --- env change: a new/shifted window edge earns an investigative
+        # peek — stretch toward it, approach, look. Environmental novelty
+        # is habituated like any other stimulus, and gated to wander so it
+        # never pulls the creature out of a genuine interaction.
+        if self._env_anchor is not None:
+            anchor, anchor_t = self._env_anchor
+            if self.t - anchor_t > 8.0 or s != State.WANDER:
+                self._env_anchor = None
+            elif p.spatial_avoid and self.ctx.can_perform() and \
+                    self.t_since_maneuver > 1.5 and \
+                    self.rng.random() < (0.35 + 0.35 * p.curiosity) * \
+                    self.ctx.habit("env_change"):
+                self._env_anchor = None
+                try:
+                    m = st.REGISTRY["peek"](pos, self.rng, self.region,
+                                            scale=p.size_scale, at=anchor)
+                except Exception:
+                    m = None
+                if m is not None and self._path_ok(m):
+                    self.t_since_maneuver = 0.0
+                    self.energy_debt += 0.7
+                    self.ctx.spend_energy(0.08)
+                    self.ctx.note_event("maneuver", 0.4, self.t)
+                    self.history.append(m.name)
+                    return self._enter(State.PERFORM, maneuver=m)
+
         # --- Director V3: ranked candidate beats ----------------------
         # `curious` (investigate) and `perform` (spontaneous show) compete
-        # on one scale; the stronger desire gets the first commitment
-        # roll, the loser still gets its own shot after. An energized,
-        # long-idle creature keeps dancing instead of drifting to a mild
-        # cursor wiggle — an irresistible cursor approach still wins.
-        for kind, u in sorted(self._score_beats(pos, perc).items(),
-                              key=lambda kv: -kv[1]):
-            if self.rng.random() < u:
-                if kind == "curious":
+        # on one scale; each desire rolls at its own odds, and when both
+        # hit the higher-utility want commits — intentional selection.
+        # Marginal rates match the old sequential cascade, but a dominant
+        # urge now wins contested ticks instead of losing the coin order.
+        beats = self._score_beats(pos, perc)
+        if beats:
+            hit = max(
+                (kv for kv in beats.items()
+                 if self.rng.random() < kv[1]),
+                key=lambda kv: kv[1], default=None)
+            if hit is not None:
+                if hit[0] == "curious":
                     return self._enter(State.CURIOUS)
-                if kind == "perform" and self._try_perform(pos, perc):
+                if hit[0] == "perform" and \
+                        self._try_perform(pos, perc):
                     return
 
         # wandering: pick new waypoint on arrival or when stale
@@ -767,7 +830,10 @@ class Brain:
         # novelty — but positional proximity stays relevant.
         if perc.cursor_pos is not None and s != State.CURIOUS:
             moving = 30 < perc.cursor_speed < 1400
-            u = p.curiosity * (0.5 if moving else 0.05) * \
+            # still-cursor weight raised 0.05 -> 0.09: contested beats
+            # suppress the weaker want ~1/3 of the time, and a nearby
+            # resting cursor is still worth noticing (V1.2 feel kept)
+            u = p.curiosity * (0.5 if moving else 0.09) * \
                 (0.5 + 0.5 * c.habit("approach"))
             if perc.dist_cursor < p.preferred_distance * 1.5:
                 u += p.curiosity * 0.10       # it got close: interesting
@@ -1121,11 +1187,17 @@ class Brain:
         elif self.state == State.REST:
             if self.waypoint is None or self.t_state < 0.1:
                 # spatial perch: nap above a window's top edge (or a
-                # taskbar ledge) when one is reachable — else settle.
+                # taskbar ledge) — seek close first, then further afield;
+                # the approach IS the behavior (§8.10 approach/settle).
                 sp = self._sp()
-                perch = sp.perch_point(pos[0], pos[1],
-                                       region=self.region) \
-                    if sp is not None else None
+                perch = None
+                if sp is not None:
+                    perch = sp.perch_point(pos[0], pos[1],
+                                           region=self.region)
+                    if perch is None:
+                        perch = sp.perch_point(
+                            pos[0], pos[1], max_dist=1100.0,
+                            region=self.region)
                 self.waypoint = np.array(perch, dtype=float) \
                     if perch is not None else pos.copy()
                 # the ledge surface sits `hover` px below the perch point

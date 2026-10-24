@@ -353,5 +353,119 @@ class TestBrainSpatial(unittest.TestCase):
         np.testing.assert_allclose(sim.brain.waypoint, pos)  # rest in place
 
 
+# -------------------------------------- V1.4: active workspace choreography
+class TestWorkspaceChoreography(unittest.TestCase):
+    def _model(self, windows, focused=None, work_areas=(), taskbar=None,
+             t=100.0):
+        m = SpatialModel(enabled=True)
+        m.update(SpatialSnapshot(t=t, windows=tuple(windows),
+                                 work_areas=tuple(work_areas),
+                                 taskbar=taskbar, focused=focused))
+        return m
+
+    def test_focused_window_weighs_more_in_coverage(self):
+        win = Rect(200, 200, 700, 500)
+        unfocused = self._model([win], focused=None)
+        focused = self._model([win], focused=win)
+        # deep inside: 5-point stencil all covered
+        self.assertEqual(unfocused.coverage_around(450, 350, 50), 1.0)
+        self.assertEqual(focused.coverage_around(450, 350, 50), 1.5)
+        # partial coverage scales too: 4 of 5 stencil pts inside
+        # (boundary is inclusive) -> 4*0.5/5 = 0.4 extra
+        self.assertAlmostEqual(
+            focused.coverage_around(200, 350, 60) -
+            unfocused.coverage_around(200, 350, 60), 0.4)
+
+    def test_focused_perch_preferred(self):
+        # Two windows equidistant-ish: the focused one's top edge wins
+        # the 0.82x distance preference.
+        wa = Rect(300, 300, 800, 600)
+        wb = Rect(1000, 300, 1500, 600)
+        m = self._model([wa, wb], focused=wb)
+        p = m.perch_point(900, 250, max_dist=900)
+        self.assertIsNotNone(p)
+        # nearest raw perch would be wa's top at (760,266) ~ d=141;
+        # focused wb at (1040,266) ~ d=141*0.82 -> focused wins
+        self.assertAlmostEqual(p[1], wb.top - 34.0, places=1)
+        self.assertTrue(wb.left <= p[0] <= wb.right)
+
+    def test_taskbar_ledges_from_work_areas(self):
+        # Two monitors: primary bottom taskbar, secondary top dock
+        mon1 = Rect(0, 0, 1920, 1080)
+        mon2 = Rect(1920, 0, 3840, 1080)
+        region = Region([mon1, mon2])
+        work = (Rect(0, 0, 1920, 1040),          # 40px bottom bar
+                Rect(1920, 48, 3840, 1080))      # 48px top dock
+        m = self._model([], work_areas=work, taskbar=None)
+        ledges = m.taskbar_ledges(region)
+        self.assertTrue(any(l.top == 1040 and l.bottom == 1080
+                            for l in ledges))
+        self.assertTrue(any(l.top == 0 and l.bottom == 48 and
+                            l.left == 1920 for l in ledges))
+        # secondary top dock becomes a perch candidate — the ledge face
+        # looking at the desktop is the strip's bottom edge
+        p = m.perch_point(2800, 120, max_dist=300, region=region)
+        self.assertIsNotNone(p)
+        self.assertAlmostEqual(p[1], 48 + 34.0, places=1)
+        # auto-hidden bar (work == monitor) yields no ledge
+        m2 = self._model([], work_areas=(mon1, mon2), taskbar=None)
+        self.assertEqual(m2.taskbar_ledges(region), [])
+
+    def test_taskbar_rect_fallback_kept(self):
+        tb = Rect(0, 1040, 1920, 1080)
+        m = self._model([], work_areas=(), taskbar=tb)
+        region = Region([Rect(0, 0, 1920, 1080)])
+        ledges = m.taskbar_ledges(region)
+        self.assertEqual(ledges, [tb])
+
+    def test_window_sweep_detects_newly_covered(self):
+        m = SpatialModel(enabled=True)
+        # observation 1: creature point (400,300) is free
+        m.update(SpatialSnapshot(t=100.0, windows=(Rect(600, 200, 900, 600),)))
+        # observation 2: the window was dragged left over the point
+        m.update(SpatialSnapshot(t=100.5, windows=(Rect(200, 200, 700, 600),)))
+        sweep = m.detect_window_sweep(400, 300)
+        self.assertIsNotNone(sweep)
+        dx, dy = sweep
+        self.assertTrue(dx * dx + dy * dy > 1.0)
+        # push-out leaves the covering rect
+        self.assertFalse(m.covered(400 + dx, 300 + dy))
+        # latched: immediate second call returns None (cooldown)
+        self.assertIsNone(m.detect_window_sweep(400, 300))
+
+    def test_window_sweep_ignores_stationary_cover(self):
+        win = Rect(200, 200, 700, 600)
+        m = SpatialModel(enabled=True)
+        m.update(SpatialSnapshot(t=100.0, windows=(win,)))
+        m.update(SpatialSnapshot(t=100.5, windows=(win,)))
+        self.assertIsNone(m.detect_window_sweep(400, 300))
+
+    def test_window_sweep_ignores_already_covered(self):
+        m = SpatialModel(enabled=True)
+        m.update(SpatialSnapshot(t=100.0, windows=(Rect(200, 200, 700, 600),)))
+        # creature flies INTO a stationary window -> not a sweep
+        m.update(SpatialSnapshot(t=100.5, windows=(Rect(200, 200, 700, 600),
+                                                   Rect(900, 0, 1200, 300))))
+        self.assertIsNone(m.detect_window_sweep(400, 300))
+
+    def test_brain_wakes_rest_on_window_sweep(self):
+        region = Region([Rect(0, 0, 1920, 1080)])
+        sim = Sim(region, Params(spatial_avoid=True), seed=5)
+        sim.spatial.enabled = True
+        # window nowhere near the body, then dragged over it
+        pos = sim.body.center
+        sim.spatial.update(SpatialSnapshot(
+            t=time.perf_counter(), windows=(Rect(100, 100, 300, 300),)))
+        sim.spatial.update(SpatialSnapshot(
+            t=time.perf_counter() + 0.5,
+            windows=(Rect(pos[0] - 200, pos[1] - 100,
+                          pos[0] + 200, pos[1] + 100),)))
+        sim.brain._enter(State.REST)
+        sim.brain.t_state = 1.0
+        sim.brain._decide(sim.body, Percept())
+        self.assertEqual(sim.brain.state, State.WANDER)
+        self.assertIsNone(sim.brain.waypoint)
+
+
 if __name__ == "__main__":
     unittest.main()

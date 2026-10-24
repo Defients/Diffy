@@ -420,5 +420,87 @@ class TestRenderingAndStudioWorkflow(unittest.TestCase):
             self.assertEqual(rgb.dtype, np.uint8)
 
 
+class TestStudioPreviewParity(unittest.TestCase):
+    """V1.4 — the Studio preview dock must mirror working state: body
+    size/opacity/match_trails and a live behavioral context so Motion
+    Composer links actually respond."""
+
+    def _studio(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        store = PresetStore(user_dir=self._tmp.name)
+        return TrailStudio(validate_trails_config({}), preset_store=store)
+
+    def tearDown(self):
+        tmp = getattr(self, "_tmp", None)
+        if tmp is not None:
+            tmp.cleanup()
+
+    def test_demo_snapshot_carries_behavior_size_somatic(self):
+        snap = generate_demo_snapshot("swoop", 1.0)
+        self.assertIn("size_scale", snap)
+        self.assertIn("behavior", snap)
+        self.assertIn("somatic", snap)
+        b = snap["behavior"]
+        self.assertTrue(b)                       # non-empty context
+        for k in ("energy", "arousal", "engagement"):
+            self.assertIn(k, b)
+            self.assertTrue(0.0 <= b[k] <= 1.0)
+        s = snap["somatic"]
+        self.assertIn("breath_rate", s)
+        self.assertIn("tactile", s)
+        # custom size/behavior flows through
+        snap2 = generate_demo_snapshot(
+            "rest_hover", 1.0, size_scale=1.7,
+            behavior_ctx={"energy": 0.1, "arousal": 0.0,
+                          "engagement": 0.0})
+        self.assertAlmostEqual(snap2["size_scale"], 1.7)
+        self.assertAlmostEqual(snap2["behavior"]["energy"], 0.1)
+
+    def test_preview_tracks_working_body_size_and_opacity(self):
+        st = self._studio()
+        st.working_body["size"] = 1.8
+        st.working_body["opacity"] = 0.55
+        st.step_preview_frame(dt=1 / 30.0, w=240, h=160)
+        self.assertAlmostEqual(st.preview_creature.opacity, 0.55)
+        self.assertTrue(st.preview_engine.match_body)
+        # engine's body_scale follows the snapshot size_scale
+        self.assertGreater(st.preview_engine.body_scale, 1.3)
+
+    def test_preview_match_trails_toggle(self):
+        st = self._studio()
+        st.working_body["match_trails"] = False
+        st.step_preview_frame(dt=1 / 30.0, w=240, h=160)
+        self.assertFalse(st.preview_engine.match_body)
+        self.assertAlmostEqual(st.preview_engine.renderer.body_scale, 1.0)
+
+    def test_body_size_change_alters_preview_pixels(self):
+        st = self._studio()
+        st.working_body["size"] = 0.6
+        small = st.step_preview_frame(dt=1 / 30.0, w=240, h=160)
+        st.working_body["size"] = 2.0
+        big = st.step_preview_frame(dt=1 / 30.0, w=240, h=160)
+        self.assertGreater(
+            float(np.abs(big.astype(int) - small.astype(int)).mean()), 0.5)
+
+    def test_motion_composer_links_respond_in_preview(self):
+        """Context links must move modulation in the preview — only
+        possible because generate_demo_snapshot feeds a behavior dict."""
+        from zwoop.trails.schema import default_behavior_modifiers
+        beh = default_behavior_modifiers()
+        beh["energy_to_dim"] = 1.0
+        rc = ReactiveController()
+        snap_calm = generate_demo_snapshot("rest_hover", 1.0)
+        snap_hot = generate_demo_snapshot("erratic_startle", 1.0)
+        for _ in range(40):
+            m_calm = rc.update(0.05, snap_calm, beh)
+        rc2 = ReactiveController()
+        for _ in range(40):
+            m_hot = rc2.update(0.05, snap_hot, beh)
+        # rest_hover (energy 0.22) dims; erratic_startle (energy 0.75)
+        # stays bright — the link only works when behavior is non-empty
+        self.assertGreater(m_hot.intensity_mult, m_calm.intensity_mult)
+
+
 if __name__ == "__main__":
     unittest.main()

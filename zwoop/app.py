@@ -58,6 +58,7 @@ CMD_TRAIL_CLEAR = 12
 CMD_ADAPTIVE = 13
 CMD_SPATIAL = 14
 CMD_SPATIAL_AVOID = 15
+CMD_INTERACT = 16
 CMD_PERS = 200
 CMD_THEME = 300
 CMD_FPS = 400
@@ -109,7 +110,6 @@ class ZwoopApp:
         self._fps_target = int(config.get("render.fps", 60))
         self._sim_h = 1.0 / int(config.get("sim.hz", 120))
         self._interpolate = bool(config.get("render.interpolate", True))
-        self._click_prev = False
         self._monitor_sig = None
         self._monitor_next = 0.0
         self._bench = None
@@ -118,6 +118,7 @@ class ZwoopApp:
         self._shutdown_done = False
         self._last_vp_change = 0.0
         self._topmost_next = 0.0
+        self._studio_hwnd = None
         self.frame_prof = FrameProfiler()  # honest frame telemetry (V1.3)
 
     # ------------------------------------------------------------ setup
@@ -134,7 +135,11 @@ class ZwoopApp:
             size_scale=self.cfg.get("creature.size", 1.0),
             adaptive=bool(b.get("adaptive", True)),
             spatial_avoid=bool(
-                self.cfg.data.get("spatial", {}).get("avoid_windows", True)))
+                self.cfg.data.get("spatial", {}).get("avoid_windows", True)),
+            interact=bool(
+                self.cfg.data.get("interaction", {}).get("enabled", True)),
+            interaction_level=str(
+                self.cfg.data.get("interaction", {}).get("level", "playful")))
 
     def _build_region(self):
         pref = self.cfg.get("platform.monitor", "auto")
@@ -419,6 +424,25 @@ class ZwoopApp:
 
                 if self.studio and self.studio.is_open:
                     self.studio.pump(now)
+                    # V1.4: while the Studio window is open it is our own
+                    # window — exclude it from spatial observation so the
+                    # creature doesn't flee its own editor.
+                    if self.spatial is not None and \
+                            self.studio.win is not None:
+                        try:
+                            hwnd = int(self.studio.win.winfo_id())
+                        except Exception:
+                            hwnd = 0
+                        if hwnd and hwnd != self._studio_hwnd:
+                            self._studio_hwnd = hwnd
+                            self.spatial.set_own_windows(
+                                self.overlay.hwnd,
+                                self.trail_overlay.hwnd, hwnd)
+                elif self._studio_hwnd is not None and \
+                        self.spatial is not None:
+                    self._studio_hwnd = None
+                    self.spatial.set_own_windows(
+                        self.overlay.hwnd, self.trail_overlay.hwnd)
 
                 # Monitor topology hotplug / resolution change check
                 if now >= self._monitor_next:
@@ -449,11 +473,10 @@ class ZwoopApp:
                 t_sim = time.perf_counter()
                 self.sim.feed_cursor(cursor_pos())
                 self.sim.set_user_idle(idle_seconds())
-                down = left_button_down()
-                if down and not self._click_prev:
-                    self.sim.last_percept.cursor_sudden = True   # click = jab
-                    self.sim.last_percept.user_clicked = True    # poke event
-                self._click_prev = down
+                # V1.4: click edges route through the sim — only a click
+                # inside the tactile contact radius is a poke; ambient
+                # desktop clicks are the user's own work, not a jab.
+                self.sim.feed_click(left_button_down())
 
                 # V1.3: cadence-gated desktop observation -> spatial model
                 if self.spatial is not None:
@@ -726,6 +749,8 @@ class ZwoopApp:
                  bool(cfg.get("spatial.enabled", True))),
                 ("Avoid windows", CMD_SPATIAL_AVOID,
                  bool(cfg.get("spatial.avoid_windows", True))),
+                ("Playful interactions", CMD_INTERACT,
+                 bool(cfg.get("interaction.enabled", True))),
             ], None),
             ("Personality", [
                 (n.capitalize(), CMD_PERS + i,
@@ -802,6 +827,12 @@ class ZwoopApp:
             cfg.save()
             self.sim.p.spatial_avoid = v
             log.info("avoid windows %s", v)
+        elif cid == CMD_INTERACT:
+            v = not bool(cfg.get("interaction.enabled", True))
+            cfg.set("interaction.enabled", v)
+            cfg.save()
+            self.sim.p.interact = v
+            log.info("interaction playground %s", v)
         elif cid == CMD_TRAIL_TOGGLE:
             new_on = not self.trail_engine.enabled
             self.trail_engine.set_enabled(new_on)

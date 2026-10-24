@@ -2,6 +2,127 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [1.4.1] — Reliable Stimulus & Contact (PROJECT PRELUDE, Stage A)
+
+*The first PRELUDE milestone: nothing Zwoop feels can be lost to timing,
+and "touch" means touching the visible skin — not a radius around the
+center.*
+
+### Added
+- **Deterministic event bus** (`sim/events.py`): one-shot stimuli are
+  stamped `StimEvent`s (id, kind, time, position, body-local contact,
+  source, confidence, priority, TTL) on a bounded FIFO owned by the
+  brain. Reflex-class events act the same step; decision-class events
+  latch until the next planning tick — delivery no longer depends on
+  which sim step a stimulus arrives on.
+- **ContactSensor** (`sim/events.py`): silhouette-aware contact bands
+  (TOUCH / NEAR / PROX) measured against the *rendered* skin (inflated
+  particle radii), with enter/exit hysteresis and live body-scale
+  awareness. The same bands drive pokes, near-touch priming, and the
+  somatic touch field — behavioral and somatic contact now agree.
+- **Rising-edge contact events**: a cursor arriving at the skin posts
+  `near_touch` (mild arousal prime) even with no click.
+- **Interaction Playground switch** (`interaction.enabled`,
+  `Params.interact`, tray → Senses → "Playful interactions"): gates
+  pokes, gesture responses and reach-outs. The skin still dimples on
+  contact — a physical reflex, not a decision.
+- `tests/test_events.py` — 14 regression tests incl. the phase-offset
+  acceptance sweep (a poke delivered at every sim-step offset relative
+  to the 120 ms decision tick).
+
+### Fixed
+- **Dropped pokes**: a click landing between decision ticks was consumed
+  into a step-local flag and silently lost (~93% of off-tick clicks
+  produced no response). Pokes now latch via the event bus.
+- **Re-arming sudden latch**: a stored Percept's `cursor_sudden` stayed
+  true across consecutive sim steps, re-arming the startle latch every
+  step; the flag is now consumed once latched.
+- **Reflex latency**: startle/evade/window-sweep evaluation moved from
+  the 120 ms decision tick to a per-step `_reflex()` pass — recoil no
+  longer queues behind routine planning. One startle roll per jerk
+  event (dedup); evade keeps its original per-second rate via
+  dt-scaled probability.
+- **Toggle semantics**: `behavior.adaptive=off` no longer silently
+  disables pokes, circle dances and stimulus detection (the playground
+  is gated by `interaction.enabled` instead); context modulation
+  degrades to neutral, responses stay available.
+
+## [1.4.0] — Embodied Living Presence
+
+*Zwoop's inner state and desktop awareness now reach its body, its skin,
+its sense of touch, and the Studio preview — the somatic loop is closed.*
+
+### Added
+- **Somatic soft-body physics** (`sim/body.py`): `SomaticState` translates
+  behavioral context + spatial contact into transient per-step forces —
+  physiological breathing cadence (`breath_phase` integrates at a
+  context-driven rate, never a fixed 1.9 rad/s), felt spring tension,
+  buoyancy scaling, and perch settling. `_p_base`/`_spring_rest_base`
+  remain canonical — scale round-trips stay drift-free and the somatic
+  path consumes zero rng.
+- **Perch contact**: during `REST`, a window/taskbar ledge beneath the
+  body becomes a soft floor — settle weight presses the ring down,
+  bottom spokes shorten, and the lowered ring splays into a squashed-
+  droplet silhouette. No rigid collision; the creature can't trap.
+- **Tactile cursor field**: a per-particle force dimples the skin away
+  from a brushing cursor, or reaches toward it when curious at standoff
+  — localized deformation, never a global jolt. `tactile_strain` EMA and
+  `perched` are exposed via `snapshot()["somatic"]`.
+- **Somatic creature shader** (`render/rasterizer.py`): breathing rate,
+  plasma flow speed, and inner-core dilation now follow
+  `snap["behavior"]` (energy/arousal/engagement); the rim shimmers
+  toward the touched side. Empty context renders the exact V1.3 look.
+- **Tactile click semantics** (`Sim.feed_click`): a left-button edge is
+  a *poke* only inside the tactile contact radius — ambient desktop
+  clicks are the user's own work and no longer startle the creature.
+- **Gesture choreography** (`sim/brain.py`): close pokes produce
+  comfort-dependent hops or recoils; a sustained cursor swirl
+  (~0.8 turns) earns a co-orbital dance and raises arousal/engagement;
+  `poke`/`circle`/`maneuver` habituation now gates all three responses
+  (previously recorded but never read).
+- **Active workspace choreography** (`sim/spatial.py`): the focused
+  window weighs 1.5x in coverage cost and earns a perch preference;
+  `taskbar_ledges()` derives per-monitor bar/dock strips from work
+  areas (auto-hidden bars yield none); `detect_window_sweep()` notices
+  a moved/resized window edge newly covering the body and nudges it
+  into free space (waking a nap) with a 1.5 s cooldown.
+- **Studio live preview parity** (`ui/trail_studio.py`):
+  `generate_demo_snapshot()` now carries `size_scale`, a path-appropriate
+  behavioral context, and a somatic block — Motion Composer links and
+  the somatic shader visibly respond in the preview dock; the preview
+  creature tracks working size/opacity/match-trails live.
+- **Vectorized splat pre-passes** (`trails/geometry.py`): alpha culling,
+  bounding boxes, and rotation trig for polylines and particle marks are
+  computed in batched NumPy passes — the inner loops only touch marks
+  that can actually draw.
+- **Soak coverage** (`tools/soak.py`): scripted cursor now orbits the
+  creature (circle gesture), clicks fire inside and outside the contact
+  radius (pokes vs. ambient), a window drag sweeps the desktop, and the
+  focused window rotates with the layout.
+
+### Fixed
+- Every desktop click no longer latches a false "sudden" event —
+  `STARTLE` requires a real cursor jerk or a genuine poke.
+- `habit("poke")`, `habit("circle")`, and `habit("maneuver")` are no
+  longer dead signals — they modulate poke reactions, circle-play
+  invitations, and spontaneous-performance pacing.
+- The focused window and per-monitor work areas are no longer observed
+  but unread — they drive coverage cost, perch preference, waypoint
+  bias, and maneuver suppression inside the user's active window.
+- Trail Studio preview: Appearance size/opacity sliders and all four
+  Motion Composer context links now visibly affect the docked preview.
+- An open Trail Studio window is registered as an own-window in the
+  spatial observer — Zwoop no longer treats its own editor as an
+  obstacle to avoid or a ledge to perch on.
+
+### Compatibility
+- `behavior.adaptive == False` keeps the V1.2 decision path and emits a
+  neutral somatic state; `spatial.enabled == False` restores spatial-
+  agnostic steering. `somatic=None` in `SoftBody.step()` is the exact
+  V1.3 physics path; empty `snap["behavior"]`/`["somatic"]` renders the
+  exact V1.3 shader. One creature; click-through overlays; geometry-only
+  Win32 observation; stdlib + numpy + ctypes only.
+
 ## [1.3.0] — Living Context (Behavioral Intelligence V2 + Spatial Awareness)
 
 *Zwoop feels more alive because its behavior has context, not merely

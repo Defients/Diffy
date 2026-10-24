@@ -64,6 +64,11 @@ class Rasterizer:
 
         # flowing interior texture clock
         self.t = 0.0
+        # V1.4 somatic phases — integrated at context-driven rates so the
+        # creature breathes/shimmers at a physiological cadence, never a
+        # fixed mechanical one. Defaults reproduce the V1.3 look exactly.
+        self._breath_phase = 0.0
+        self._flow_phase = 0.0
 
     def resize(self, size: int) -> bool:
         """Rebuild viewport-sized buffers at a new square size. Called only
@@ -102,6 +107,24 @@ class Rasterizer:
         ox, oy = window_origin
         rs = self.rs
         self.t += dt
+        # V1.4 somatic shader state: behavioral context sets breathing
+        # cadence, plasma flow speed and core dilation; tactile contact
+        # lights the rim on the touched side. Empty context -> exact
+        # V1.3 constants (2.2 rad/s breath, 1.0 flow, core_lo 2.0).
+        bctx = snap.get("behavior") or {}
+        som = snap.get("somatic") or {}
+        if bctx:
+            energy = float(np.clip(bctx.get("energy", 0.85), 0.0, 1.0))
+            arousal = float(np.clip(bctx.get("arousal", 0.3), 0.0, 1.0))
+            engagement = float(np.clip(bctx.get("engagement", 0.0), 0.0, 1.0))
+            breath_rate = 1.1 + 1.8 * arousal + 0.7 * energy
+            flow_rate = 0.55 + 0.95 * (0.5 * energy + 0.5 * arousal)
+            core_lo = float(np.clip(
+                2.0 - 0.30 * engagement - 0.15 * arousal, 1.2, 2.0))
+        else:
+            breath_rate, flow_rate, core_lo = 2.2, 1.0, 2.0
+        self._breath_phase += dt * breath_rate
+        self._flow_phase += dt * flow_rate
         pos = snap["pos"]
         rad = snap["radius"]
         n = len(pos)
@@ -152,7 +175,8 @@ class Rasterizer:
             depth = np.clip(field * 0.33, 0, 1)
             rgb = self.c_deep[None, None] + \
                 (self.c_mid - self.c_deep)[None, None] * depth[..., None]
-            core_mask = _smoothstep(2.0, 3.4, field)
+            # core dilates with engagement/arousal — an attentive pupil
+            core_mask = _smoothstep(core_lo, 3.4, field)
             rgb += (self.c_core[None, None] - rgb) * core_mask[..., None]
         else:
             rgb = np.broadcast_to(self.c_mid, (*field.shape, 3)).copy()
@@ -173,11 +197,29 @@ class Rasterizer:
             # interior flow: world-anchored plasma so it slides under the skin
             pxt = gx + ox
             pyt = gy + oy
-            flow = (np.sin(pxt * 0.021 + self.t * 1.1) *
-                    np.cos(pyt * 0.017 - self.t * 0.9) +
-                    np.sin((pxt + pyt) * 0.013 + self.t * 0.5)) * 0.5 + 0.5
+            flow = (np.sin(pxt * 0.021 + self._flow_phase * 1.1) *
+                    np.cos(pyt * 0.017 - self._flow_phase * 0.9) +
+                    np.sin((pxt + pyt) * 0.013 + self._flow_phase * 0.5)) * 0.5 + 0.5
             rgb += (flow[..., None] - 0.5) * self.c_spark[None, None] \
                 * 0.28 * inner[..., None]
+
+            # tactile shimmer (V1.4): the skin glows on the side the
+            # cursor is brushing, scaled by the live tactile strain.
+            tact = float(np.clip(som.get("tactile", 0.0), 0.0, 1.0))
+            cpos = som.get("cursor_pos")
+            if tact > 0.02 and cpos is not None:
+                dirx = float(cpos[0]) - snap["center"][0]
+                diry = float(cpos[1]) - snap["center"][1]
+                dn = math.hypot(dirx, diry)
+                if dn > 1.0:
+                    ccx = snap["center"][0] - ox
+                    ccy = snap["center"][1] - oy
+                    lit_t = np.clip(
+                        ((gx - ccx) * (dirx / dn) +
+                         (gy - ccy) * (diry / dn)) / (90.0 * self.scale),
+                        0.0, 1.0)
+                    rgb += (lit_t * tact * 0.65 * inner)[..., None] * \
+                        self.c_spark[None, None]
 
             # top-light: the body reads as a volume, not a flat disc
             top_l = np.clip(
@@ -192,8 +234,8 @@ class Rasterizer:
             hi = heat * inner
             rgb += (self.c_spark[None, None] - rgb) * hi[..., None]
 
-            # gentle breathing pulse
-            rgb *= 1.0 + 0.05 * math.sin(self.t * 2.2)
+            # gentle breathing pulse — rate follows felt state
+            rgb *= 1.0 + 0.05 * math.sin(self._breath_phase)
 
         # ---- debug overlays --------------------------------------------
         if debug:

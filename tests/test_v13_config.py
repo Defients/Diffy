@@ -35,7 +35,7 @@ class TestConfigV13(unittest.TestCase):
 
     def test_version_stamps_current(self):
         cfg = self._cfg({"version": "1.2.0"})
-        self.assertEqual(cfg.get("version"), "1.3.0")
+        self.assertEqual(cfg.get("version"), "1.4.0")
 
     def test_spatial_defaults_materialize(self):
         # a V1.2 file has no spatial block -> defaults appear on load

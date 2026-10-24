@@ -17,7 +17,7 @@ from .trails.schema import default_trails_config, migrate_legacy_config
 log = logging.getLogger("zwoop.config")
 
 DEFAULTS = {
-    "version": "1.3.0",
+    "version": "1.4.1",
     "personality": "playful",          # chill | playful | hyper | shy | custom
     "creature": {
         "size": 1.0,                   # live body scale (0.5–2.0 normal)
@@ -65,6 +65,14 @@ DEFAULTS = {
         "enabled": True,               # V1.3 desktop awareness (geometry only)
         "poll_interval": 0.5,          # s between window observations
         "avoid_windows": True,         # prefer uncovered desktop for roaming
+    },
+    "interaction": {
+        # V1.4.1: tactile/gesture playground — orthogonal to `behavior.
+        # adaptive` (felt-state modulation). Off => pokes, gestures and
+        # near-touch priming produce no response; the skin still dimples
+        # on contact (a physical reflex, not a decision).
+        "enabled": True,
+        "level": "playful",            # passive|gentle|playful|interactive
     },
     "studio": {
         "expert_mode": True,           # False hides Advanced/Manage tabs
@@ -185,6 +193,14 @@ class Config:
         b = self.data.get("behavior", {})
         if isinstance(b, dict) and "adaptive" in b:
             b["adaptive"] = bool(b["adaptive"])
+        it = self.data.setdefault("interaction", {})
+        if not isinstance(it, dict):
+            it = {}
+            self.data["interaction"] = it
+        it["enabled"] = bool(it.get("enabled", True))
+        if it.get("level") not in ("passive", "gentle", "playful",
+                                   "interactive"):
+            it["level"] = "playful"
         st = self.data.setdefault("studio", {})
         if not isinstance(st, dict):
             st = {}

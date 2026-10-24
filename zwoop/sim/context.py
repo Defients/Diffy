@@ -121,6 +121,9 @@ class BehavioralContext:
             "arousal": round(self.arousal, 3),
             "engagement": round(self.engagement, 3),
             "habit_approach": round(self.habit("approach"), 3),
+            "habit_poke": round(self.habit("poke"), 3),
+            "habit_circle": round(self.habit("circle"), 3),
+            "habit_maneuver": round(self.habit("maneuver"), 3),
         }
 
     # ---------------------------------------------------------- update

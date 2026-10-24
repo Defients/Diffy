@@ -569,25 +569,55 @@ class LayerRenderer:
         core_frac = float(np.clip(sharpness * (1.0 - 0.45 * soft_edge), 0.08, 0.88))
         p_exp = float(np.clip(falloff, 0.4, 3.5))
 
-        for i in range(0, n_seg, step):
-            j = min(n_seg, i + step)
-            a_re = float(alphas[i])
-            b_re = float(alphas[j])
-            if a_re < 0.01 and b_re < 0.01:
-                continue
+        # Vectorized pre-pass (V1.4): endpoints, radii, alpha culling and
+        # integer grid bounds for every segment in one batch — the inner
+        # loop then only touches segments that can actually draw.
+        seg_i = np.arange(0, n_seg, step)
+        seg_j = np.minimum(n_seg, seg_i + step)
+        pts = np.asarray(pts)
+        radii = np.asarray(radii)
+        alphas = np.asarray(alphas)
+        a_res = alphas[seg_i]
+        b_res = alphas[seg_j]
+        vis = ~((a_res < 0.01) & (b_res < 0.01))
+        seg_i = seg_i[vis]
+        seg_j = seg_j[vis]
+        a_res = a_res[vis]
+        b_res = b_res[vis]
+        if seg_i.size == 0:
+            return
+        axs = pts[seg_i, 0]
+        ays = pts[seg_i, 1]
+        bxs = pts[seg_j, 0]
+        bys = pts[seg_j, 1]
+        ras = np.maximum(radii[seg_i], rs * 0.65)
+        rbs = np.maximum(radii[seg_j], rs * 0.65)
+        rmaxs = np.maximum(ras, rbs) + rs
+        ix0s = np.maximum(
+            0, ((np.minimum(axs, bxs) - rmaxs - ox) * inv_rs).astype(int))
+        ix1s = np.minimum(
+            w, ((np.maximum(axs, bxs) + rmaxs - ox) * inv_rs).astype(int) + 2)
+        iy0s = np.maximum(
+            0, ((np.minimum(ays, bys) - rmaxs - oy) * inv_rs).astype(int))
+        iy1s = np.minimum(
+            h, ((np.maximum(ays, bys) + rmaxs - oy) * inv_rs).astype(int) + 2)
+        show = (ix1s > ix0s) & (iy1s > iy0s)
 
-            ax, ay = float(pts[i, 0]), float(pts[i, 1])
-            bx, by = float(pts[j, 0]), float(pts[j, 1])
-            ra = max(float(radii[i]), rs * 0.65)
-            rb = max(float(radii[j]), rs * 0.65)
-            rmax = max(ra, rb) + rs
+        for k in np.nonzero(show)[0]:
+            i = int(seg_i[k])
+            j = int(seg_j[k])
+            a_re = float(a_res[k])
+            b_re = float(b_res[k])
+            ax, ay = float(axs[k]), float(ays[k])
+            bx, by = float(bxs[k]), float(bys[k])
+            ra = float(ras[k])
+            rb = float(rbs[k])
+            rmax = float(rmaxs[k])
 
-            ix0 = max(0, int((min(ax, bx) - rmax - ox) * inv_rs))
-            ix1 = min(w, int((max(ax, bx) + rmax - ox) * inv_rs) + 2)
-            iy0 = max(0, int((min(ay, by) - rmax - oy) * inv_rs))
-            iy1 = min(h, int((max(ay, by) + rmax - oy) * inv_rs) + 2)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
+            ix0 = int(ix0s[k])
+            ix1 = int(ix1s[k])
+            iy0 = int(iy0s[k])
+            iy1 = int(iy1s[k])
 
             sgx = gx[iy0:iy1, ix0:ix1]
             sgy = gy[iy0:iy1, ix0:ix1]
@@ -938,40 +968,68 @@ class LayerRenderer:
         h, w = gx.shape
         inv_rs = 1.0 / rs
 
-        for i in range(len(pts)):
-            ai = float(alphas[i])
-            if ai < 0.015:
-                continue
-            px, py = float(pts[i, 0]), float(pts[i, 1])
-            sz = max(float(sizes[i]), rs * 0.75)
-            pad = sz * (2.2 if shape == "streak" else 1.35)
+        # Vectorized pre-pass (V1.4): alpha culling, sizes, bboxes and
+        # rotation trig for every mark in one batch — the inner loop then
+        # only touches marks that can actually draw.
+        pts = np.asarray(pts)
+        sizes = np.asarray(sizes)
+        alphas = np.asarray(alphas)
+        rots = np.asarray(rots)
+        valid = np.nonzero(alphas >= 0.015)[0]
+        if valid.size == 0:
+            return
+        pad_mult = 2.2 if shape == "streak" else 1.35
+        szs = np.maximum(sizes[valid], rs * 0.75)
+        pads = szs * pad_mult
+        pxs = pts[valid, 0]
+        pys = pts[valid, 1]
+        ix0s = np.maximum(0, ((pxs - pads - ox) * inv_rs).astype(int))
+        ix1s = np.minimum(w, ((pxs + pads - ox) * inv_rs).astype(int) + 2)
+        iy0s = np.maximum(0, ((pys - pads - oy) * inv_rs).astype(int))
+        iy1s = np.minimum(h, ((pys + pads - oy) * inv_rs).astype(int) + 2)
+        show = (ix1s > ix0s) & (iy1s > iy0s)
+        rotated = shape in ("star", "diamond", "shard")
+        if rotated:
+            angs = np.radians(rots[valid])
+            cas = np.cos(angs)
+            sas = np.sin(angs)
+        vels = np.asarray(vel) if vel is not None else None
+        streak_axes = None
+        if shape == "streak" and vels is not None:
+            vv = vels[valid]
+            vn = np.hypot(vv[:, 0], vv[:, 1])
+            ang_r = np.radians(rots[valid])
+            ux_a = np.where(vn > 8.0, vv[:, 0] / np.maximum(vn, 1e-6),
+                            np.cos(ang_r))
+            uy_a = np.where(vn > 8.0, vv[:, 1] / np.maximum(vn, 1e-6),
+                            np.sin(ang_r))
+            stretch_a = np.minimum(2.4, 1.0 + vn / 220.0)
+            streak_axes = (ux_a, uy_a, vn, stretch_a)
 
-            ix0 = max(0, int((px - pad - ox) * inv_rs))
-            ix1 = min(w, int((px + pad - ox) * inv_rs) + 2)
-            iy0 = max(0, int((py - pad - oy) * inv_rs))
-            iy1 = min(h, int((py + pad - oy) * inv_rs) + 2)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
+        for k in np.nonzero(show)[0]:
+            i = int(valid[k])
+            ai = float(alphas[i])
+            px, py = float(pxs[k]), float(pys[k])
+            sz = float(szs[k])
+
+            ix0 = int(ix0s[k])
+            ix1 = int(ix1s[k])
+            iy0 = int(iy0s[k])
+            iy1 = int(iy1s[k])
 
             dx = gx[iy0:iy1, ix0:ix1] - px
             dy = gy[iy0:iy1, ix0:ix1] - py
 
-            if shape == "streak" and vel is not None:
-                vx, vy = float(vel[i, 0]), float(vel[i, 1])
-                vnorm = math.hypot(vx, vy)
-                if vnorm > 8.0:
-                    ux, uy = vx / vnorm, vy / vnorm
-                else:
-                    ang = math.radians(float(rots[i]))
-                    ux, uy = math.cos(ang), math.sin(ang)
+            if shape == "streak" and vels is not None:
+                ux, uy = float(streak_axes[0][k]), float(streak_axes[1][k])
+                vnorm = float(streak_axes[2][k])
                 along = dx * ux + dy * uy
                 perp = -dx * uy + dy * ux
-                stretch = min(2.4, 1.0 + vnorm / 220.0)
+                stretch = float(streak_axes[3][k])
                 d_norm = np.hypot(along / (sz * stretch), perp / max(sz * 0.42, 1.2))
                 kern = np.clip(1.0 - d_norm, 0.0, 1.0) ** 1.5
             elif shape == "star":
-                ang = math.radians(float(rots[i]))
-                ca, sa = math.cos(ang), math.sin(ang)
+                ca, sa = float(cas[k]), float(sas[k])
                 rx = np.abs(dx * ca + dy * sa) / sz
                 ry = np.abs(-dx * sa + dy * ca) / sz
                 d_eu = np.hypot(rx, ry)
@@ -982,8 +1040,7 @@ class LayerRenderer:
                 core = np.clip(1.0 - d_eu * 1.4, 0.0, 1.0) ** 2
                 kern = np.maximum(spike, core)
             elif shape in ("diamond", "shard"):
-                ang = math.radians(float(rots[i]))
-                ca, sa = math.cos(ang), math.sin(ang)
+                ca, sa = float(cas[k]), float(sas[k])
                 rx = np.abs(dx * ca + dy * sa) / sz
                 ry = np.abs(-dx * sa + dy * ca) / (sz * (0.55 if shape == "shard" else 0.85))
                 kern = np.clip(1.0 - (rx + ry), 0.0, 1.0) ** 1.3

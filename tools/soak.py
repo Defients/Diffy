@@ -62,22 +62,45 @@ t_wall0 = time.perf_counter()
 last_snap_t = 0.0
 
 for i in range(steps):
-    # scripted cursor: wanders, jabs, and rests on a ~37s cycle
+    # scripted cursor: wanders, jabs, circles the creature, and rests on
+    # a ~37s cycle (V1.4: circle phases exercise gesture choreography)
     tc = i * DT
-    if (tc % 37.0) < 28.0:
+    cyc = tc % 37.0
+    if cyc < 20.0:
         cur = (1280 + 600 * np.sin(tc * 0.9) + 150 * np.sin(tc * 3.7),
                720 + 350 * np.cos(tc * 1.3))
+    elif cyc < 26.0:
+        # close orbit around the creature -> circle gesture + poke range
+        cc = sim.body.center
+        a = (cyc - 20.0) * 3.0
+        cur = (cc[0] + 105 * np.cos(a), cc[1] + 105 * np.sin(a))
+    elif cyc < 28.0:
+        cur = (1280 + 600 * np.sin(tc * 0.9), 720 + 350 * np.cos(tc * 1.3))
     else:
         cur = None
     sim.feed_cursor(cur)
-    sim.set_user_idle(max(0.0, (tc % 37.0) - 28.0) + (60.0 if tc % 97 < 5 else 0.0))
+    sim.set_user_idle(max(0.0, cyc - 28.0) + (60.0 if tc % 97 < 5 else 0.0))
 
-    # spatial observation at the app's 0.5s cadence
+    # V1.4: periodic click edges — clicks during the close orbit are
+    # genuine pokes; clicks during the wander phase are ambient desktop
+    # work and must not startle it
+    sim.feed_click((tc % 6.5) < DT)
+
+    # spatial observation at the app's 0.5s cadence; V1.4: a slow window
+    # drag marches a rect across the desktop each ~75s so the sweep
+    # detector fires, plus focused-window weighting rotates with layout
     if i % int(0.5 * HZ) == 0:
-        layout = LAYOUTS[int(tc / 60.0) % len(LAYOUTS)]
+        layout = list(LAYOUTS[int(tc / 60.0) % len(LAYOUTS)])
+        drag_phase = (tc % 75.0) / 75.0
+        if drag_phase < 0.4 and layout:
+            wx = -300 + 3000 * (drag_phase / 0.4)
+            layout = [Rect(wx, 500, wx + 500, 900)] + layout
         sim.spatial.update(SpatialSnapshot(
-            t=time.perf_counter(), windows=layout,
-            taskbar=Rect(0, 1408, 2560, 1440)))
+            t=time.perf_counter(), windows=tuple(layout),
+            work_areas=(Rect(0, 0, 2560, 1408),
+                        Rect(2560, 180, 4480, 1260)),
+            taskbar=Rect(0, 1408, 2560, 1440),
+            focused=layout[0] if layout else None))
         last_snap_t = tc
 
     try:

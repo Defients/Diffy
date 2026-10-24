@@ -14,6 +14,7 @@ import numpy as np
 
 from .body import SoftBody, BodyParams
 from .brain import Brain, Params, Percept, State
+from .events import ContactSensor, PRI_TOUCH
 from .region import Region
 from .perception import CursorTracker
 from .spatial import SpatialModel
@@ -42,9 +43,11 @@ class Sim:
         self.spatial = SpatialModel(enabled=False)
         self.brain.spatial = self.spatial
         self.tracker = CursorTracker()
+        self.contact = ContactSensor()   # silhouette-aware touch bands
         self.cursor_ok = True
         self.last_percept = Percept()
         self.last_out = None            # most recent brain Output
+        self._click_prev = False        # left-button edge tracking
         self.t = 0.0
 
     def feed_cursor(self, pos):
@@ -52,14 +55,56 @@ class Sim:
         frag = self.tracker.update(self.t, pos) if pos is not None else None
         c = self.body.center
         if frag is None:
-            self.last_percept = Percept(user_idle_s=self.last_percept.user_idle_s)
+            self.contact.update(self.body, None)
+            self.last_percept = Percept(
+                user_idle_s=self.last_percept.user_idle_s)
             return
         d = float(np.linalg.norm(frag["pos"] - c))
+        level, entered = self.contact.update(
+            self.body, frag["pos"], ring_radius=self.body.p.ring_radius)
         self.last_percept = Percept(
             cursor_pos=frag["pos"], cursor_vel=frag["vel"],
             cursor_speed=frag["speed"], dist_cursor=d,
             cursor_sudden=frag["sudden"],
-            user_idle_s=self.last_percept.user_idle_s)
+            user_idle_s=self.last_percept.user_idle_s,
+            contact=level, contact_pos=(
+                None if self.contact.nearest is None else
+                np.array(self.contact.nearest[1:], dtype=np.float64)))
+        # Rising-edge contact events — posted to the brain's bus so a
+        # cursor arriving at the skin can prime anticipation even when
+        # no decision tick lands on this step.
+        if entered in (ContactSensor.NEAR, ContactSensor.TOUCH):
+            self.brain.events.post(
+                "near_touch", self.t, pos=frag["pos"],
+                local=self.contact.nearest, source="cursor",
+                priority=PRI_TOUCH, ttl=0.5)
+
+    def feed_click(self, down: bool) -> bool:
+        """Left-button edge routed through the sim so click semantics
+        stay platform-free: a click is only a *poke* when the cursor is
+        genuinely on the creature's skin (ContactSensor TOUCH band —
+        silhouette-aware, hysteresis-stable). Ambient clicks elsewhere
+        on the desktop are user activity, not stimulus.
+
+        V1.4.1: qualifying clicks post a latched `poke` event on the
+        brain's event bus — delivery no longer depends on which sim
+        step relative to the 120 ms decision cadence it arrives on.
+        `last_percept.user_clicked` is kept as a one-step compatibility
+        flag (tests/debug); behavior consumes the event, not the flag.
+        """
+        down = bool(down)
+        poke = False
+        if down and not self._click_prev:
+            if self.contact.touching and \
+                    self.last_percept.cursor_pos is not None:
+                self.brain.events.post(
+                    "poke", self.t, pos=self.last_percept.cursor_pos,
+                    local=self.contact.nearest, source="cursor",
+                    priority=PRI_TOUCH, ttl=0.8)
+                self.last_percept.user_clicked = True
+                poke = True
+        self._click_prev = down
+        return poke
 
     def set_user_idle(self, seconds: float):
         self.last_percept.user_idle_s = seconds
@@ -76,9 +121,13 @@ class Sim:
     def step(self, dt):
         out = self.brain.update(dt, self.body, self.last_percept)
         self.body.step(dt, drive=out.drive, region=self.region,
-                       extra_damping=out.extra_damping, brace=out.brace)
+                       extra_damping=out.extra_damping, brace=out.brace,
+                       somatic=getattr(out, "somatic", None))
         self.t += dt
         self.last_out = out
+        # one-step compatibility flag: consumed every step (V1.4.1 —
+        # behavior reads the latched event, never this flag)
+        self.last_percept.user_clicked = False
         return out
 
     def snapshot(self):
@@ -104,6 +153,20 @@ class Sim:
             # V1.3: continuous behavioral context for trails reactivity and
             # diagnostics — {} when the adaptive layer is disabled.
             "behavior": self.brain.ctx.as_dict(),
+            # V1.4: somatic embodiment — breathing cadence, perch and
+            # tactile contact state for the creature shader.
+            "somatic": {
+                "breath_rate": getattr(
+                    getattr(self.last_out, "somatic", None),
+                    "breath_rate", 1.9),
+                "tactile": float(self.body.tactile_strain),
+                "perched": bool(self.body.perched),
+                "cursor_pos": None
+                if getattr(self.last_out, "somatic", None) is None
+                or self.last_out.somatic.cursor_pos is None
+                else np.asarray(self.last_out.somatic.cursor_pos,
+                                dtype=np.float32),
+            },
             # V1.3: desktop spatial awareness — window coverage at the
             # creature's center + observed topology for diagnostics/M7+.
             "spatial": {

@@ -27,6 +27,11 @@ import numpy as np
 from .region import Rect, Region
 
 
+def _rects_overlap(a: Rect, b: Rect) -> bool:
+    return a.left < b.right and b.left < a.right and \
+        a.top < b.bottom and b.top < a.bottom
+
+
 @dataclass(frozen=True)
 class SpatialSnapshot:
     """Immutable observed desktop state (one observation tick)."""
@@ -48,8 +53,15 @@ class SpatialModel:
     taskbar: object = None
     focused: object = None
     obs_t: float = -1e9
+    # V1.4: previous observation — lets the brain notice when a window
+    # edge itself moved/resized over the creature (desktop pushes back).
+    _prev_windows: tuple = field(default_factory=tuple)
+    _prev_obs_t: float = -1e9
+    _last_sweep_t: float = -1e9
 
     def update(self, snap: SpatialSnapshot) -> None:
+        self._prev_windows = self.windows
+        self._prev_obs_t = self.obs_t
         self.windows = tuple(snap.windows or ())
         self.work_areas = tuple(snap.work_areas or ())
         self.taskbar = snap.taskbar
@@ -62,6 +74,9 @@ class SpatialModel:
         self.taskbar = None
         self.focused = None
         self.obs_t = -1e9
+        self._prev_windows = ()
+        self._prev_obs_t = -1e9
+        self._last_sweep_t = -1e9
 
     def is_stale(self, t: float | None = None) -> bool:
         """Stale if disabled or the last observation is older than
@@ -84,13 +99,26 @@ class SpatialModel:
         return False
 
     def coverage_around(self, x: float, y: float, radius: float) -> float:
-        """Fraction of a 5-point stencil (center + N/S/E/W at radius) that
-        is window-covered — a cheap local occlusion estimate."""
+        """Weighted local occlusion cost of a 5-point stencil (center +
+        N/S/E/W at radius). V1.4: points inside the user's *focused*
+        window count 1.5x — the active workspace gets extra respect."""
         if not self.windows:
             return 0.0
         pts = ((x, y), (x - radius, y), (x + radius, y),
                (x, y - radius), (x, y + radius))
-        return sum(1.0 for px, py in pts if self.covered(px, py)) / 5.0
+        total = 0.0
+        f = self.focused
+        for px, py in pts:
+            hit = False
+            for w in self.windows:
+                if w.left <= px <= w.right and w.top <= py <= w.bottom:
+                    hit = True
+                    break
+            if hit:
+                in_focus = f is not None and \
+                    f.left <= px <= f.right and f.top <= py <= f.bottom
+                total += 1.5 if in_focus else 1.0
+        return total / 5.0
 
     def nearest_free(self, x: float, y: float, radius: float = 40.0) -> tuple:
         """If (x,y) is covered, push it out along the cheapest direction to
@@ -158,27 +186,107 @@ class SpatialModel:
             return None
         return {"side": best[0], "point": best[1], "rect": best[3]}
 
+    def taskbar_ledges(self, region: Region | None = None) -> list:
+        """Taskbar/dock strips on every monitor (V1.4).
+
+        Each monitor's work area is inset wherever a bar reserves an edge
+        (>= 16 px strips count — auto-hidden bars leave no ledge). The
+        primary `taskbar` rect is included as a fallback when the work-
+        area derivation yields nothing overlapping it."""
+        ledges: list[Rect] = []
+        if region is not None and self.work_areas:
+            for mon, work in zip(region.rects, self.work_areas):
+                if work is None:
+                    continue
+                if mon.bottom - work.bottom >= 16:
+                    ledges.append(Rect(work.left, work.bottom,
+                                       work.right, mon.bottom))
+                if work.top - mon.top >= 16:
+                    ledges.append(Rect(mon.left, mon.top,
+                                       mon.right, work.top))
+                if work.left - mon.left >= 16:
+                    ledges.append(Rect(mon.left, work.top,
+                                       work.left, work.bottom))
+                if mon.right - work.right >= 16:
+                    ledges.append(Rect(work.right, work.top,
+                                       mon.right, work.bottom))
+        tb = self.taskbar
+        if tb is not None and not any(
+                _rects_overlap(l, tb) for l in ledges):
+            ledges.append(tb)
+        return ledges
+
     def perch_point(self, x: float, y: float, max_dist: float = 600.0,
-                    hover: float = 34.0) -> np.ndarray | None:
-        """A rest anchor: above the TOP edge of the nearest suitable window
-        (or the taskbar's top edge). Windows at least ~90px wide qualify;
-        the chosen spot is lifted `hover` px above the edge."""
+                    hover: float = 34.0,
+                    region: Region | None = None) -> np.ndarray | None:
+        """A rest anchor: above the TOP edge of the nearest suitable
+        window, taskbar, or dock ledge. Windows at least ~90px wide
+        qualify; the focused window's titlebar earns a small preference
+        (a companionable perch on the user's active workspace)."""
         best = None
+        f = self.focused
         for w in self.windows:
             if w.right - w.left < 90:
                 continue
             cx = min(max(x, w.left + 40), w.right - 40)
             pt = (cx, w.top - hover)
             d = math.hypot(pt[0] - x, pt[1] - y)
+            if f is not None and (w is f or w == f):
+                d *= 0.82
             if d <= max_dist and (best is None or d < best[2]):
                 best = (pt[0], pt[1], d)
-        if best is None and self.taskbar is not None:
-            tb = self.taskbar
+        for tb in self.taskbar_ledges(region):
             cx = min(max(x, tb.left), tb.right)
-            pt = (cx, tb.top - hover)
+            cy = min(max(y, tb.top), tb.bottom)
+            # perch on the ledge face that looks at the desktop — for a
+            # bottom taskbar that's above the strip, for a top dock it's
+            # below it, for a side dock it's beside it
+            dx_out = min(x - tb.left, tb.right - x)
+            dy_out = min(y - tb.top, tb.bottom - y)
+            if dx_out < dy_out:
+                pt = (tb.left - hover if x < (tb.left + tb.right) * 0.5
+                      else tb.right + hover, cy)
+            else:
+                pt = (cx, tb.top - hover if y < (tb.top + tb.bottom) * 0.5
+                      else tb.bottom + hover)
             d = math.hypot(pt[0] - x, pt[1] - y)
-            if d <= max_dist:
+            if d <= max_dist and (best is None or d < best[2]):
                 best = (pt[0], pt[1], d)
         if best is None:
             return None
         return np.array([best[0], best[1]], dtype=float)
+
+    def detect_window_sweep(self, x: float, y: float,
+                            radius: float = 48.0,
+                            cooldown: float = 1.5) -> tuple | None:
+        """Detect a window edge that moved/resized to newly cover (x,y)
+        since the previous observation — the desktop itself pushing onto
+        the creature. Returns a push-out vector (dx, dy) toward free
+        space, or None. Latched: one nudge per sweep + cooldown."""
+        if not self._prev_windows or not self.windows:
+            return None
+        if self.obs_t - self._last_sweep_t < cooldown:
+            return None
+        if self.obs_t - self._prev_obs_t > 1.5:
+            return None
+        for w in self._prev_windows:
+            if w.left <= x <= w.right and w.top <= y <= w.bottom:
+                return None          # already covered last observation
+        hit = None
+        for w in self.windows:
+            if w.left <= x <= w.right and w.top <= y <= w.bottom:
+                hit = w
+                break
+        if hit is None:
+            return None
+        for w in self._prev_windows:
+            if abs(w.left - hit.left) < 1 and abs(w.top - hit.top) < 1 and \
+                    abs(w.right - hit.right) < 1 and \
+                    abs(w.bottom - hit.bottom) < 1:
+                return None          # same stationary rect — not a sweep
+        fx, fy = self.nearest_free(x, y, radius=radius)
+        dx, dy = fx - x, fy - y
+        if dx * dx + dy * dy < 1.0:
+            return None
+        self._last_sweep_t = self.obs_t
+        return (dx, dy)

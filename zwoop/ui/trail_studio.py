@@ -117,12 +117,43 @@ PRESET_PALETTES = {
 }
 
 
+def _demo_behavior(path_name: str, t: float) -> dict[str, float]:
+    """Path-appropriate continuous behavioral context (V1.4).
+
+    Gives the Studio preview a believable inner state so Motion Composer
+    links (arousal->glow, energy->dim, engagement->swell, habituation->
+    fade) and the somatic shader visibly respond — dynamic paths sweep
+    their context so every slider has an unmistakable effect."""
+    if path_name == "rest_hover":
+        return {"energy": 0.22, "comfort": 0.85, "arousal": 0.15,
+                "engagement": 0.05, "habit_approach": 0.35}
+    if path_name == "erratic_startle":
+        return {"energy": 0.75, "comfort": 0.20, "arousal": 0.92,
+                "engagement": 0.35, "habit_approach": 0.90}
+    if path_name == "circular_orbit":
+        return {"energy": 0.80, "comfort": 0.82, "arousal": 0.78,
+                "engagement": 0.90, "habit_approach": 0.55}
+    if path_name == "gentle_drift":
+        return {"energy": 0.65, "comfort": 0.70, "arousal": 0.35,
+                "engagement": 0.30, "habit_approach": 0.80}
+    # performative paths: context breathes on slow phases so every
+    # context-linked slider visibly sweeps during the preview loop
+    e = 0.35 + 0.60 * (0.5 + 0.5 * math.sin(t * 1.4))
+    a = 0.40 + 0.50 * (0.5 + 0.5 * math.sin(t * 1.1 + 0.7))
+    g = 0.30 + 0.60 * (0.5 + 0.5 * math.sin(t * 0.9 + 1.9))
+    return {"energy": e, "comfort": 0.60 + 0.20 * math.sin(t * 0.6),
+            "arousal": a, "engagement": g,
+            "habit_approach": 0.50 + 0.40 * math.sin(t * 0.5)}
+
+
 def generate_demo_snapshot(
     path_name: str,
     t: float,
     w: int = 360,
     h: int = 260,
     body_radius: float = 18.0,
+    size_scale: float = 1.0,
+    behavior_ctx: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Generate a deterministic synthetic simulation snapshot for previewing."""
     cx0, cy0 = w * 0.5, h * 0.5
@@ -177,6 +208,8 @@ def generate_demo_snapshot(
     vy = (y1 - y0) / dt
     # Scale apparent speed to match desktop world-space speeds (0..850 px/s)
     speed = math.hypot(vx, vy) * 2.1
+    bctx = behavior_ctx if behavior_ctx is not None else \
+        _demo_behavior(path_name, t)
 
     n_outer = 12
     pos = np.zeros((n_outer + 1, 2), dtype=np.float32)
@@ -210,6 +243,17 @@ def generate_demo_snapshot(
         "waypoint": None,
         "edge_hit": None,
         "t": float(t),
+        # V1.4: preview parity — live size + inner state so Motion
+        # Composer links and the somatic shader respond in the dock.
+        "size_scale": float(size_scale),
+        "behavior": dict(bctx),
+        "somatic": {
+            "breath_rate": 1.1 + 1.8 * float(bctx.get("arousal", 0.3)) +
+            0.7 * float(bctx.get("energy", 0.85)),
+            "tactile": 0.0,
+            "perched": state == "REST",
+            "cursor_pos": None,
+        },
     }
 
 
@@ -348,7 +392,9 @@ class TrailStudio:
         # Dedicated preview engine & creature rasterizer
         self.preview_engine = TrailEngine(copy.deepcopy(self.working_cfg), self.store, seed=77)
         self.preview_engine.load_preset(copy.deepcopy(self.working_preset), clear_existing=True)
-        self.preview_creature = Rasterizer(160, theme=self.theme_name, effects=2, trail=False, res_scale=2)
+        self.preview_creature = Rasterizer(
+            240, theme=self.theme_name, effects=2, trail=False,
+            res_scale=2)
 
         self.preview_path: str = "figure_eight"
         self.preview_speed: float = 1.0
@@ -451,12 +497,24 @@ class TrailStudio:
         self._sync_all_widgets()
         return copy.deepcopy(self.working_preset)
 
+    def _preview_body_radius(self) -> float:
+        """Preview-canvas body radius from working_body['size'].
+
+        Soft-clamped so the largest UI size still reads cleanly inside
+        the preview dock (200% maps to ~162% display)."""
+        size = float(np.clip(self.working_body.get("size", 1.0), 0.5, 2.0))
+        pv = size if size <= 1.5 else 1.5 + (size - 1.5) * 0.25
+        return 17.0 * pv
+
     def _warm_preview_engine(self, steps: int = 32, w: int = 340, h: int = 230) -> None:
         """Pre-step preview engine so a rich trail is immediately visible."""
         dt = 1.0 / 30.0
+        br = self._preview_body_radius()
+        ss = float(np.clip(self.working_body.get("size", 1.0), 0.5, 2.0))
         for _ in range(steps):
             self.preview_t += dt * self.preview_speed
-            snap = generate_demo_snapshot(self.preview_path, self.preview_t, w=w, h=h, body_radius=17.0)
+            snap = generate_demo_snapshot(self.preview_path, self.preview_t, w=w, h=h,
+                                          body_radius=br, size_scale=ss)
             self.preview_engine.step(dt * self.preview_speed, snap)
 
     def _restore_snapshot(self, snap: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
@@ -953,9 +1011,20 @@ class TrailStudio:
 
     def step_preview_frame(self, dt: float = 1 / 30, w: int = 340, h: int = 230) -> np.ndarray:
         """Advance the studio's live preview simulation and return (H, W, 3) RGB uint8."""
+        # V1.4 parity: the preview creature & engine track the live
+        # working appearance — size, opacity, match_trails — so every
+        # Appearance and Motion Composer edit is visible in the dock.
+        size = float(np.clip(self.working_body.get("size", 1.0), 0.5, 2.0))
+        self.preview_engine.match_body = bool(
+            self.working_body.get("match_trails", True))
+        self.preview_creature.opacity = float(
+            self.working_body.get("opacity", 0.92))
+        br = self._preview_body_radius()
         if not self.preview_paused:
             self.preview_t += dt * self.preview_speed
-        snap = generate_demo_snapshot(self.preview_path, self.preview_t, w=w, h=h, body_radius=17.0)
+        snap = generate_demo_snapshot(self.preview_path, self.preview_t,
+                                      w=w, h=h, body_radius=br,
+                                      size_scale=size)
         if not self.preview_paused:
             self.preview_engine.step(dt * self.preview_speed, snap)
         return render_preview_rgba(

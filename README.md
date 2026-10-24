@@ -1,11 +1,34 @@
 # ZWOOP — The Living Desktop Creature
 
-One creature. Infinite motion. **Now at any size.**
+One creature. Infinite motion. **Now you can feel it.**
 
 Zwoop is a single autonomous soft-bodied organism that lives on your
 Windows 10/11 desktop. It wanders, gets curious about your cursor, shies
 away from sudden movement, rests when you idle, and throws itself into
 spontaneous aerial maneuvers: darts, arcs, swoops, figure-eights, dives.
+
+**New in v1.4 — Embodied Living Presence:**
+- **Somatic body** — breathing, spring tension and buoyancy follow how
+  Zwoop actually *feels* (energy, comfort, arousal, engagement). At rest
+  it settles onto window and taskbar ledges in a soft squashed-droplet
+  pose instead of hovering round.
+- **Touch** — brush the skin and the nearest particles dimple; linger at
+  a curious standoff and the body reaches toward the cursor. Clicks only
+  poke when they land close — ambient desktop clicks never startle it.
+- **Gesture play** — swirl the cursor around Zwoop to invite an orbital
+  dance. Pokes, circles, and shows all habituate naturally.
+- **Workspace respect** — the focused window gets extra avoidance weight
+  and preferred perch edges; a window dragged over Zwoop nudges it into
+  open space; the creature never treats its own Trail Studio as an
+  obstacle.
+- **Somatic shader** — the skin breathes at a felt cadence, the inner
+  core dilates with engagement, and the rim shimmers on the touched side.
+- **Studio parity + velocity** — the preview dock finally shows live body
+  size, opacity, and every Motion Composer context link; trail splatting
+  runs batched NumPy pre-passes.
+
+*(v1.3 added Living Context — continuous energy/comfort/arousal/
+engagement + habituation, and read-only spatial desktop awareness.)*
 
 **New in v1.2 — Live Body Size + Render Velocity:**
 - **Live body scaling 50–200%** (expert 35–300%): geometry rebuilds from a

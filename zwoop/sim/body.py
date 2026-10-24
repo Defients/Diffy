@@ -21,6 +21,33 @@ from .region import Region
 
 
 @dataclass
+class SomaticState:
+    """How the creature's inner state physically expresses through the
+    soft body (V1.4 Embodied Living Presence).
+
+    Every effect is a *transient per-step* force or rest-length factor —
+    the canonical `_p_base` / `_spring_rest_base` are never touched, so
+    `set_scale()` round-trips stay perfectly drift-free and the somatic
+    path consumes zero rng.
+
+    breath_rate    rad/s radial breathing cadence (rest ~1.1, excited ~3.6)
+    breath_amp     multiplier on breathing depth + idle wobble
+    tension        -0.25 (settled/relaxed) .. +0.35 (alert/tense) spring bias
+    buoyancy_scale 0.20 settles onto a perch; >1 floats more eagerly
+    perch_y        world-Y of the ledge surface under the body when resting
+    cursor_pos     world-space cursor position (None = no touch field)
+    cursor_brush   -1.0 (indent/repel the skin) .. +1.0 (curious reach)
+    """
+    breath_rate: float = 1.9
+    breath_amp: float = 1.0
+    tension: float = 0.0
+    buoyancy_scale: float = 1.0
+    perch_y: float | None = None
+    cursor_pos: object = None          # np.ndarray | None
+    cursor_brush: float = 0.0
+
+
+@dataclass
 class BodyParams:
     n_outer: int = 12            # ring particles (total = n_outer + 1)
     core_mass: float = 2.4
@@ -95,6 +122,10 @@ class SoftBody:
         self.noise_t = 0.0
         self.edge_hit = None       # set after step: "left"|"right"|"top"|"bottom"
         self._spawn_center = np.array(center, dtype=np.float64)
+        # --- somatic state (V1.4): all transient, never baked into pos --
+        self.breath_phase = 0.0    # continuous phase (rate may vary)
+        self.tactile_strain = 0.0  # EMA [0,1] of local cursor touch force
+        self.perched = False       # resting on a ledge this step
 
         # --- live body scale ------------------------------------------
         self.size_scale = 1.0        # currently applied scale
@@ -182,15 +213,20 @@ class SoftBody:
     # ---- stepping -----------------------------------------------------
     def step(self, dt: float, drive: np.ndarray | None = None,
              region: Region | None = None, edge_margin=90.0,
-             edge_strength=2600.0, extra_damping=0.0, brace=0.0):
+             edge_strength=2600.0, extra_damping=0.0, brace=0.0,
+             somatic: SomaticState | None = None):
         """Advance one fixed step.
 
         drive: (2,) px/s^2 acceleration applied by the brain to the body
         brace: 0..1 — wind-up compression (springs stiffen, rest shrinks)
+        somatic: optional felt-state modulation (breathing, tension,
+                 perch settling, cursor touch) — transient forces only.
         """
         p = self.p
         self.force.fill(0.0)
         self.noise_t += dt
+        self.breath_phase += dt * (
+            float(somatic.breath_rate) if somatic is not None else 1.9)
 
         # --- in-flight resize transition -------------------------------
         if self._scale_t < 1.0:
@@ -206,6 +242,24 @@ class SoftBody:
         rest = self.springs[:, 2] * (1.0 - 0.22 * brace)
         k = self.springs[:, 3] * (1.0 + 0.6 * brace)
         c = self.springs[:, 4]
+
+        # --- somatic modulation (V1.4): breathing & felt tension are
+        # transient rest/stiffness factors — canonical baselines are
+        # never mutated, so set_scale() round-trips stay exact.
+        if somatic is not None:
+            tension = float(np.clip(somatic.tension, -0.4, 0.5))
+            breath = 1.0 + 0.035 * float(somatic.breath_amp) * \
+                math.sin(self.breath_phase)
+            rest = rest * np.where(si == 0, breath, 1.0)
+            k = k * (1.0 + 0.35 * tension)
+            # perch settle: bottom radial spokes shorten so the ring
+            # squats softly onto the ledge instead of hovering round
+            if somatic.perch_y is not None:
+                dy_j = self.pos[sj, 1] - self.pos[0, 1]
+                low_spoke = (si == 0) & (dy_j > 0.25 * p.ring_radius)
+                deep_spoke = (si == 0) & (dy_j > 0.55 * p.ring_radius)
+                rest = np.where(low_spoke, rest * 0.88, rest)
+                rest = np.where(deep_spoke, rest * 0.82 / 0.88, rest)
 
         dvec = self.pos[sj] - self.pos[si]
         dist = np.linalg.norm(dvec, axis=1)
@@ -226,12 +280,63 @@ class SoftBody:
         self.force[1:] += cf * self.mass[1:, None]
 
         # --- buoyancy + idle wobble (keeps it alive at rest) -----------
-        self.force[:, 1] -= p.buoyancy * self.mass
-        wob = p.wobble * (1.0 + 0.6 * brace)
+        buoy_scale = float(somatic.buoyancy_scale) \
+            if somatic is not None else 1.0
+        self.force[:, 1] -= p.buoyancy * buoy_scale * self.mass
+        wob_amp = float(np.clip(somatic.breath_amp, 0.4, 1.6)) \
+            if somatic is not None else 1.0
+        wob = p.wobble * (1.0 + 0.6 * brace) * wob_amp
         s = np.sin(self.noise_t * 1.9 + self.phase)
         t = np.cos(self.noise_t * 1.3 + self.phase * 1.7)
         self.force[:, 0] += wob * s * self.mass
         self.force[:, 1] += wob * t * self.mass
+
+        # --- somatic contact (V1.4): perch ledge support + cursor touch
+        self.perched = False
+        tact = 0.0
+        if somatic is not None:
+            if somatic.perch_y is not None:
+                py = float(somatic.perch_y)
+                # ledge sits below the body -> settle: a mild settle-weight
+                # presses the ring down onto the ledge, the soft floor
+                # pushes penetrators back up, and the lowered ring splays
+                # laterally (squashed-droplet silhouette).
+                if 0.0 < py - self.center[1] < p.ring_radius * 2.0:
+                    self.perched = True
+                    # weight: overcome the remaining buoyancy so the body
+                    # genuinely rests ON the surface instead of hovering
+                    self.force[:, 1] += p.buoyancy * 2.8 * self.mass
+                    floor_y = py - 4.0
+                    pen = self.pos[1:, 1] - floor_y
+                    sinking = pen > 0.0
+                    if np.any(sinking):
+                        self.force[1:, 1] -= np.where(
+                            sinking, pen * 480.0, 0.0) * self.mass[1:]
+                    low = self.pos[1:, 1] > self.pos[0, 1] + \
+                        0.10 * p.ring_radius
+                    if np.any(low):
+                        lat = np.sign(self.pos[1:, 0] - self.pos[0, 0])
+                        self.force[1:, 0] += np.where(
+                            low, lat * 420.0, 0.0) * self.mass[1:]
+            cp = somatic.cursor_pos
+            brush = float(np.clip(somatic.cursor_brush, -1.0, 1.0))
+            if cp is not None and abs(brush) > 1e-3:
+                cp = np.asarray(cp, dtype=np.float64)
+                rel = self.pos[1:] - cp[None, :]
+                di = np.linalg.norm(rel, axis=1)
+                tactile_r = p.ring_radius * 2.4
+                near = di < tactile_r
+                if np.any(near):
+                    wgt = (1.0 - di[near] / tactile_r) ** 2
+                    dirv = rel[near] / np.maximum(di[near], 1e-6)[:, None]
+                    # brush < 0: particles dimple away from the touch;
+                    # brush > 0: the facing ring reaches toward the cursor.
+                    f_mag = -brush * 1100.0 * wgt
+                    self.force[1:][near] += \
+                        dirv * (f_mag * self.mass[1:][near])[:, None]
+                    tact = float(np.max(wgt)) * abs(brush)
+        self.tactile_strain += (tact - self.tactile_strain) * \
+            min(1.0, dt * 6.0)
 
         # --- behavioral drive ------------------------------------------
         if drive is not None:

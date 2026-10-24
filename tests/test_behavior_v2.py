@@ -259,5 +259,113 @@ class TestBrainIntegration(unittest.TestCase):
         self.assertEqual(logs[0], logs[1])
 
 
+class TestTactileGestures(unittest.TestCase):
+    """V1.4: proximity-gated pokes, circle-play, and habit wiring."""
+
+    def test_ambient_click_is_not_a_poke(self):
+        """Clicks far from the creature (the user's own work) must not
+        set user_clicked or cursor_sudden — the V1.3 global-jab bug."""
+        sim = Sim(DESKTOP, Params(adaptive=True), seed=7)
+        c = sim.body.center
+        far = (float(c[0]) + 300.0, float(c[1]))   # 300 px >> contact_r
+        sim.feed_cursor(far)
+        self.assertGreater(sim.last_percept.dist_cursor,
+                           max(95.0, sim.body.p.ring_radius * 2.2))
+        self.assertFalse(sim.feed_click(True))
+        self.assertFalse(sim.last_percept.user_clicked)
+        self.assertFalse(sim.last_percept.cursor_sudden)
+        sim.feed_click(False)
+        # a fresh edge at the same distance is still not a poke
+        self.assertFalse(sim.feed_click(True))
+        self.assertFalse(sim.last_percept.user_clicked)
+
+    def test_close_click_is_a_poke_once(self):
+        sim = Sim(DESKTOP, Params(adaptive=True), seed=7)
+        c = sim.body.center
+        near = (float(c[0]) + 50.0, float(c[1]))   # inside contact_r
+        sim.feed_cursor(near)
+        self.assertTrue(sim.feed_click(True))
+        self.assertTrue(sim.last_percept.user_clicked)
+        # consumed by the first sim step — not re-fired on every step
+        sim.step(DT)
+        self.assertFalse(sim.last_percept.user_clicked)
+        # button held down: no second edge
+        sim.feed_cursor(near)
+        self.assertFalse(sim.feed_click(True))
+        sim.feed_click(False)
+        sim.feed_cursor(near)
+        self.assertTrue(sim.feed_click(True))      # fresh edge = fresh poke
+
+    def test_poke_habituates(self):
+        """Repeated direct pokes drain the novelty: habit('poke') drops."""
+        sim = Sim(DESKTOP, Params(adaptive=True), seed=7)
+        c = sim.body.center
+        near = (float(c[0]) + 50.0, float(c[1]))
+        for _ in range(8):
+            sim.feed_cursor(near)
+            sim.feed_click(True)
+            sim.step(DT)
+            sim.feed_click(False)
+            for _ in range(6):
+                sim.step(DT)
+        h = sim.brain.ctx.habit("poke")
+        self.assertLess(h, 0.6)
+        self.assertGreaterEqual(h, sim.brain.ctx.HABIT_FLOOR)
+        self.assertGreater(sim.brain.ctx.habit_exp.get("poke", 0.0), 1.0)
+
+    def test_circle_swirl_boosts_and_habituates(self):
+        """Sustained cursor circling raises arousal/engagement and
+        records 'circle' exposure that habituates over repeats."""
+        sim = Sim(DESKTOP, Params(adaptive=True, curiosity=0.0), seed=9)
+        c = sim.body.center
+        r = 120.0
+        a0 = sim.brain.ctx.arousal
+        e0 = sim.brain.ctx.engagement
+        # ~1.2 turns of smooth circling at ~2.4 rad/s
+        steps = int((1.25 * 2 * math.pi) / (2.4 * DT))
+        for i in range(steps):
+            ang = i * 2.4 * DT
+            sim.feed_cursor((float(c[0]) + r * math.cos(ang),
+                             float(c[1]) + r * math.sin(ang)))
+            sim.step(DT)
+        self.assertGreater(sim.brain.ctx.habit_exp.get("circle", 0.0), 0.0)
+        self.assertGreater(sim.brain.ctx.arousal, a0)
+        self.assertGreater(sim.brain.ctx.engagement, e0)
+
+    def test_maneuver_event_paces_spontaneous_perform(self):
+        """habit('maneuver') multiplies ctx_boost — habituated performers
+        are less eager (and identical when adaptive is off)."""
+        fresh = BehavioralContext()
+        bored = BehavioralContext()
+        bored.habit_exp["maneuver"] = 4.0
+        bf = 0.65 + 0.35 * fresh.habit("maneuver")
+        bb = 0.65 + 0.35 * bored.habit("maneuver")
+        self.assertLess(bb, bf)
+        off = BehavioralContext(enabled=False)
+        self.assertEqual(0.65 + 0.35 * off.habit("maneuver"), 1.0)
+
+    def test_context_dict_exposes_new_habits(self):
+        ctx = BehavioralContext()
+        d = ctx.as_dict()
+        for k in ("habit_poke", "habit_circle", "habit_maneuver"):
+            self.assertIn(k, d)
+            self.assertAlmostEqual(d[k], 1.0)
+
+    def test_gesture_path_deterministic(self):
+        """Same seed + same input script -> identical transition log."""
+        logs = []
+        for _ in range(2):
+            sim = Sim(DESKTOP, Params(adaptive=True), seed=13)
+            c = sim.body.center
+            for i in range(400):
+                sim.feed_cursor(
+                    (float(c[0]) + 120.0 * math.cos(i * 0.06),
+                     float(c[1]) + 120.0 * math.sin(i * 0.06)))
+                sim.feed_click(i % 90 == 0)
+                sim.step(DT)
+            logs.append(list(sim.brain.log))
+        self.assertEqual(logs[0], logs[1])
+
+
 if __name__ == "__main__":
     unittest.main()

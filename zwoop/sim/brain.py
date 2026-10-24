@@ -28,6 +28,8 @@ import numpy as np
 
 from . import steering as st
 from .context import BehavioralContext
+from .events import EventBus, StimEvent, PRI_TOUCH, PRI_GESTURE, \
+    PRI_DECISION, PRI_AMBIENT
 from .region import Region
 
 
@@ -55,10 +57,17 @@ class Params:
     size_scale: float = 1.0
     # V1.3: continuous behavioral context (energy/comfort/arousal/
     # engagement/habituation). False -> pure V1.2 decision math.
+    # NOTE: modulates behavior only — it never gates tactile/gesture
+    # responses (that's `interact`, V1.4.1 semantics).
     adaptive: bool = True
     # V1.3: desktop spatial awareness — when a fresh SpatialModel is
     # attached, roam around app windows, peek from edges, perch to rest.
     spatial_avoid: bool = True
+    # V1.4.1: Interaction Playground master switch — tactile pokes,
+    # gesture responses and near-touch priming. Autonomous motion and
+    # physical skin response (cursor dimple) are unaffected.
+    interact: bool = True
+    interaction_level: str = "playful"   # passive|gentle|playful|interactive
 
 
 @dataclass
@@ -70,7 +79,12 @@ class Percept:
     dist_cursor: float = 1e9
     cursor_sudden: bool = False       # jerk event this step
     user_idle_s: float = 0.0
-    user_clicked: bool = False        # mouse-down edge near the creature
+    user_clicked: bool = False        # compat flag — bus is authoritative
+    # V1.4.1 silhouette contact (ContactSensor): "none"|"prox"|"near"|
+    # "touch" + cursor pos of the closest skin point. Manual percepts
+    # leave these unset — somatic code falls back to center distance.
+    contact: str = "none"
+    contact_pos: np.ndarray | None = None
 
 
 @dataclass
@@ -80,6 +94,7 @@ class Output:
     extra_damping: float = 0.0
     state: State = State.WANDER
     maneuver: str | None = None
+    somatic: object = None           # body.SomaticState (V1.4)
 
 
 class Brain:
@@ -112,11 +127,24 @@ class Brain:
         self.log: deque[tuple[float, str]] = deque(maxlen=400)
         self.t = 0.0
         self._sudden_t = -999.0          # last jerk event time (latched)
+        self._sudden_handled = True      # one startle roll per jerk event
+        # V1.4.1 deterministic event delivery: producers post stamped
+        # one-shot stimuli; latches below hold decision-class events
+        # until the next planning tick (or TTL), so nothing is lost to
+        # tick misalignment.
+        self.events = EventBus()
+        self._poke_ev = None             # latched tactile poke
+        self._near_ev = None             # latched near-touch priming
+        self._gesture_ev = {}            # kind -> latest gesture event
+        self._sweep_ev = None            # latched window-sweep push
         # V1.3 continuous behavioral context — modulates, never replaces,
         # the discrete utility machine.
         self.ctx = BehavioralContext(enabled=bool(getattr(params, "adaptive", True)))
         self._was_near = False           # approach rising-edge detector
         self._cursor_angle = None        # circle detector (rad)
+        self._circle_accum = 0.0         # signed angular sweep (rad)
+        self._circle_ready = False       # sustained swirl -> invite a dance
+        self._perch_y = None             # ledge surface under a REST perch
         # V1.3: desktop spatial model — assigned by Sim (or a test) after
         # construction. Disabled/empty model => pure V1.2 spatial-agnostic
         # behavior; M7 consults it for waypoint sampling and perch/peek.
@@ -155,6 +183,18 @@ class Brain:
             "figure8":   0.5 if min(room_below, room) > 240 else 0.0,
             "corkscrew": 0.6 if room > 320 else 0.0,
         }
+        # V1.4 active-workspace respect: flying a show inside the user's
+        # focused window is rude — in-place maneuvers are suppressed and
+        # displacing maneuvers steer out of it.
+        sp = self._sp()
+        focused_cover = sp is not None and self.p.spatial_avoid and \
+            sp.focused is not None and \
+            sp.focused.left <= pos[0] <= sp.focused.right and \
+            sp.focused.top <= pos[1] <= sp.focused.bottom
+        if focused_cover:
+            for in_place in ("figure8", "dive"):
+                table[in_place] *= 0.25
+
         # anti-repetition: the previous maneuver is banned outright,
         # earlier recents are exponentially suppressed
         for name in list(table):
@@ -188,6 +228,12 @@ class Brain:
                                     at=perc.cursor_pos)
         else:
             m = st.REGISTRY[name](pos, self.rng, self.region, **kw)
+        if focused_cover and name in ("swoop", "arc", "dart", "corkscrew"):
+            # bias the trajectory out of the focused window: every
+            # sampled target point is pushed to free space.
+            orig_fn = m._fn
+            m._fn = lambda t, f=orig_fn, s=sp: np.array(
+                s.nearest_free(*f(t), radius=45.0), dtype=float)
         return m
 
     def _orbit_fn(self, center):
@@ -227,12 +273,24 @@ class Brain:
 
         if perc.cursor_sudden:
             self._sudden_t = self.t
+            self._sudden_handled = False   # fresh jerk -> one startle roll
             if perc.dist_cursor < self.p.interest_radius:
                 self.ctx.note_event("sudden", 0.5, self.t)
+            # one-shot: a stored Percept persists across sim steps —
+            # consume the flag so the same jerk can't re-arm the latch
+            perc.cursor_sudden = False
+
+        # ---- deterministic event delivery (V1.4.1) ---------------------
+        # Drain every step: tactile/gesture stimuli latch until the next
+        # decision tick — nothing depends on tick alignment anymore.
+        self._drain_events(perc)
 
         # ---- context evolution + stimulus event detection --------------
         self._detect_stimuli(dt, pos, perc)
         self.ctx.update(dt, self.p, perc, body, self.state.name)
+
+        # ---- reflexes: every step, never queued behind planning -------
+        self._reflex(dt, body, perc)
 
         if self.t_since_decision >= self.DECISION_DT:
             self.t_since_decision = 0.0
@@ -240,19 +298,59 @@ class Brain:
 
         return self._steer(dt, body, perc, pos)
 
+    # ---- event delivery ------------------------------------------------
+    def _drain_events(self, perc: Percept) -> None:
+        """Move bus events into latches + note habituation immediately.
+
+        Dedup + expiry: only the freshest unexpired event per kind is
+        held; noting stimuli at drain time keeps the context accurate
+        even when the next decision tick is far away.
+        """
+        got_poke = False
+        for ev in self.events.drain(self.t):
+            if ev.kind == "poke":
+                if not got_poke:
+                    self._poke_ev = ev
+                    got_poke = True
+                self.ctx.note_event("poke", 0.9 * ev.confidence, self.t)
+            elif ev.kind == "near_touch":
+                self._near_ev = ev
+                # priming: skin-level proximity is mildly arousing —
+                # the body notices the cursor before the mind commits.
+                if self.ctx.enabled:
+                    self.ctx.arousal = min(1.0, self.ctx.arousal + 0.05)
+            elif ev.kind.startswith("gesture_"):
+                self._gesture_ev[ev.kind] = ev
+            elif ev.kind == "window_sweep" and ev.pos is not None:
+                self._sweep_ev = ev
+        # compat: a raw `user_clicked` flag (manual percepts, replays)
+        # still becomes a poke latch — once, and only if the bus didn't
+        # already deliver one this step.
+        if perc.user_clicked:
+            perc.user_clicked = False
+            if self._poke_ev is None and not got_poke:
+                self._poke_ev = StimEvent(
+                    eid=0, kind="poke", t=self.t, pos=perc.cursor_pos,
+                    source="percept", priority=PRI_TOUCH, ttl=0.8)
+                self.ctx.note_event("poke", 0.9, self.t)
+        for name in ("_poke_ev", "_near_ev"):
+            ev = getattr(self, name)
+            if ev is not None and ev.expired(self.t):
+                setattr(self, name, None)
+
     def _detect_stimuli(self, dt: float, pos, perc: Percept) -> None:
         """Translate raw perception into habituation events:
-        approach edges, cursor circling, pursuit (chase), clicks."""
-        if not self.ctx.enabled:
-            return
+        approach edges, cursor circling, pursuit (chase).
+
+        Detection always runs — it is the adaptive layer's *perception*.
+        Whether a stimulus earns a response is gated downstream by
+        `p.interact` (playground) and context factors (modulation); a
+        disabled context simply stops recording (note_event no-ops)."""
         near = perc.cursor_pos is not None and \
             perc.dist_cursor < self.p.interest_radius
         if near and not self._was_near:
             self.ctx.note_event("approach", 0.7, self.t)
         self._was_near = bool(near)
-
-        if near and perc.user_clicked:
-            self.ctx.note_event("poke", 0.9, self.t)
 
         if near and perc.cursor_pos is not None:
             # pursuit: cursor moving fast and roughly toward the body
@@ -271,41 +369,147 @@ class Brain:
                 if abs(d_ang) / dt > 1.0 and \
                         perc.dist_cursor < self.p.interest_radius * 0.65:
                     self.ctx.note_event("circle", dt * 0.8, self.t)
+                    # signed sweep: back-and-forth wiggles cancel, real
+                    # orbits accumulate — ~0.8 turns invites a dance.
+                    self._circle_accum += d_ang
+                    if abs(self._circle_accum) >= 1.6 * math.pi:
+                        self._circle_accum = 0.0
+                        h = self.ctx.habit("circle")
+                        self.ctx.arousal = min(1.0, self.ctx.arousal + 0.18 * h)
+                        self.ctx.engagement = min(
+                            1.0, self.ctx.engagement + 0.22 * h)
+                        self.ctx.comfort = min(1.0, self.ctx.comfort + 0.08)
+                        self._circle_ready = True
+                else:
+                    self._circle_accum *= max(0.0, 1.0 - dt * 1.2)
             self._cursor_angle = ang
         else:
             self._cursor_angle = None
+            self._circle_accum = 0.0
 
-    # ---- transitions ---------------------------------------------------
-    def _decide(self, body, perc: Percept):
+    # ---- reflexes ------------------------------------------------------
+    def _reflex(self, dt: float, body, perc: Percept) -> None:
+        """Urgent reactions — evaluated EVERY sim step, not queued behind
+        the 120 ms planning cadence (V1.4.1 §2.2).
+
+        * window sweep: the desktop physically pushes — same-step nudge.
+        * startle: a latched jerk event gets exactly ONE roll (dedup).
+        * evade: a sustained fast+close threat rolls at the same
+          per-second rate as before (dt-scaled against the old cadence).
+        """
         p = self.p
         pos = body.center
-        s = self.state
-
-        # --- reflexes: startle & evade interrupt almost anything --------
+        sp = self._sp()
+        if sp is not None and p.spatial_avoid:
+            sweep = sp.detect_window_sweep(pos[0], pos[1])
+            if sweep is not None and (sweep[0] ** 2 + sweep[1] ** 2) > 1.0:
+                body.impulse((sweep[0] * 3.0, sweep[1] * 3.0))
+                if self.state == State.REST:
+                    self._enter(State.WANDER)
+                self.waypoint = None
         cursor_near = perc.cursor_pos is not None and \
             perc.dist_cursor < p.scare_radius
         cursor_fast = perc.cursor_speed > 900.0
         sudden = (self.t - self._sudden_t < 0.4) and \
             perc.dist_cursor < p.interest_radius
 
-        if s not in (State.STARTLE, State.PERFORM) and sudden and \
-                self.rng.random() < (0.45 + p.shyness * 0.4) * \
-                self.ctx.fear_factor() * \
-                (0.4 + 0.6 * self.ctx.habit("sudden")):
+        if sudden and not self._sudden_handled:
+            self._sudden_handled = True        # one roll per jerk — dedup
+            if self.state != State.STARTLE and \
+                    self.rng.random() < (0.45 + p.shyness * 0.4) * \
+                    self.ctx.fear_factor() * \
+                    (0.4 + 0.6 * self.ctx.habit("sudden")):
+                away = pos - perc.cursor_pos
+                n = np.linalg.norm(away)
+                d = away / n if n > 1 else np.array([0.0, -1.0])
+                body.impulse(
+                    d * self.rng.uniform(220, 330) * (0.6 + p.shyness))
+                self.startle_hold = 0.28
+                self._enter(State.STARTLE)
+                return
+
+        if self.state in (State.WANDER, State.CURIOUS, State.REST,
+                          State.RECOVER) and cursor_near and cursor_fast:
+            # same per-second evade rate the old tick roll produced:
+            # p_step = 1 - (1-p)^(dt/0.12) ≈ p*dt/0.12
+            p_sec = (0.35 + p.shyness * 0.55) * self.ctx.fear_factor() * \
+                (0.5 + 0.5 * self.ctx.habit("chase"))
+            p_step = 1.0 - (1.0 - min(1.0, p_sec)) ** (dt / self.DECISION_DT)
+            if self.rng.random() < p_step:
+                self.evade_until = self.t + self.rng.uniform(0.7, 1.3)
+                self._enter(State.EVADE)
+
+    # ---- transitions ---------------------------------------------------
+    def _decide(self, body, perc: Percept, clicked: bool | None = None):
+        p = self.p
+        pos = body.center
+        s = self.state
+
+        # --- tactile poke: a click that lands on the skin feels like a
+        # touch — a playful hop when comfortable, a recoil when uneasy.
+        # V1.4.1: delivered via the latched event bus, so it survives to
+        # this tick no matter which sim step it arrived on.
+        poke = self._poke_ev
+        if clicked:                       # explicit override (tests)
+            poke = poke or StimEvent(
+                eid=0, kind="poke", t=self.t, pos=perc.cursor_pos,
+                source="percept", priority=PRI_TOUCH, ttl=0.8)
+        self._poke_ev = None              # consume the latch either way
+        if s not in (State.STARTLE, State.PERFORM) and poke is not None \
+                and perc.cursor_pos is not None and p.interact:
+            h_poke = self.ctx.habit("poke")
             away = pos - perc.cursor_pos
             n = np.linalg.norm(away)
             d = away / n if n > 1 else np.array([0.0, -1.0])
-            body.impulse(d * self.rng.uniform(220, 330) * (0.6 + p.shyness))
-            self.startle_hold = 0.28
-            return self._enter(State.STARTLE)
+            if self.ctx.comfort >= 0.55 and p.shyness < 0.5:
+                if h_poke > 0.45 and self.t_since_maneuver > 1.0 and \
+                        self.ctx.can_perform() and \
+                        self.rng.random() < 0.30 + 0.30 * p.expressiveness:
+                    m = st.REGISTRY["dart"](pos, self.rng, self.region,
+                                            scale=p.size_scale)
+                    self.t_since_maneuver = 0.0
+                    self.energy_debt += 0.5
+                    self.ctx.spend_energy(0.06)
+                    self.ctx.note_event("maneuver", 0.3, self.t)
+                    self.history.append(m.name)
+                    return self._enter(State.PERFORM, maneuver=m)
+                body.impulse(d * self.rng.uniform(140, 230) * h_poke +
+                             np.array([0.0, -70.0]))
+                self.ctx.arousal = min(1.0, self.ctx.arousal + 0.10 * h_poke)
+            else:
+                body.impulse(d * self.rng.uniform(190, 300) *
+                             (0.7 + p.shyness * 0.6) * h_poke)
+                self.ctx.comfort = max(0.0, self.ctx.comfort - 0.10)
+                if self.rng.random() < (0.35 + 0.45 * p.shyness) * h_poke:
+                    self.startle_hold = 0.22
+                    return self._enter(State.STARTLE)
 
-        if s in (State.WANDER, State.CURIOUS, State.REST, State.RECOVER) and \
-                cursor_near and cursor_fast and \
-                self.rng.random() < (0.35 + p.shyness * 0.55) * \
-                self.ctx.fear_factor() * \
-                (0.5 + 0.5 * self.ctx.habit("chase")):
-            self.evade_until = self.t + self.rng.uniform(0.7, 1.3)
-            return self._enter(State.EVADE)
+        # --- circle play: a sustained cursor swirl earns a co-orbital
+        # dance — habit("circle") keeps repeats from spamming. Gated by
+        # `p.interact` (playground), not by the adaptive layer.
+        if self._circle_ready:
+            self._circle_ready = False
+            if s in (State.WANDER, State.CURIOUS) and p.interact and \
+                    self.ctx.can_perform() and \
+                    perc.cursor_pos is not None and \
+                    self.t_since_maneuver > 1.5 and \
+                    self.rng.random() < (0.4 + 0.4 * p.expressiveness) * \
+                    self.ctx.habit("circle"):
+                if self.rng.random() < 0.65:
+                    m0 = st.REGISTRY["orbit"](pos, self.rng, self.region,
+                                              scale=p.size_scale)
+                    m = st.Maneuver(
+                        "orbit", m0.duration, 0.0, m0.cruise, m0.max_accel,
+                        self._orbit_fn(perc.cursor_pos.astype(float)))
+                else:
+                    m = st.REGISTRY["figure8"](pos, self.rng, self.region,
+                                               scale=p.size_scale)
+                self.t_since_maneuver = 0.0
+                self.energy_debt += 1.0
+                self.ctx.spend_energy(0.13)
+                self.ctx.note_event("maneuver", 0.5, self.t)
+                self.history.append(m.name)
+                return self._enter(State.PERFORM, maneuver=m)
 
         if s == State.STARTLE:
             return  # hold time handled in _steer
@@ -380,6 +584,9 @@ class Brain:
             # aroused, energetic Zwoop performs more; drained Zwoop saves it
             ctx_boost = 0.5 + 0.8 * self.ctx.arousal * self.ctx.energy \
                 if self.ctx.enabled else 1.0
+            # back-to-back shows lose their pull — habit("maneuver") paces
+            # spontaneous performance (identity when adaptive is off).
+            ctx_boost *= 0.65 + 0.35 * self.ctx.habit("maneuver")
             eager = (0.05 + 0.30 * p.expressiveness) * ramp * \
                 idle_boost * ctx_boost
             if self.rng.random() < eager:
@@ -416,8 +623,75 @@ class Brain:
         return s if s is not None and s.fresh() else None
 
     # ---- steering ------------------------------------------------------
+    def _somatic_state(self, body, perc, pos):
+        """V1.4: felt state -> physical body expression.
+
+        Translates BehavioralContext + state + cursor proximity into a
+        SomaticState consumed by SoftBody.step. All values are analytic
+        (zero rng) so the deterministic replay contract is untouched."""
+        from .body import SomaticState
+        p = self.p
+        ring = float(getattr(getattr(body, "p", None),
+                             "ring_radius", 50.0) or 50.0)
+        if self.ctx.enabled:
+            c = self.ctx
+            breath_rate = 1.1 + 1.8 * c.arousal + 0.7 * c.energy
+            breath_amp = 0.55 if self.state == State.REST else \
+                0.65 + 0.75 * c.energy
+            tension = 0.30 * (1.0 - c.comfort) + 0.20 * c.arousal - \
+                (0.20 if self.state == State.REST else 0.0)
+            buoy = 0.75 + 0.45 * c.energy
+        else:
+            breath_rate, breath_amp, tension, buoy = 1.9, 1.0, 0.0, 1.0
+
+        perch_y = None
+        if self.state == State.REST:
+            buoy = min(buoy, 0.20)      # settle weight onto the ledge
+            if self._perch_y is not None and \
+                    0.0 <= self._perch_y - pos[1] < ring * 1.6:
+                perch_y = self._perch_y
+
+        cursor_pos = None
+        brush = 0.0
+        if perc.cursor_pos is not None:
+            # V1.4.1: shared silhouette bands — the same ContactSensor
+            # bands that gate pokes drive the touch field, so behavioral
+            # and somatic contact agree exactly. Manual percepts (tests,
+            # replays) fall back to a skin-distance estimate from
+            # dist_cursor.
+            band = getattr(perc, "contact", "none") or "none"
+            if band == "none":
+                skin = perc.dist_cursor - ring * 1.5
+                if skin <= max(14.0, ring * 0.22):
+                    band = "touch"
+                elif skin <= max(46.0, ring * 0.85):
+                    band = "near"
+            if band == "touch":
+                # contact: skin dimples away from the touch — deeper for
+                # shy or uncomfortable creatures
+                base = 0.45 + 0.30 * p.shyness
+                if self.ctx.enabled:
+                    base += 0.25 * (1.0 - self.ctx.comfort)
+                brush = -min(1.0, base)
+                cursor_pos = perc.cursor_pos
+            elif band == "near":
+                cursor_pos = perc.cursor_pos
+                if self.ctx.enabled and self.p.interact and (
+                        self.state == State.CURIOUS or
+                        self.ctx.comfort > 0.6):
+                    # standoff: the facing ring reaches out curiously
+                    brush = min(1.0, 0.25 + 0.55 * self.ctx.engagement +
+                                0.15 * self.ctx.comfort)
+                else:
+                    brush = -0.15       # wary creatures still dimple
+        return SomaticState(
+            breath_rate=breath_rate, breath_amp=breath_amp,
+            tension=tension, buoyancy_scale=buoy,
+            perch_y=perch_y, cursor_pos=cursor_pos, cursor_brush=brush)
+
     def _steer(self, dt, body, perc, pos) -> Output:
         out = Output(state=self.state)
+        out.somatic = self._somatic_state(body, perc, pos)
         p = self.p
         cruise_base = 90 + 190 * p.activity        # px/s wander cruise
         speed = body.speed
@@ -528,13 +802,17 @@ class Brain:
 
         elif self.state == State.REST:
             if self.waypoint is None or self.t_state < 0.1:
-                # spatial perch: nap above a window's top edge (or the
-                # taskbar) when one is reachable — else settle in place.
+                # spatial perch: nap above a window's top edge (or a
+                # taskbar ledge) when one is reachable — else settle.
                 sp = self._sp()
-                perch = sp.perch_point(pos[0], pos[1]) \
+                perch = sp.perch_point(pos[0], pos[1],
+                                       region=self.region) \
                     if sp is not None else None
                 self.waypoint = np.array(perch, dtype=float) \
                     if perch is not None else pos.copy()
+                # the ledge surface sits `hover` px below the perch point
+                self._perch_y = float(perch[1] + 34.0) \
+                    if perch is not None else None
             out.drive = st.arrive(pos, body.vel[0], self.waypoint,
                                   cruise=45, slow_radius=60,
                                   gain=2.4, max_accel=900)

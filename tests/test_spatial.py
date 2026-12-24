@@ -172,6 +172,58 @@ class TestSpatialObserver(unittest.TestCase):
 
 
 # --------------------------------------------------------------- Sim wiring
+class TestWorkspaceVerdict(unittest.TestCase):
+    """The observer's furniture filter: windows that are not user
+    workspace must not count as coverage. On real desktops the phantom
+    blankets — the desktop shell itself, the input host, click-through
+    cursor overlays, always-on call overlays — otherwise smother every
+    lane and ground the creature entirely."""
+    MONS = (Rect(0, 0, 2560, 1440), Rect(-1920, 0, 0, 1080))
+
+    def verdict(self, ex=0x200100, cls="chrome_widgetwin_1",
+                r=Rect(100, 100, 900, 700), fg=False):
+        from zwoop.platform_win.spatial import is_workspace_window
+        return is_workspace_window(ex, cls, r, self.MONS, fg)
+
+    def test_normal_app_is_workspace(self):
+        self.assertTrue(self.verdict())
+
+    def test_desktop_shell_is_furniture(self):
+        allmon = Rect(-1920, -1080, 3640, 1441)
+        for cls in ("progman", "workerw"):
+            self.assertFalse(self.verdict(cls=cls, r=allmon))
+
+    def test_input_host_is_furniture(self):
+        full = Rect(0, 0, 2560, 1440)
+        self.assertFalse(
+            self.verdict(cls="windows.ui.core.corewindow", r=full))
+        # case-insensitive, and a real app of any other class survives
+        self.assertFalse(
+            self.verdict(cls="Windows.UI.Core.CoreWindow", r=full))
+
+    def test_clickthrough_is_furniture(self):
+        self.assertFalse(self.verdict(ex=0x20 | 0x80000))
+        self.assertTrue(self.verdict(ex=0x200100))
+
+    def test_monitor_blanket_overlay_is_furniture(self):
+        # covers the full monitor including the taskbar strip, not
+        # foreground — the always-on overlay shell shape
+        blanket = Rect(0, 0, 2560, 1439)
+        self.assertFalse(self.verdict(cls="chrome_widgetwin_1",
+                                      r=blanket, fg=False))
+        # the same window IS workspace while the user is inside it
+        self.assertTrue(self.verdict(cls="chrome_widgetwin_1",
+                                     r=blanket, fg=True))
+
+    def test_maximized_app_is_workspace(self):
+        # stops at the work area, never reaches the monitor bottom
+        maxd = Rect(0, 0, 2560, 1392)
+        self.assertTrue(self.verdict(cls="chrome_widgetwin_1", r=maxd))
+
+    def test_small_windows_unaffected(self):
+        self.assertTrue(self.verdict(r=Rect(500, 500, 1000, 900)))
+
+
 class TestSimWiring(unittest.TestCase):
     def test_sim_has_spatial_model_shared_with_brain(self):
         sim = Sim(Region([Rect(0, 0, 800, 600)]), seed=1)

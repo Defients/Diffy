@@ -17,3 +17,7 @@ dist/
 build/
 *.spec
 Zwoop_v1-4.zip
+
+# Generated source/site archives
+Diffy_for_AI.zip
+site/*.zip

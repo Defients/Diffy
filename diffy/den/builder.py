@@ -1,0 +1,221 @@
+"""The first making — a scripted beat, once per toy.
+
+Piv inspects the shards on the bench, draws them together one fit at a
+time, snaps them into the weather toy, and tries it: one tap, a tiny
+cloud, one flash. Then the beat is over and he goes back to being Piv.
+
+Everything here is a *scripted beat* — no companion rng anywhere.
+Attention goes through the brain's rng-free seams (attend / regard /
+waypoint), piece motion is a deterministic scripted glide, and the only
+noise comes from the den-local rng the runtime hands in. The creature
+is never possessed: performs, startles and genuine business pause the
+guidance exactly as they pause the commute home, and the beat simply
+reads around them.
+
+Persistence honesty: the transformation itself is a single atomic call
+(`ToyWorld.assemble_weather`). An exit mid-beat leaves the loose pieces
+wherever they physically are — which reloads as the original pieces,
+and the beat may play again. An exit after the snap holds the finished
+toy, and the beat never plays again.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from ..sim.brain import State
+
+INSPECT_S = 4.5          # look at each shard, one after another
+GATHER_S = 5.6           # two come together, a held fit, the third joins
+GATHER_WAVE2_AT = 2.6    # the held beat — the first fit reads as a try
+GLIDE_K = 3.2            # 1/s exponential approach of the scripted glide
+TEST_S = 4.2             # watching his own work, then the tap
+TEST_TAP_AT = 1.6        # the moment of the first tap inside the test
+NOTICE_GAP_S = 1.1       # attention refresh cadence while working
+
+# the bench: where making belongs. Assembly is drawn into this zone even
+# when the shards lie elsewhere — he moves the work to the workbench.
+BENCH_X = (0.22, 0.78)   # fractions of den width
+BENCH_Y = (0.55, 0.85)   # fractions of den height
+FORMATION_R = 23.0       # px — the triangle the shards fit into
+
+
+class BuildDirector:
+    """One-shot choreographer for the first toy. The runtime owns its
+    lifetime: created when the resident is home, settled, Piv-formed
+    and the toy is unbuilt; dropped when the beat finishes."""
+
+    def __init__(self, toy, rect, rng):
+        self.toy = toy
+        self.rect = rect                # desktop-space den Rect
+        self.rng = rng                  # the den-local rng, never the sim's
+        self.phase = "inspect"
+        self.t = 0.0
+        self.finished = False
+        self.snapped = False            # the transformation happened
+        self.bursts = []                # [(x, y, t0)] desktop coords
+        self._notice_next = 0.0
+        self._study_idx = 0
+        self._assemble_at = None        # den-local bench point
+        self._formation = {}            # pid -> (x, y) den-local target
+        self._tapped = False
+        self.events = []
+
+    # ---------------------------------------------------------- helpers
+    def _local(self, piece):
+        return (float(piece.x), float(piece.y))
+
+    def _desktop(self, x, y):
+        return (self.rect.left + x, self.rect.top + y)
+
+    def _centroid_local(self):
+        ps = self.toy.pieces
+        if not ps:
+            return (self.rect.width * 0.5, self.rect.height * 0.7)
+        return (sum(p.x for p in ps) / len(ps),
+                sum(p.y for p in ps) / len(ps))
+
+    def _bench_point(self, cx, cy):
+        w, h = float(self.rect.width), float(self.rect.height)
+        return (min(max(cx, w * BENCH_X[0]), w * BENCH_X[1]),
+                min(max(cy, h * BENCH_Y[0]), h * BENCH_Y[1]))
+
+    def _guide(self, brain, x, y, salience=0.6):
+        """Attention + gentle travel toward a den-local point. All
+        rng-free seams; every refusal is fine — the beat reads around
+        whatever the creature is honestly doing instead."""
+        at = self._desktop(x, y)
+        try:
+            brain.regard.notice(np.array(at, dtype=float), brain.t,
+                                salience=salience)
+        except Exception:
+            pass
+        if brain.state == State.WANDER:
+            try:
+                brain.waypoint = np.array(at, dtype=float).copy()
+                brain.wp_deadline = brain.t + 1.0
+            except Exception:
+                pass
+
+    def _release_guidance(self, brain):
+        try:
+            brain.waypoint = None
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ stepping
+    def step(self, dt, now, brain):
+        if self.finished:
+            return
+        self.t += dt
+        ph = self.phase
+        if ph == "inspect":
+            self._step_inspect(dt, now, brain)
+        elif ph == "gather":
+            self._step_gather(dt, now, brain)
+        elif ph == "snap":
+            self._step_snap(now, brain)
+        elif ph == "test":
+            self._step_test(dt, now, brain)
+
+    def _enter(self, phase):
+        self.phase = phase
+        self.t = 0.0
+
+    # ---------------------------------------------------------- inspect
+    def _step_inspect(self, dt, now, brain):
+        ps = self.toy.pieces
+        if len(ps) < 2:
+            self.finished = True          # nothing to make a toy from
+            return
+        # study each shard in turn — the odd-detail look, one at a time
+        if now >= self._notice_next and ps:
+            p = ps[self._study_idx % len(ps)]
+            self._study_idx += 1
+            at = self._desktop(*self._local(p))
+            try:
+                brain.attend(at, 0.6, "study", kind="build",
+                             cid="build_inspect")
+            except Exception:
+                pass
+            self._notice_next = now + INSPECT_S / (len(ps) + 1)
+        cx, cy = self._centroid_local()
+        self._guide(brain, cx, cy, salience=0.55)
+        if self.t >= INSPECT_S:
+            self._plan_gather()
+            self._enter("gather")
+            self.events.append("build_gather")
+
+    # ----------------------------------------------------------- gather
+    def _plan_gather(self):
+        cx, cy = self._centroid_local()
+        self._assemble_at = self._bench_point(cx, cy)
+        ax, ay = self._assemble_at
+        n = len(self.toy.pieces)
+        for i, p in enumerate(self.toy.pieces):
+            ang = -math.pi / 2 + i * (2 * math.pi / max(3, n))
+            self._formation[p.pid] = (
+                ax + math.cos(ang) * FORMATION_R,
+                ay + math.sin(ang) * FORMATION_R)
+
+    def _step_gather(self, dt, now, brain):
+        ax, ay = self._assemble_at
+        self._guide(brain, ax, ay, salience=0.65)
+        wave2 = self.t >= GATHER_WAVE2_AT
+        k = 1.0 - math.exp(-dt * GLIDE_K)
+        for i, p in enumerate(self.toy.pieces):
+            if i >= 2 and not wave2:
+                continue                # the held beat: the first fit waits
+            target = self._formation.get(p.pid)
+            if target is None:
+                continue
+            p.x += (target[0] - p.x) * k
+            p.y += (target[1] - p.y) * k
+            p.vx = 0.0                  # scripted hands are steadier
+            p.vy = 0.0                  # than sliding physics
+            p.rot += dt * 0.6           # a slow turn as it seats
+        if self.t >= GATHER_S:
+            self._enter("snap")
+
+    # ------------------------------------------------------------- snap
+    def _step_snap(self, now, brain):
+        toy_piece = self.toy.assemble_weather()
+        self.snapped = True
+        if toy_piece is not None:
+            self.events.append("build_snap")
+            self.bursts.append((self.rect.left + toy_piece.x,
+                                self.rect.top + toy_piece.y, now))
+        self._enter("test")
+        self.events.append("build_first_test")
+
+    # ------------------------------------------------------------- test
+    def _step_test(self, dt, now, brain):
+        piece = self.toy.weather_piece()
+        if piece is None:
+            self.finished = True
+            return
+        # watch from a little way off — close enough to touch, not
+        # standing on it; the first look at what he made
+        watch_x = piece.x - 46.0
+        watch_y = piece.y - 30.0
+        self._guide(brain, watch_x, watch_y, salience=0.7)
+        if not self._tapped and self.t >= TEST_TAP_AT:
+            self._tapped = True
+            if self.toy.tap_weather(now):
+                self.events.append("weather_tap")
+            # the tap itself: a tiny physical flinch so the object
+            # reads as touched, not spontaneous
+            piece.vx += 34.0
+            piece.vy -= 22.0
+            try:
+                brain.regard.notice(
+                    np.array(self._desktop(piece.x, piece.y), dtype=float),
+                    brain.t, salience=0.95)
+            except Exception:
+                pass
+        if self.t >= TEST_S:
+            self._release_guidance(brain)
+            self.finished = True
+            self.events.append("build_done")

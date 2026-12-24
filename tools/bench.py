@@ -27,13 +27,13 @@ import time
 import numpy as np
 
 sys.path.insert(0, ".")
-from zwoop.sim.region import Region, Rect
-from zwoop.sim.world import Sim
-from zwoop.sim.brain import Params
-from zwoop.sim.body import BodyParams
-from zwoop.render.rasterizer import Rasterizer
-from zwoop.trails import BUNDLED_PRESETS, TrailEngine
-from zwoop.trails.schema import QUALITY_BUDGETS, default_layer
+from diffy.sim.region import Region, Rect
+from diffy.sim.world import Sim
+from diffy.sim.brain import Params
+from diffy.sim.body import BodyParams
+from diffy.render.rasterizer import Rasterizer
+from diffy.trails import BUNDLED_PRESETS, TrailEngine
+from diffy.trails.schema import QUALITY_BUDGETS, default_layer
 
 FRAMES = int(sys.argv[1]) if len(sys.argv) > 1 else 90
 W_CREATURE = 320
@@ -168,3 +168,93 @@ run_case("10. Quality: Eco", "nebula_silk", quality="eco")
 run_case("11. Quality: Balanced", "nebula_silk", quality="balanced")
 run_case("12. Quality: High", "nebula_silk", quality="high")
 run_case("13. Quality: Ultra", "nebula_silk", quality="ultra")
+
+# ------------------------------------------------------------------ stardust
+# DCE Stardust engine: step + render_into into a premultiplied BGRA
+# subframe, same timing convention as the trail matrix above.
+from diffy.stardust import StardustEngine
+
+SD_W, SD_H = 600, 450
+sd_frame = np.zeros((SD_H, SD_W, 4), np.uint8)
+sd_origin = (100.0, 50.0)
+
+
+def _sd_snap(cx, cy, vx, vy, t):
+    return {
+        "center": np.array([cx, cy], np.float32),
+        "vel": np.tile(np.array([vx, vy], np.float32), (13, 1)),
+        "speed": float(np.hypot(vx, vy)),
+        "state": "PERFORM",
+        "t": t,
+    }
+
+
+def run_stardust(label, cfg_over, script, frames=FRAMES):
+    """`script(eng, i, t, dt)` emits bursts/residue/etc before each
+    step+render; the timed region covers step() and render_into()."""
+    cfg = {"quality": "balanced", "density": 0.6}
+    cfg.update(cfg_over)
+    eng = StardustEngine(lambda: cfg, seed=7)
+    times = []
+    areas = []
+    dt = 1.0 / 60.0
+    for i in range(frames + 10):
+        t = i * dt
+        cx = sd_origin[0] + 300.0 + 160.0 * np.sin(t * 2.2)
+        cy = sd_origin[1] + 220.0 + 110.0 * np.cos(t * 1.7)
+        vx = 160.0 * 2.2 * np.cos(t * 2.2)
+        vy = -110.0 * 1.7 * np.sin(t * 1.7)
+        script(eng, i, t, dt)
+        t0 = time.perf_counter()
+        eng.step(dt, _sd_snap(cx, cy, vx, vy, t))
+        wrote = eng.render_into(sd_frame, sd_origin)
+        times.append((time.perf_counter() - t0) * 1000.0)
+        areas.append((wrote,))
+    arr_t = np.array(times[10:])
+    print(f"{label:<34s} | {arr_t.mean():7.2f} | "
+          f"{np.percentile(arr_t, 50):6.2f} | "
+          f"{np.percentile(arr_t, 95):6.2f} | "
+          f"{int(np.sum(areas[10:])):4d}w   ")
+
+
+def _trail_only(eng, i, t, dt):
+    return None
+
+
+def _burst_storm(eng, i, t, dt):
+    if i % 3 == 0:
+        eng.burst("excitement",
+                  (sd_origin[0] + 80 + (i % 40) * 11,
+                   sd_origin[1] + 60 + (i % 20) * 15),
+                  1.0, 1.0)
+
+
+_res_done = set()
+
+
+def _res_const(eng, i, t, dt):
+    if i == 5:
+        eng.residue((sd_origin[0] + 120, sd_origin[1] + 80, 160, 90),
+                    "satisfaction", 0.9)
+        eng.residue((sd_origin[0] + 340, sd_origin[1] + 210, 140, 80),
+                    "wonder", 0.8)
+        eng.constellation(
+            [(sd_origin[0] + 150.0, sd_origin[1] + 100.0),
+             (sd_origin[0] + 260.0, sd_origin[1] + 160.0),
+             (sd_origin[0] + 380.0, sd_origin[1] + 120.0),
+             (sd_origin[0] + 460.0, sd_origin[1] + 220.0)],
+            [0.8, 0.7, 0.6, 0.5])
+    if i == 90:
+        eng.constellation(
+            [(sd_origin[0] + 100.0, sd_origin[1] + 300.0),
+             (sd_origin[0] + 220.0, sd_origin[1] + 340.0),
+             (sd_origin[0] + 350.0, sd_origin[1] + 280.0)],
+            [0.7, 0.6, 0.5])
+
+
+print()
+run_stardust("STARDUST trail only", {"bursts": 0.0}, _trail_only)
+run_stardust("STARDUST burst storm (320 live)", {"bursts": 1.0},
+             _burst_storm)
+run_stardust("STARDUST residue+constellation", {"bursts": 0.0},
+             _res_const)

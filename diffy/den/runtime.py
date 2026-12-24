@@ -1,0 +1,577 @@
+"""DenRuntime — the Den's orchestrator. Platform-free.
+
+States: closed → meet (first-run scene, when no form is chosen) or
+recall → home → closed. The companion's own Sim is handed in by the
+app every tick; the runtime never owns it, never copies it, and only
+ever talks to it through existing brain seams (attend / stage /
+waypoint) plus the same region-swap the app uses for monitor hotplug.
+
+The app owns the actual window: it reads `visible`, `frame_size`,
+`origin` and calls `render_into` — everything here would run headless
+in tests with a fake surface.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+
+import numpy as np
+
+from ..sim import steering as st
+from ..sim.brain import State
+from ..sim.region import Rect, Region
+from .builder import BuildDirector
+from .objects import WEATHER_KIND, ToyWorld
+from .render import DenRenderer
+from .scene import SceneDirector
+from .store import DEFAULT_SIZE, DenStore
+
+log = logging.getLogger("diffy.den")
+
+PLAY_MIN_S = 25.0
+PLAY_MAX_S = 60.0
+PLAY_BEAT_TTL = 7.0
+RECALL_NOTICE_S = 4.0
+SETTLE_S = 0.8
+ARRIVE_MARGIN = 26.0
+
+
+class DenRuntime:
+    def __init__(self, store: DenStore, clock=time.perf_counter, seed=5):
+        self.store = store
+        self._clock = clock
+        self.enabled = False
+        self.state = "closed"             # closed|meet|recall|home
+        self.world = store.load()
+        self.toy = None
+        self.renderer = None
+        self.director = None
+        self.rect = None                  # Rect, desktop coords
+        self._union = None                # Region to restore on release
+        self._owns_region = False
+        self._recall_phase = None         # notice|travel|settle
+        self._recall_blocked_since = None
+        self._recall_next_notice = 0.0
+        self._settle_at = 0.0
+        self._play_next = 0.0
+        self._play_until = -1.0
+        self._assembled_celebrated = False
+        self.builder = None               # BuildDirector while the first
+                                          # making is choreographed
+        self._build_at = -1.0             # earliest trigger time
+        self._build_done_this_session = False
+        self._weather_at_open = False     # the toy predates this session
+        self._weather_acked = False       # one acknowledgment per visit
+        self._ack_at = -1.0
+        self._last_now = 0.0
+        self._snap_persisted = False
+        self._dirty = False
+        self._rng = np.random.default_rng(seed)
+        self.chooser_requested = False
+        self.events = []                  # small strings for the app log
+
+    # --------------------------------------------------------- geometry
+    def _compute_rect(self, monitor_rects):
+        """Anchor fractions -> desktop Rect, clamped fully inside the
+        host monitor (falling back to the first when the anchored one
+        is gone)."""
+        w, h = self.world["size"]
+        anchor = self.world["anchor"]
+        rects = list(monitor_rects) or [Rect(0, 0, 1920, 1080)]
+        mon = rects[min(anchor["monitor"], len(rects) - 1)]
+        cx = mon.left + anchor["rx"] * mon.width
+        cy = mon.top + anchor["ry"] * mon.height
+        x = min(max(cx - w / 2, mon.left + 6), mon.right - w - 6)
+        y = min(max(cy - h / 2, mon.top + 6), mon.bottom - h - 6)
+        return Rect(x, y, x + w, y + h)
+
+    def frame_size(self):
+        return tuple(self.world["size"])
+
+    def origin(self):
+        if self.rect is None:
+            return None
+        return (int(self.rect.left), int(self.rect.top))
+
+    @property
+    def visible(self):
+        return self.state != "closed"
+
+    @property
+    def owns_region(self):
+        return self._owns_region
+
+    # -------------------------------------------------------- lifecycle
+    def open(self, sim, union_region, monitor_rects):
+        """The user deliberately opens the Den. Idempotent."""
+        if not self.enabled or self.state != "closed":
+            return
+        self.rect = self._compute_rect(monitor_rects)
+        w, h = self.world["size"]
+        if self.toy is None:
+            self.toy = ToyWorld.from_dict(w, h, self.world.get("toy"))
+            if not self.toy.pieces:
+                self.toy = ToyWorld(w, h)     # fresh den, default shards
+        self._weather_at_open = self.toy.weather_piece() is not None
+        if self.renderer is None:
+            self.renderer = DenRenderer(w, h)
+        self._union = union_region
+        form = self._form()
+        if not self.world.get("meet_done") or form is None:
+            self.director = SceneDirector(self.rect, self.toy)
+            self.chooser_requested = False
+            self.state = "meet"
+            self.events.append("meet_started")
+        else:
+            self._begin_recall()
+        log.info("den opened at %s state=%s", self.origin(), self.state)
+
+    def close(self, sim):
+        """Deliberate close — the resident is released, the surface
+        hides, the world is flushed. Safe from any state."""
+        if self.state == "closed":
+            return
+        self._release(sim)
+        self.director = None
+        self.chooser_requested = False
+        self.state = "closed"
+        self._persist()
+        self.events.append("closed")
+
+    def shutdown(self, sim):
+        if self.state != "closed":
+            self._release(sim)
+            self.state = "closed"
+        self._persist()
+
+    def reset(self, sim):
+        """Forget the world: toy, meet latch, placement — but not the
+        chosen form (that's config, the user's pick). The next open
+        plays the meeting again."""
+        if self.state != "closed":
+            self.close(sim)
+        self.store.forget()
+        self.world = self.store.load()
+        self.toy = None
+        self.renderer = None
+        self.director = None
+        self.builder = None
+        self._build_at = -1.0
+        self._build_done_this_session = False
+        self._weather_at_open = False
+        self._weather_acked = False
+        self._ack_at = -1.0
+        self._assembled_celebrated = False
+        self.events.append("reset")
+
+    # ------------------------------------------------------------ forms
+    def _form(self):
+        try:
+            return self._form_provider()
+        except Exception:
+            return None
+
+    _form_provider = staticmethod(lambda: None)
+
+    def set_form_provider(self, fn):
+        self._form_provider = fn
+
+    # ------------------------------------------------------------ scene
+    def replay_meet(self):
+        """Replay the meeting. Allowed whenever the Den is open — the
+        actors share the room with the resident; choosing a form just
+        re-applies presentation."""
+        if self.state not in ("meet", "home", "recall"):
+            return False
+        self.director = SceneDirector(self.rect, self.toy)
+        self.chooser_requested = False
+        if self.state != "home":
+            self.state = "meet"
+        self.events.append("meet_replayed")
+        return True
+
+    def choose(self, form_key):
+        """The chooser picked a form: scatter the actors, remember the
+        meeting happened, and bring the companion home."""
+        if self.director is not None:
+            self.director.choose(form_key)
+        self.world["meet_done"] = True
+        self._dirty = True
+        self.chooser_requested = False
+        self.events.append(f"form_chosen:{form_key}")
+        if self.state == "meet":
+            # the recall begins as soon as the actors have bowed out —
+            # the travel reads as the companion answering its name
+            self._begin_recall()
+
+    def skip_meet(self):
+        if self.director is not None:
+            self.director.skip()
+        self.chooser_requested = False
+
+    # ----------------------------------------------------------- recall
+    def _begin_recall(self):
+        self.state = "recall"
+        self._recall_phase = "notice"
+        self._recall_next_notice = 0.0
+        self.events.append("recall_started")
+
+    def _inside_den(self, pos, margin=ARRIVE_MARGIN):
+        return self.rect is not None and \
+            self.rect.contains(float(pos[0]), float(pos[1]), margin)
+
+    def _den_entry_point(self):
+        return np.array([self.rect.cx, self.rect.cy], dtype=float)
+
+    def _tick_recall(self, now, sim):
+        brain = sim.brain
+        pos = sim.body.center
+        if self._inside_den(pos):
+            if not self._owns_region:
+                self._adopt_region(sim)
+            self._recall_phase = "settle"
+            if self._settle_at == 0.0:
+                self._settle_at = now + SETTLE_S
+            if now >= self._settle_at:
+                self.state = "home"
+                self._recall_phase = None
+                self._play_next = now + self._rng.uniform(6.0, 14.0)
+                self._build_at = now + self._rng.uniform(8.0, 14.0)
+                self._ack_at = now + self._rng.uniform(9.0, 18.0)
+                self.events.append("home")
+            return
+        self._settle_at = 0.0
+        # a soft periodic glance toward the Den keeps the trip honest —
+        # cheap (a regard latch, no rng) and never forceful
+        if now >= self._recall_next_notice:
+            try:
+                brain.regard.notice(self._den_entry_point(), brain.t,
+                                    salience=0.65)
+            except Exception:
+                pass
+            self._recall_next_notice = now + RECALL_NOTICE_S
+        self._recall_phase = "travel"
+        # travel is a commute, in two honest layers:
+        #
+        # 1. the steering backbone — while the creature wanders, its
+        #    waypoint *is* the way home, re-pointed every frame with the
+        #    deadline renewed so the brain's own sampler never overrides
+        #    it. This is the creature's everyday gait: never a sweeping
+        #    maneuver, so the window-clearance rule for wild flight does
+        #    not apply to it (wander already crosses the room gently all
+        #    day), and it cannot be walled — covered or not, the trip
+        #    always progresses. It only pauses for genuine creature
+        #    business: a spontaneous perform, curiosity at the hand, a
+        #    startle — the commute resumes the frame they end.
+        # 2. opportunistic swoop hops — when a lane ahead is measurably
+        #    clear by the brain's own coverage rule, the creature flies
+        #    it. The lane is scored first so a swoop is only *built*
+        #    when it can fly: building consumes sim rng, and building a
+        #    flight the path check will refuse would distort the
+        #    creature's texture for nothing.
+        if brain.state == State.WANDER:
+            brain.waypoint = np.asarray(self._den_entry_point(),
+                                        dtype=float).copy()
+            brain.wp_deadline = brain.t + 1.0
+        if brain.state in (State.PERFORM, State.STARTLE, State.EVADE) or \
+                brain.busy_embodied():
+            return
+        sp = sim.spatial if sim.spatial is not None and \
+            sim.spatial.fresh() else None
+        target = self._hop_target(pos, sp)
+        if target is None:
+            return
+        try:
+            m = st.make_swoop(pos.copy(), sim.rng, sim.region,
+                              scale=float(brain.p.size_scale),
+                              at=target)
+        except Exception:
+            m = None
+        if m is not None:
+            if brain.stage(m, source="den_recall"):
+                log.debug("den recall hop staged from %s toward %s",
+                          tuple(int(x) for x in pos),
+                          tuple(int(x) for x in target))
+            else:
+                self._recall_diag(now, "stage-refused", pos)
+
+    def _recall_diag(self, now, why, pos):
+        """Rate-limited honesty about a stuck trip — the difference
+        between 'the creature won't come home' and knowing exactly which
+        state is honestly blocking it. Debug level; off unless asked."""
+        since = self._recall_blocked_since
+        if since is None:
+            self._recall_blocked_since = now
+            return
+        if now - since >= 5.0:
+            log.debug("den recall waiting (%s) at %s for %.0fs",
+                      why, tuple(int(x) for x in pos), now - since)
+            self._recall_blocked_since = now
+
+    HOP_PX = 420.0
+
+    def _hop_target(self, pos, sp):
+        """The next hop toward the Den, chosen the way the brain's own
+        path check will judge it: candidate lanes (straight, angled,
+        shortened) are scored by the same window coverage that decides
+        `stage()`, and only a lane that would actually be accepted is
+        returned — so a swoop is never built just to be refused, and no
+        sim rng is spent on a doomed flight. With no spatial model the
+        straight hop is offered unconditionally (the brain's check is
+        advisory-pass then too); with one, a fully covered landscape
+        yields None — the steering commute still walks home. Pure
+        measurement: consumes no rng of its own."""
+        pos = np.asarray(pos, dtype=float)
+        entry = self._den_entry_point()
+        dvec = entry - pos
+        dist = float(np.linalg.norm(dvec))
+        if dist < 1.0:
+            return None
+        if sp is None:
+            return entry if dist <= self.HOP_PX else \
+                pos + dvec / dist * self.HOP_PX
+        base = dvec / dist
+        best, best_key = None, None
+        for frac in (1.0, 0.55):
+            step_len = min(self.HOP_PX * frac, dist)
+            for ang in (0.0, -0.5, 0.5, -1.0, 1.0):
+                ca, sa = math.cos(ang), math.sin(ang)
+                d = np.array([base[0] * ca - base[1] * sa,
+                              base[0] * sa + base[1] * ca])
+                cand = pos + d * step_len
+                cover = sum(
+                    1 for i in range(7)
+                    if sp.coverage_around(
+                        *(pos + (cand - pos) * (i + 0.5) / 7), 45.0) > 0.4)
+                # the brain accepts cover <= 2 of 7; among flyable lanes
+                # prefer the straightest, then the longest
+                key = (cover, abs(ang), -step_len)
+                if cover <= 2 and (best_key is None or key < best_key):
+                    best, best_key = cand, key
+        return best
+
+    def _adopt_region(self, sim):
+        """The morph: the companion's world shrinks to the Den. Same
+        swap the app performs on monitor hotplug — waypoint dropped so
+        no stale pull survives."""
+        den_region = Region([self.rect])
+        sim.region = den_region
+        sim.brain.region = den_region
+        sim.brain.waypoint = None
+        self._owns_region = True
+        self.events.append("region_adopted")
+
+    def _release(self, sim):
+        """Back to the wide world — always safe: the Den is inside the
+        monitor union, so restoring it never strands the body."""
+        if self._owns_region and self._union is not None and sim is not None:
+            try:
+                sim.region = self._union
+                sim.brain.region = self._union
+                sim.brain.waypoint = None
+            except Exception:
+                pass
+        self._owns_region = False
+        self._recall_phase = None
+        self._settle_at = 0.0
+        self._play_until = -1.0
+        if sim is not None:
+            self.events.append("released")
+
+    # ------------------------------------------------------------- tick
+    def tick(self, now, dt, sim):
+        if self.state == "closed" or self.rect is None:
+            return
+        self._last_now = now
+        # the first making: choreographed before physics so the scripted
+        # glide writes positions this frame's friction then settles
+        if self.builder is not None and sim is not None:
+            self.builder.step(dt, now, sim.brain)
+            if self.builder.events:
+                self.events.extend(self.builder.events)
+                self.builder.events.clear()
+            if self.builder.snapped and not self._snap_persisted:
+                # the transformation is the moment continuity hinges on —
+                # flush it now, not at the cadence: an exit after this
+                # tick must reopen with the finished toy, and the atomic
+                # write can never hold a half-built mixture
+                self._snap_persisted = True
+                self._dirty = True
+                self._persist()
+            if self.builder.finished:
+                self.builder = None
+                self._build_done_this_session = True
+        # actors first — their bodies feed this frame's toy physics
+        if self.director is not None:
+            self.director.step(dt)
+            if self.director.chooser_ready and not self.chooser_requested:
+                self.chooser_requested = True
+                self.events.append("chooser_ready")
+            if self.director.finished:
+                self.director = None
+        # toy physics: every body in the room pushes pieces
+        bodies = []
+        if self.director is not None:
+            for a in self.director.actors.values():
+                c = a.center
+                bodies.append((c[0] - self.rect.left, c[1] - self.rect.top,
+                               float(a.sim.body.speed), 31.0))
+        body_local = None
+        body_speed = 0.0
+        if self.state == "home" and sim is not None:
+            c = sim.body.center
+            body_local = (c[0] - self.rect.left, c[1] - self.rect.top)
+            body_speed = float(sim.body.speed)
+        if self.toy is not None:
+            before = [(p.x, p.y) for p in self.toy.pieces]
+            taps_before = self.toy.weather_tap_count
+            self.toy.step(dt, body_local=body_local,
+                          body_speed=body_speed, bodies=bodies, now=now)
+            if self.toy.weather_tap_count != taps_before and                     "weather_tap" not in self.events:
+                # a tap is a tap whether the beat scripted it or his
+                # own body answered it — one event, either way
+                self.events.append("weather_tap")
+            if [(p.x, p.y) for p in self.toy.pieces] != before:
+                self._dirty = True
+        if self.state == "recall" and sim is not None:
+            self._tick_recall(now, sim)
+        elif self.state == "home" and sim is not None:
+            self._tick_home(now, dt, sim)
+
+    def _tick_home(self, now, dt, sim):
+        brain = sim.brain
+        # ---- the first making. Piv only, once per toy, never replayed:
+        # the finished weather piece in the save IS the completion
+        # latch, so a restart with the toy never rebuilds, and a
+        # restart with loose pieces simply lets the beat try again.
+        if self.builder is None and not self._build_done_this_session and \
+                self._build_at > 0 and now >= self._build_at and \
+                self._play_until < 0 and \
+                self.toy is not None and \
+                self.toy.weather_piece() is None and \
+                len(self.toy.pieces) >= 2 and \
+                self._form() == "piv":
+            self.builder = BuildDirector(self.toy, self.rect, self._rng)
+            self._build_at = -1.0
+            self.events.append("build_started")
+        # ---- the later acknowledgment: coming home to a toy he made
+        # before this session earns one brief look — once per visit,
+        # never every pass, never a cutscene.
+        if self._weather_at_open and not self._weather_acked and \
+                self.builder is None and self._ack_at > 0 and \
+                now >= self._ack_at and \
+                self.toy is not None:
+            piece = self.toy.weather_piece()
+            if piece is not None:
+                at = (self.rect.left + piece.x, self.rect.top + piece.y)
+                try:
+                    if brain.attend(at, 0.7, "study",
+                                    kind="weather", cid="weather_ack"):
+                        self._weather_acked = True
+                        self._ack_at = -1.0
+                        self.events.append("toy_acked")
+                except Exception:
+                    pass
+        # play beats: occasionally the odd detail is the toy itself —
+        # the same investigate pathway curiosity uses, pointed at a
+        # piece. While the beat is live the cursor feed is caged so a
+        # flyby can't pull it off the workbench.
+        if now >= self._play_until:
+            self._play_until = -1.0
+        if now >= self._play_next and self._play_until < 0 and \
+                brain.state in (State.WANDER, State.CURIOUS) and \
+                self.toy is not None and self.toy.pieces:
+            idx = int(self._rng.integers(0, len(self.toy.pieces)))
+            p = self.toy.pieces[idx]
+            at = (self.rect.left + p.x, self.rect.top + p.y)
+            try:
+                if brain.attend(at, 0.55, "investigate", kind="toy",
+                                cid=f"toy_{p.pid}"):
+                    self._play_until = now + PLAY_BEAT_TTL
+                    self.events.append("play_beat")
+            except Exception:
+                pass
+            self._play_next = now + self._rng.uniform(PLAY_MIN_S, PLAY_MAX_S)
+        if self.toy is not None and self.toy.is_assembled and \
+                not self._assembled_celebrated:
+            self._assembled_celebrated = True
+            self.events.append("assembled")
+        # a piece investigate may retarget a moving piece — refresh the
+        # latch target while the beat runs so the study tracks honestly
+        if self._play_until > 0 and self.toy is not None and \
+                brain._interest is not None and \
+                str(brain._interest.get("cid", "")).startswith("toy_"):
+            pid = brain._interest["cid"][4:]
+            piece = self.toy.piece(pid)
+            if piece is not None:
+                brain._interest["point"] = np.array(
+                    [self.rect.left + piece.x, self.rect.top + piece.y])
+
+    # -------------------------------------------------------- app seams
+    def cursor_caged(self):
+        """True while a workbench beat owns the resident's attention —
+        the app cages the cursor feed for exactly these moments. The
+        first making is the longest such beat."""
+        return self.state == "home" and \
+            (self._play_until > 0 or self.builder is not None)
+
+    def clicks_blocked(self):
+        """Position-only policy: while home the companion never reads
+        clicks at all (user decision — cursor position only)."""
+        return self.state == "home"
+
+    def on_layout_change(self, monitor_rects, sim, union_region):
+        """Monitor hotplug while the Den lives: re-anchor, re-adopt —
+        or release cleanly when the host monitor is gone entirely."""
+        if self.state == "closed":
+            return
+        self._union = union_region
+        anchor = self.world["anchor"]
+        if anchor["monitor"] >= len(list(monitor_rects)):
+            self.close(sim)
+            self.events.append("monitor_lost")
+            return
+        self.rect = self._compute_rect(monitor_rects)
+        if self._owns_region and sim is not None:
+            self._adopt_region(sim)
+        if self.toy is not None:
+            w, h = self.world["size"]
+            self.toy.w, self.toy.h = float(w), float(h)
+
+    # ----------------------------------------------------------- render
+    def render_into(self, frame, dt):
+        if self.renderer is None or self.rect is None:
+            return
+        pieces = list(self.toy.pieces) if self.toy is not None else []
+        spark = self.director.spark if self.director is not None else None
+        actors = self.director.actor_snapshots() \
+            if self.director is not None else ()
+        bursts = list(self.director.bursts) \
+            if self.director is not None else []
+        if self.builder is not None:
+            bursts = bursts + list(self.builder.bursts)
+        now = self.director.t if self.director is not None \
+            else self._last_now
+        fx = None
+        if self.toy is not None:
+            piece = self.toy.weather_piece()
+            if piece is not None:
+                ints = self.toy.weather_fx(self._last_now)
+                if ints["flash"] > 0.0 or ints["cloud"] > 0.0:
+                    fx = {"x": piece.x, "y": piece.y, **ints}
+        self.renderer.render_into(
+            frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
+            actors=actors, bursts=bursts, now=now, fx=fx)
+
+    # ------------------------------------------------------- persistence
+    def _persist(self):
+        if self.toy is not None:
+            self.world["toy"] = self.toy.to_dict()
+        if self.store.save(self.world):
+            self._dirty = False
+
+    def flush(self):
+        if self._dirty:
+            self._persist()

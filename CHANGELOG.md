@@ -2,6 +2,227 @@
 
 All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
 
+## [Unreleased] — Curiosity × Stardust
+
+*The cursor stops being the whole world: Dïffy notices things on its
+own — a number that jumps, a window that appears, a bar that fills — and
+its stardust says what it is feeling while it looks. Two opt-in,
+privacy-gated systems: the Curiosity Engine decides what deserves
+attention, and STARDUST makes that attention visible.*
+
+### Added
+
+- **Diffy Curiosity Engine (`diffy/curiosity/`)** — an autonomous,
+  pure-Python attention system that ticks at 10 Hz beside the sim. A
+  bounded `InterestMap` scores candidates from screen changes,
+  numerical anomalies, new windows, next-glance predictions, cursor
+  bursts and learned affinities; a `Director` state machine
+  (observe → orient → investigate → react → release → rest) selects
+  with hysteresis, cooldowns, repetition penalties and hard privacy
+  gates that no score can override.
+- **Screen perception, opt-in (`platform_win/screen_sampler.py`)** — a
+  daemon sampler produces low-resolution `Frame` tiles via GDI
+  `StretchBlt` (no `CAPTUREBLT`), masks Dïffy's own windows and
+  configured exclusions before analysis, and adapts cadence to
+  measured capture cost. Off by default.
+- **Local number reading (`platform_win/ocr.py`)** — a persistent
+  hidden PowerShell/Windows-OCR worker reads bounded crops of changed
+  texty regions. Only numeric tokens are kept — as ratios and kinds,
+  never raw values; sensitive text voids the batch entirely. The
+  worker reports `unavailable` honestly and degrades cleanly.
+- **Numerical anomalies** — `numbers.py` tracks bounded slots and
+  emits relative events: jumps vs recent baseline, records, progress
+  and countdown milestones, new/updated values. A static big number
+  produces exactly one notice, then habituates.
+- **Next-glance prediction** — `predict.py` offers confidence-gated
+  guesses (cursor trajectory, window opens, focus moves, progress
+  fill) that confirm or expire honestly; the Inspector labels them as
+  guesses, never as gaze tracking.
+- **Attention modes on the body** — `Regard.study(...)` holds a timed
+  gaze; `Brain.attend(point, salience, mode, ...)` maps `glance` to a
+  saccade, `study` to held gaze, and `investigate` to a short-lived
+  interest latch that can spend a `peek` maneuver — free-space
+  adjusted, path-checked, reported back `arrived`/`aborted` through
+  `brain.curiosity_done`. Rejected latches consume no simulation rng.
+- **Habituation, affinities, feedback** — repeated unchanged stimuli
+  fade and can recover on real novelty; bounded per-category
+  affinities (optional persistence to `curiosity.json`) evolve with
+  evidence and decay; Inspector and Nest expose More / Less /
+  Ignore-region / Forget / Reset-learned-curiosity.
+- **Discovery journal entries** — a gated trickle of investigated,
+  high-confidence moments reaches the Difference journal store as
+  `curiosity_*` categories with honest labels ("A number caught its
+  eye"), per-category/day limits, and the journal's own opt-in gate.
+- **STARDUST (`diffy/stardust/`)** — an expressive particle engine on
+  a fixed 320-slot structure-of-arrays pool. Eight emotion profiles
+  (wonder, discovery, investigation, excitement, anticipation,
+  satisfaction, confusion, rest) differ in shape, speed, spread,
+  drift, gravity, swirl, turbulence, rhythm, density and colour.
+  Motion-aware trails (acceleration streaks, stop scatter, turn
+  wakes, dash vs gentle regimes), salience×confidence-scaled bursts,
+  window-anchored interest residue, living constellations between
+  genuinely related recent targets, and bounded self-curiosity
+  glances that cannot loop. Premultiplied-BGRA `render_into` shares
+  the trail overlay on its own error island — a stardust fault can
+  never take trails down.
+- **Nest pages** — `creature → Stardust` (look sliders, behavior
+  toggles, quality, Playground previews that are never learned or
+  journaled) and `senses → Curiosity` (presets Companion / Explorer /
+  Focused / Observer + custom, character sliders, per-signal weights
+  and sensitivities, screen/number/game gates, learning controls,
+  exclusion management, Inspector link).
+- **Curiosity Inspector (`ui/curiosity_inspector.py`)** — a live
+  CosmoTech panel: current state/mode/emotion, per-component score
+  bars for the selected target, eligibility reasons, feedback
+  buttons, recent discoveries in kind-and-ratio language, affinities,
+  habituation, predictor scoreboard, perception costs and stardust
+  stats. No screen text or raw values exist at that layer.
+- **Settings** — normalized `curiosity` and `stardust` sections in
+  `config.py`; slider drags preview live without disk writes and
+  persist on release; all new preferences survive restarts.
+- **Docs** — `docs/CURIOSITY_STARDUST.md` (architecture, scoring,
+  privacy, measured performance, limitations); benchmark rows for the
+  three stardust scenarios in `tools/bench.py`; a stardust contact
+  sheet generator in `tools/stardust_preview.py` with a refreshed
+  `docs/shots/stardust_sheet.png`.
+
+## [Unreleased] — Expansion (voice shimmer, dream constellations, new moves, wider world)
+
+*The creature gets more expressive in every direction at once: its
+voice ripples the skin, its dreams press little skies onto the glass,
+its aerial vocabulary grows by three moves and its wardrobe by four
+tails, its ears and placements teach it, and it finally knows more
+games than one. The Glasshouse moves into the CosmoTech chrome and the
+Nest learns to say what learning is doing.*
+
+### Added
+- **Sigils on the glass** — every impression kind now presses its own
+  deterministic glyph of light (sundial, bolt, crescent, dashes,
+  return-arrow, droplet arcs, rings, sprout, seal, mend, diamond)
+  over a soft underglow, replacing the identical blurry discs. Faces
+  are SDF-rendered once at press from the mark's signature — no rng,
+  no per-frame geometry.
+- **Honest mark sites** — a kept difference presses where it was
+  noticed: app-pattern marks land at the focused window's nearest
+  outside edge, quiet-moment marks beside the hand's resting place,
+  learning marks at the creature. Marks golden-angle slot into clear
+  space — they never stack, never land under the cursor, never leave
+  the desktop.
+- **Waking glass** — the glass is quiet at rest: marks idle as faint
+  runes and brighten crisply as the hand approaches (`hot` falloff),
+  or fully when the creature points one out or rekindles it. Every
+  press announces itself with a single landing ripple, then cools.
+- **Voice state envelope** (`Voice.voice_state()` / `is_playing()`):
+  wall-clock playback bookkeeping — kind, raised-cosine progress
+  envelope, normalized pitch, mean brightness — so the renderer can
+  shimmer in time with the call actually in the air. No rng, no sim
+  state, safe to poll every frame.
+- **Harmonic voice resonance** in the rasterizer: while a call plays,
+  the creature's rim ripples at the sung cadence, brightened and
+  pitched by the utterance — then settles the moment it ends.
+- **Dream constellations on the glass** — a new `constellation`
+  impression form: 3–5 star knots joined by thin filaments, derived
+  deterministically from the dream signature (no rng consumed), pressed
+  session-only via `Glass.press_constellation`. Learning dream events
+  press one beside the body and coo soft asleep; the practice stage
+  draws the asterisms alongside traces and blooms.
+- **Three new maneuvers** — `bounce` (a springy floor kiss), `spiral`
+  (an inward coil that blooms outward), `weave` (a lateral slalom):
+  steering factories, `AnticipationProfile`s, spontaneous-selection
+  weights, focused-window gating, sequence/gesture/audio routing, and
+  play-mood classification in the adaptive wardrobe — all force-driven,
+  all deterministic.
+- **Four new trail presets** (30 bundled, 7 collections):
+  `constellation_weave` (cosmic), `voice_harmonic` (ethereal),
+  `dream_aurora` (ethereal), `kinetic_bounce` (playful) — validated,
+  immutable, store-safe like the rest.
+- **Reactive trail flavors** — a spiral coils the wake (`spiral_mult`
+  boost), a bounce springs the width, a weave sways the sway.
+- **Ears & placement → learning** — the `heard_*` cues and
+  `gesture_place` join `INTERACTIONS`, each with an honest bounded
+  summary ("this does not establish enjoyment"). Kind and event id
+  only; no audio features or words ever cross into learning.
+- **Wider game registry** — VALORANT, Counter-Strike 2, Dota 2,
+  Overwatch 2, Apex Legends, Fortnite, Helldivers 2, Minecraft, Elden
+  Ring, Baldur's Gate 3, Cyberpunk 2077, Hades II, and Hollow Knight
+  join League of Legends, with match/client process roles and genre
+  metadata.
+- **Generic session milestones** — feedless games get elapsed check-ins
+  (20 / 45 / 60 minutes) through the existing bounded pacing.
+- **CosmoTech Glasshouse** — borderless chrome with titlebar, drag,
+  size grip, monitor-clamped first map, and a real taskbar button; the
+  Controls page is now a wheel-scrollable sheet of CosmoTech switches,
+  entries, and buttons; the map gets confirmed-fragment halos, a
+  double-ring selection, and a dream badge that keeps "imagined"
+  visibly distinct from evidence.
+- **Nest learning line** — the Journal and Conversation & Memory pages
+  surface record counts and pending questions, and link straight to the
+  Glasshouse.
+- `tests/test_v30_expansion.py` — 21 tests covering the new maneuvers,
+  adaptive/reactive trail behavior, presets, voice state, dream
+  constellations, learning vocabulary, and the game registry.
+
+### Changed
+- `test_cursor_approach` — the wider maneuver table shifts the
+  deterministic stream, so the property now measures a real ~330 px
+  approach inside a 30 s window (verified across seeds).
+- Bundled preset invariant raised from 26 to 30.
+
+## [Unreleased] — Music ear (listen along)
+
+*A second opt-in listener on a line of the user's choosing — Stereo
+Mix, a virtual cable, VoiceMeeter, or a mic near the speakers. It
+hears the song's groove, never which song it is, and answers through
+the same heard-cue pathway as the ears.*
+
+### Added
+- `diffy/mind/music.py` — a pure-numpy `MusicAnalyzer` (adaptive
+  floor, spectral-flux onsets, inter-onset tempo estimate, and a
+  level/harmonicity/bass/rhythm musicality score that keeps podcasts
+  and fans from reading as songs) behind a `MusicListener` capture
+  facade: stereo downmix, 16 kHz-or-native-rate open with linear
+  resample, honest status text, nothing ever recorded.
+- New heard-kinds `"music"` and `"beat"`: the song's arrival (and a
+  keep-alive every few seconds) lifts engagement and comfort with a
+  soft habituating sway; each onset earns a small alternating bob
+  gated by `interact` like every other invitation; a big return of
+  energy after a lull rides the existing `heard_dance` pathway.
+- Nest controls in the Ears section — a "Listen to music" toggle, a
+  "Music line" picker sharing the input-device list, and a live status
+  line ("Listening on CABLE Output — an upbeat groove (~124 BPM)").
+- `ears.music` / `ears.music_device` config keys — off by default,
+  normalized like the mic line; the music ear suspends on the same
+  privacy holds and reports a features-only note to the mind.
+- `tests/test_music.py` — 25 tests covering the analyzer pipeline,
+  tempo and drop detection, `Brain.hear` for the new kinds, facade
+  honesty, and config normalization.
+
+## [Unreleased] — Ears (sim layer)
+
+*The brain learns to hear: a `heard_*` event vocabulary mirrors the
+`gesture_*` pathway so sound can reach the felt state and the event
+bus — groundwork for the Diffy app's ambient-hearing feature, which
+owns the actual microphone.*
+
+### Added
+- `Brain.hear(kind, intensity, pos)` — validates against the bounded
+  `HEARD_KINDS` vocabulary (speech, laugh, whistle, clap, shh, hum,
+  call, dance, sleep, praise), shifts the felt state (arousal /
+  comfort / engagement; settling sounds pull arousal *down*), steers
+  the gaze toward the sound's origin, and posts a `heard_<kind>`
+  event at gesture priority. No rng is consumed — hearing never
+  perturbs the maneuver stream.
+- `"sound"` joins the habituation `STIMULI` set: a whistle every
+  thirty seconds fades on the same curve as a hello.
+- `heard_*` handlers in the gesture-event drain: a call or whistle
+  earns a look and possibly a wave/peek; laughter and praise are
+  contagious; a clap is a poke through the air; "dance" honors the
+  swirl's invitation; shushes and hums settle the body. All responses
+  ride the existing `gm`/`_ilevel` gates — `interact` off mutes the
+  answer, never the feeling.
+- `tests/test_ears.py` — 28 tests covering the analyzer pipeline,
+  the cue vocabulary, `Brain.hear`, and ears config normalization.
+
 ## [Unreleased] — Studio Motion Tab (PROJECT PRELUDE, Stage F)
 
 *The anticipation system gets a real control surface: the same

@@ -1,0 +1,98 @@
+"""den.json — the Den's world state, beside config.json.
+
+Stores only what continuity needs: the meet completion latch, the
+monitor-relative anchor, the size, and the toy. Positions are
+den-relative or monitor-relative fractions — never desktop coordinates,
+so the file carries nothing about the user's workspace layout beyond
+which monitor the Den calls home.
+"""
+
+from __future__ import annotations
+
+import os
+
+from ..difference.store import _load, atomic_json
+
+SCHEMA = 1
+DEFAULT_SIZE = (560, 420)
+
+_DEFAULTS = {
+    "schema": SCHEMA,
+    "meet_done": False,
+    "anchor": {"monitor": 0, "rx": 0.94, "ry": 0.92},   # bottom-right-ish
+    "size": list(DEFAULT_SIZE),
+    "toy": {"pieces": [], "next_group": 1},
+}
+
+
+def _clean_anchor(row):
+    try:
+        mon = int(row.get("monitor", 0))
+        rx = float(row.get("rx", 0.94))
+        ry = float(row.get("ry", 0.92))
+    except (TypeError, ValueError, AttributeError):
+        return dict(_DEFAULTS["anchor"])
+    return {"monitor": max(0, min(mon, 15)),
+            "rx": min(max(rx, 0.0), 1.0),
+            "ry": min(max(ry, 0.0), 1.0)}
+
+
+def normalize_world(data):
+    """Defensive normalize of a loaded/hand-edited den.json payload."""
+    md = (data or {}).get("meet_done", False)
+    out = {"schema": SCHEMA,
+           "meet_done": md if isinstance(md, bool) else False,
+           "anchor": _clean_anchor((data or {}).get("anchor") or {}),
+           "size": list(DEFAULT_SIZE),
+           "toy": {"pieces": [], "next_group": 1}}
+    size = (data or {}).get("size")
+    if isinstance(size, (list, tuple)) and len(size) == 2:
+        try:
+            w, h = int(size[0]), int(size[1])
+            if 320 <= w <= 1600 and 240 <= h <= 1200:
+                out["size"] = [w, h]
+        except (TypeError, ValueError):
+            pass
+    toy = (data or {}).get("toy")
+    if isinstance(toy, dict):
+        pieces = toy.get("pieces")
+        if isinstance(pieces, list):
+            out["toy"]["pieces"] = [
+                p for p in pieces[:12] if isinstance(p, dict)]
+        try:
+            out["toy"]["next_group"] = max(1, int(toy.get("next_group", 1)))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+class DenStore:
+    """Load/save/forget for den.json — atomic writes, quarantined
+    corrupt loads, and total erasure in one call."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def load(self):
+        if not self.path or not os.path.exists(self.path):
+            return normalize_world(dict(_DEFAULTS))
+        data = _load(self.path)
+        if not isinstance(data, dict):
+            return normalize_world(dict(_DEFAULTS))
+        return normalize_world(data)
+
+    def save(self, world: dict) -> bool:
+        if not self.path:
+            return False
+        try:
+            atomic_json(self.path, normalize_world(world))
+            return True
+        except Exception:
+            return False       # a failed write must never hurt the creature
+
+    def forget(self):
+        if self.path:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass

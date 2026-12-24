@@ -1,0 +1,52 @@
+# AGENTS
+
+Windows desktop pet. Python package `diffy/` (legacy name `zwoop/`),
+launched via `diffy/__main__.py` / `run_diffy.pyw`.
+
+## Environment
+
+- Windows only for the app; simulation/curiosity/stardust logic is
+  platform-free and testable headless.
+- System Python: `C:\Python315\python` (3.15.0), NumPy 2.5.x, Tk.
+  The `.venv` is stale — use the system interpreter.
+
+## Commands
+
+- Tests: `python -m unittest discover -s tests` (~650 tests, ~2 min)
+- Bench: `python tools/bench.py` (trails, stardust, sim cost)
+- Stardust contact sheet: `python tools/stardust_preview.py`
+- Debug console + focus reticles: `python -m diffy --debug`
+  (`ui/debug_console.py` window, `render/debug_marks.py` reticles)
+
+## Conventions
+
+- Fixed-step sim (`diffy/sim/`) owns body/brain/regard; `DiffyApp`
+  (`diffy/app.py`) owns overlays, pacing, and subsystem wiring.
+- New subsystems construct inside `try/except` so a fault degrades,
+  never kills the body; render islands isolate particle faults.
+- Settings live in `diffy/config.py` `DEFAULTS` as normalized sections;
+  `ui/settings_bridge.py` is the only UI→app path; Nest pages live in
+  `ui/control_nest.py` (CosmoTech theme via `nest_theme`/`cosmotech`).
+- Privacy: no raw screen text/values leave the perception layer;
+  opt-in gates for pixels, OCR, learning, and journal writes.
+- PROJECT HOME: `diffy/sim/home.py` (`HomeMap`, `home.json` beside
+  config) stores kind-prefixed monitor-relative cells only — never
+  coordinates, titles, or pixels. `diffy/room.py` (`ExpressionRoom`)
+  owns expression holds per frame; `diffy/ui/home_map.py` is its
+  Nest inspector. Baselines: `docs/HOME_BASELINE.md`,
+  `tools/home_baseline.py` (rng fingerprints must not drift).
+- Tests must not consume simulation rng; deterministic seeds in
+  curiosity/stardust engines.
+- DEN: `diffy/den/` — opt-in desktop home (off by default; `--den` or
+  `den.enabled`+`den.open`). Orchestrator `runtime.py`; scripted beats in
+  `scene.py` (meet) and `builder.py` (Piv's weather toy). Persistence
+  `den.json` beside config — den-local/monitor-relative coords only.
+  The weather toy (`objects.py assemble_weather`) transforms the three
+  loose pieces into one piece; the snap moment persists immediately so
+  a mid-build exit reopens whole (never missing/duplicated parts).
+- Shell gotchas (Git Bash on Windows): `2>nul` creates a literal file
+  named `nul` — use `2>/dev/null`. Heredocs mangle backslash line-
+  continuations in injected Python — write edit scripts to a file first.
+- Spatial observer freshness is wall-clock (`perf_counter`), not sim
+  time — headless repros must stamp snapshots with real time or coverage
+  silently reads as stale/empty.

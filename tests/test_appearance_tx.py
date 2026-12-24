@@ -145,6 +145,35 @@ class TestCustomPalette(unittest.TestCase):
             self.assertEqual(app.cfg.get("render.custom_theme"), pal)
 
 
+class TestColorLock(unittest.TestCase):
+    """render.lock_colors — Body & Appearance colors override every
+    other recoloring, including the mood-glow palette override."""
+
+    def test_lock_persists_and_gates_mood_glow(self):
+        from zwoop.render.mood_glow import MoodGlow
+        from zwoop.render.theme import THEMES
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _bare_app(tmp, theme="cosmos")
+            app.mood_glow = MoodGlow()
+            app.mind = None
+            cosmos_mid = tuple(THEMES["cosmos"]["mid"])
+            app.cfg.set("render.mood_coloring", True)
+            for i in range(60):                       # glow converges
+                app._tick_mood_glow(i * 0.016, 0.016)
+            self.assertNotEqual(tuple(app.raster.c_mid), cosmos_mid)
+            self.assertTrue(app.set_color_lock(True))
+            # the lock restores the theme immediately…
+            self.assertEqual(tuple(app.raster.c_mid), cosmos_mid)
+            app._tick_mood_glow(1.0, 0.016)            # …and keeps it locked
+            self.assertEqual(tuple(app.raster.c_mid), cosmos_mid)
+            cfg2 = Config(os.path.join(tmp, "cfg.json"))
+            self.assertTrue(cfg2.get("render.lock_colors"))
+            # unlocking lets the still-enabled glow take the palette back
+            self.assertFalse(app.set_color_lock(False))
+            app._tick_mood_glow(1.1, 0.016)
+            self.assertNotEqual(tuple(app.raster.c_mid), cosmos_mid)
+
+
 class TestUnifiedUndoRedo(unittest.TestCase):
     def _studio(self, tmp: str):
         applied_body: list[dict] = []

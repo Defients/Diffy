@@ -85,7 +85,8 @@ NAV_GROUPS = (
       ("intelligence", "Conversation & memory"))),
     ("system", "Journal & System", T.GLYPHS["system"],
      "entries · desktop · files",
-     (("journal", "Journal"), ("system", "Desktop & system"))),
+     (("journal", "Journal"), ("trust", "Trust"),
+      ("system", "Desktop & system"))),
 )
 # view id -> (hub id, hub title, sub-tab list)
 SUB_NAV = {sub: (gid, title, subs)
@@ -2567,6 +2568,243 @@ class ControlNest:
             self._build_exclusions(cur)
 
     # ---------------------------------------------------- system page
+    def _view_trust(self, parent):
+        """The Trust Ledger — every permission and every file in one
+        honest place. Mirrors, never copies: switches here are the same
+        switches the owning pages flip, through the same bridge paths."""
+        self._sub_nav(parent, "trust")
+        self._view_header(parent, "Trust & permissions")
+        self._muted(parent,
+                    "Everything Dïffy may notice or keep, in one place. "
+                    "These are the same switches the other pages flip — "
+                    "there is no second copy of the truth.")
+
+        # --- its own life: memory that observes nothing --------------
+        self._section(parent, "Its own life")
+        self._w["trust_creature"] = self._muted(parent, "", pady=(0, self._u(4)))
+        self._toggle_row(parent, "Experience memory",
+                         "Remembers its own life — lines traded, "
+                         "homecomings, moments it was allowed to notice. "
+                         "Firsts and milestones never expire; everyday "
+                         "detail fades after ninety days.",
+                         "xp_enabled",
+                         lambda: self._flip_nested(
+                             "experience", "enabled",
+                             self.bridge.set_experience))
+        self._toggle_row(parent, "Keep across restarts",
+                         "Keeps the memory in experience.json beside "
+                         "the config. Off means this session only.",
+                         "xp_persist",
+                         lambda: self._flip_nested(
+                             "experience", "persist",
+                             self.bridge.set_experience))
+        self._w["xp_stats"] = self._muted(parent, "", pady=(self._u(2), 0))
+        self._xp_wrap = tk.Frame(parent, bg=T.C_BG)
+        self._xp_wrap.pack(fill="x", padx=self._u(14))
+        xrow = tk.Frame(parent, bg=T.C_BG)
+        xrow.pack(fill="x", padx=self._u(14), pady=(self._u(2), 0))
+        self._mini_btn(xrow, "Forget its whole life",
+                       self._forget_experience, fg=T.C_WARN).pack(side="left")
+
+        # --- what it may notice --------------------------------------
+        self._section(parent, "What it may notice")
+        self._toggle_row(parent, "Application in front",
+                         "Executable name only — never window titles. "
+                         "Game detection and the difference engine ride on this.",
+                         "app_activity", lambda: self.bridge.toggle_permission("app_activity"))
+        self._toggle_row(parent, "Idle state",
+                         "How long since the last input. Never which keys.",
+                         "idle_state", lambda: self.bridge.toggle_permission("idle_state"))
+        self._toggle_row(parent, "Desktop geometry",
+                         "Window rectangles and work areas only — where "
+                         "things are, never what they are.",
+                         "spatial", self.bridge.toggle_spatial)
+        self._toggle_row(parent, "Screen pixels",
+                         "Opt-in: low-resolution in-memory tiles so it can "
+                         "notice motion and change. Never written, never sent.",
+                         "cur_watch",
+                         lambda: self._flip_nested(
+                             "curiosity", "screen.watch",
+                             self.bridge.set_curiosity))
+        self._toggle_row(parent, "Number reading",
+                         "Opt-in: bounded OCR crops read numbers only — "
+                         "ratios, never values, and a sensitive screen voids the batch.",
+                         "cur_numbers",
+                         lambda: self._flip_nested(
+                             "curiosity", "screen.numbers",
+                             self.bridge.set_curiosity))
+        self._toggle_row(parent, "Hearing",
+                         "Opt-in: tone and vocal gestures — whistling, "
+                         "claps, laughter. Nothing is transcribed or recorded.",
+                         "ears", self.bridge.toggle_ears)
+        self._toggle_row(parent, "Music ear",
+                         "Opt-in: hears beat and mood in a line-in or "
+                         "loopback source. Never identifies songs.",
+                         "ears_music", self.bridge.toggle_ears_music)
+        self._toggle_row(parent, "Game detection",
+                         "Known games by process name, League match facts "
+                         "by the game's own loopback feed. Needs Application in front.",
+                         "games", self.bridge.toggle_games)
+        self._w["trust_mind"] = self._muted(parent, "", pady=(self._u(4), 0))
+        self._link_row(parent, "Conversation, screen text and memory live in Mind & Voice",
+                       lambda: self._show("intelligence"))
+
+        # --- what it keeps -------------------------------------------
+        self._section(parent, "What it keeps")
+        self._w["trust_files"] = self._muted(parent, "", pady=(0, self._u(2)))
+        self._files_wrap = tk.Frame(parent, bg=T.C_BG)
+        self._files_wrap.pack(fill="x", padx=self._u(14))
+        self._link_row(parent, "Open the data folder", self.bridge.open_config_folder)
+
+    def _sync_trust(self, s):
+        for key in ("app_activity", "idle_state", "spatial", "ears",
+                    "ears_music", "games"):
+            sw = self._w.get(f"tog_{key}")
+            if sw is not None:
+                sw.set(s.get(key))
+        xp = s.get("experience") or {}
+        for key, leaf in (("xp_enabled", "enabled"), ("xp_persist", "persist")):
+            sw = self._w.get(f"tog_{key}")
+            if sw is not None:
+                sw.set(bool(xp.get(leaf)))
+        cur = s.get("curiosity") or {}
+        screen = cur.get("screen") or {}
+        for key, leaf in (("cur_watch", "watch"), ("cur_numbers", "numbers")):
+            sw = self._w.get(f"tog_{key}")
+            if sw is not None:
+                sw.set(bool(screen.get(leaf)))
+        stats = xp.get("stats") or {}
+        line = self._w.get("xp_stats")
+        if line is not None:
+            if stats:
+                line.configure(text=(
+                    "%d moments remembered — %d of them milestones, "
+                    "%d traded lines in the treasury." % (
+                        stats.get("entries", 0), stats.get("milestones", 0),
+                        stats.get("motifs", 0))))
+            else:
+                line.configure(text="The memory has not started yet.")
+        c = s.get("creature") or {}
+        cline = self._w.get("trust_creature")
+        if cline is not None:
+            if c.get("adopted"):
+                age_d = int((c.get("age") or 0) // 86400)
+                cline.configure(text=(
+                    "%s the %s — %d day%s into its life." % (
+                        c.get("name", "Dïffy"),
+                        (c.get("species") or "").capitalize() or "creature",
+                        age_d, "" if age_d == 1 else "s")))
+            else:
+                cline.configure(text=(
+                    "%s — not yet anyone in particular. "
+                    "The audition is coming." % c.get("name", "Dïffy")))
+        self._sync_trust_moments()
+        mind = self._w.get("trust_mind")
+        if mind is not None:
+            screen_on = bool(self.bridge.get("mind.screen_awareness", False))
+            mind.configure(text=(
+                "Screen text reading is %s — it lives with the conversation "
+                "settings, behind its own switch." %
+                ("ON" if screen_on else "off")))
+        self._sync_trust_files()
+
+    def _sync_trust_moments(self):
+        wrap = getattr(self, "_xp_wrap", None)
+        if wrap is None:
+            return
+        try:
+            if not wrap.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for ch in wrap.winfo_children():
+            ch.destroy()
+        try:
+            data = self.bridge.experience_data()
+        except Exception:
+            data = {}
+        entries = (data or {}).get("entries") or []
+        if not entries:
+            return
+        from ..experience.model import KINDS
+        for row in entries[:6]:
+            spec = KINDS.get(row.get("kind"))
+            if spec is None:
+                continue
+            age = float(row.get("age", 0.0))
+            if age < 120.0:
+                when = "just now"
+            elif age < 7200.0:
+                when = "%d min ago" % max(1, int(age // 60))
+            elif age < 86400.0:
+                when = "%d hr ago" % int(age // 3600)
+            else:
+                when = "%d days ago" % int(age // 86400)
+            mark = "◆" if row.get("tier") == "milestone" else "·"
+            line = tk.Frame(wrap, bg=T.C_BG)
+            line.pack(fill="x", pady=(0, self._u(2)))
+            tk.Label(line, text=mark, bg=T.C_BG,
+                     fg=T.C_ACCENT_HI if mark == "◆" else T.C_MUTED,
+                     font=self._f(7), width=2).pack(side="left")
+            tk.Label(line, text=spec[3] + (" — the first time"
+                                           if row.get("first") else ""),
+                     bg=T.C_BG, fg=T.C_TEXT, font=self._f(7),
+                     anchor="w").pack(side="left", fill="x", expand=True)
+            tk.Label(line, text=when, bg=T.C_BG, fg=T.C_MUTED,
+                     font=self._f(7), anchor="e").pack(side="right")
+
+    def _sync_trust_files(self):
+        wrap = getattr(self, "_files_wrap", None)
+        if wrap is None:
+            return
+        try:
+            if not wrap.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for ch in wrap.winfo_children():
+            ch.destroy()
+        try:
+            rows = self.bridge.data_files()
+        except Exception:
+            rows = []
+        for row in rows:
+            if not row.get("present"):
+                continue
+            size = row.get("size", 0)
+            if row["name"].endswith("/"):
+                qty = "%d files" % size
+            elif size >= 1024:
+                qty = "%.1f KB" % (size / 1024.0)
+            else:
+                qty = "%d B" % size
+            line = tk.Frame(wrap, bg=T.C_BG)
+            line.pack(fill="x", pady=(0, self._u(3)))
+            tk.Label(line, text=row["name"], bg=T.C_BG, fg=T.C_TEXT,
+                     font=self._f(7.5, "semi"), anchor="w",
+                     width=16).pack(side="left")
+            tk.Label(line, text=qty, bg=T.C_BG, fg=T.C_MUTED,
+                     font=self._f(7), anchor="w", width=8).pack(side="left")
+            tk.Label(line, text=row["blurb"], bg=T.C_BG, fg=T.C_MUTED,
+                     font=self._f(7), anchor="w", wraplength=self._u(150),
+                     justify="left").pack(side="left", fill="x", expand=True)
+        if not rows:
+            tk.Label(wrap, text="Nothing written yet.", bg=T.C_BG,
+                     fg=T.C_MUTED, font=self._f(7), anchor="w").pack(fill="x")
+
+    def _forget_experience(self):
+        try:
+            ok = messagebox.askyesno(
+                "Forget its whole life",
+                "Erase every remembered moment, every milestone and "
+                "first, and the treasury of traded lines? The creature "
+                "starts its life fresh — nothing can be restored.",
+                parent=self.win)
+        except tk.TclError:
+            ok = False
+        if ok:
+            self.bridge.forget_experience()
+
     def _view_system(self, parent):
         self._sub_nav(parent, "system")
         self._view_header(parent, "Desktop & System")

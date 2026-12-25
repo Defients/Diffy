@@ -187,6 +187,14 @@ class DiffyApp:
         self.home = None                # HomeMap (setup)
         self._home_resting = False      # REST-edge tracker for the day log
         self._home_save_next = 0.0      # 30 s dirty-flush cadence
+        # VITATRIX — the creature's autobiographical memory and its
+        # persistent identity. Always constructed (they are the
+        # creature's own life, not observations of the user's); the
+        # experience book's enabled/persist gates come from config.
+        self.experience = None          # ExperienceBook (setup)
+        self.creature = None            # CreatureIdentity (setup)
+        self._xp_bond_peak = 0          # highest bond_deepened level fed
+        self._xp_game_since = 0.0       # wall time a game session began
         # THE DEN — the creature's physical home. Strictly opt-in: with
         # den.enabled false nothing here is even constructed.
         self.den = None                 # DenRuntime (setup, lazy)
@@ -278,6 +286,44 @@ class DiffyApp:
         except Exception:
             log.exception("HOME subsystem failed to start — without it")
             self.home = None
+        # EXPERIENCE — the creature's own autobiographical memory.
+        # Defaults on because it observes nothing: every contextual
+        # kind inherits its originating permission inside the book
+        # itself (amendment 3), and the creature's own life needs no
+        # one's consent but its owner's tolerance of a small file.
+        try:
+            from .experience.store import ExperienceBook
+            self.experience = ExperienceBook(
+                os.path.join(os.path.dirname(os.path.abspath(
+                    self.cfg.path)), "experience.json"),
+                enabled=bool(self.cfg.get("experience.enabled", True)))
+            self.experience.persist = bool(
+                self.cfg.get("experience.persist", True))
+            # the bond thresholds already recorded survive as milestones
+            # — the peak level never re-feeds after a restart
+            peak = 0
+            for row in self.experience.milestones():
+                if row["kind"] == "bond_deepened":
+                    try:
+                        peak = max(peak, int(row["refs"].get("level", 0)))
+                    except (TypeError, ValueError):
+                        pass
+            self._xp_bond_peak = peak
+        except Exception:
+            log.exception("EXPERIENCE subsystem failed to start — without it")
+            self.experience = None
+        # IDENTITY — who this one is. Continuity matters even before
+        # any adoption: the individual exists from first run, so the
+        # record is written at shutdown whether or not a species was
+        # ever chosen. Pre-adoption creatures lose nothing.
+        try:
+            from .creature.identity import CreatureIdentity
+            self.creature = CreatureIdentity(
+                os.path.join(os.path.dirname(os.path.abspath(
+                    self.cfg.path)), "creature.json"))
+        except Exception:
+            log.exception("CREATURE identity failed to start — without it")
+            self.creature = None
         # The Voice: synthesized calls on a guarded playback seam. Its rng
         # is the voice's own — nothing audible consumes simulation rng.
         self.voice = Voice(
@@ -943,6 +989,14 @@ class DiffyApp:
                         self.home.flush()
                     except Exception:
                         pass
+                if self.experience is not None and \
+                        now >= getattr(self, "_xp_save_next", 0.0):
+                    self._xp_save_next = now + 30.0
+                    try:
+                        self.experience.sweep()
+                        self.experience.flush()
+                    except Exception:
+                        pass
 
                 if self.paused or self.hidden or self.awareness.poll(now):
                     self._sleep_step(now)
@@ -1023,6 +1077,11 @@ class DiffyApp:
                                 self.home.note_rest()
                     except Exception:
                         pass
+
+                # EXPERIENCE — the creature's own moments drain into
+                # the autobiographical memory. Lives in the live branch
+                # for the same reason the day log does.
+                self._drain_experience()
 
                 # THE DEN — step the world, compose its surface. The
                 # creature's own sim is only read/staged through the
@@ -1410,6 +1469,10 @@ class DiffyApp:
             rt.tick(now, dt, self.sim)
             for e in rt.events:
                 log.info("den: %s", e)
+                if e == "assembled" and self.experience is not None:
+                    # the first making — the weather toy whole. A
+                    # milestone wherever it happens in a creature's life.
+                    self.experience.note("den_build")
             rt.events.clear()
             if rt.chooser_requested:
                 self._open_den_chooser()
@@ -2682,6 +2745,19 @@ class DiffyApp:
                         brain.attend(point, e.salience,
                                      mode=e.detail.get("mode", "glance"),
                                      kind=e.category, cid=e.cid)
+            elif e.topic == ev.INVESTIGATE_END and not e.preview:
+                # a real investigation that actually arrived — the
+                # creature looked at the world and something was there.
+                xp = getattr(self, "experience", None)
+                if xp is not None and \
+                        e.detail.get("outcome") in ("arrived", "done") and \
+                        e.detail.get("mode") == "investigate" and \
+                        float(e.confidence or 0.0) >= 0.4:
+                    # wall-clock book, perf_counter event base —
+                    # stamp at note time; routing delay is milliseconds
+                    xp.note("discovery", time.time(),
+                            refs={"category": str(e.category)[:24]}
+                            if e.category else None)
 
     def _route_stardust_event(self, e, sd, center, windows):
         if sd is None:
@@ -3101,6 +3177,73 @@ class DiffyApp:
         if glass is not None:
             glass.clear()
 
+    def _drain_experience(self):
+        """Move the brain's autobiographical moments into the book.
+
+        Runs in the live branch only — a hidden/paused creature is not
+        living moments worth remembering. Permission inheritance is
+        refreshed every drain: gates that close mid-session close for
+        the very next moment. Fault-guarded like every feed seam: a
+        memory must never hurt the creature."""
+        xp = self.experience
+        brain = getattr(getattr(self, "sim", None), "brain", None)
+        if xp is None or brain is None:
+            return
+        try:
+            xp.set_permissions({
+                "curiosity.enabled": bool(
+                    self.cfg.get("curiosity.enabled", True)),
+                "learning.enabled": bool(
+                    self.cfg.get("learning.enabled", False)),
+                "games.enabled": bool(
+                    self.cfg.get("games.enabled", False)),
+                "diffy.permissions.app_activity": bool(
+                    self.cfg.get("diffy.permissions.app_activity", False)),
+            })
+            from .experience.model import normalize_contour
+            wall = time.time()
+            sim_t = float(self.sim.t)
+            while brain.experience_events:
+                kind, stamp, motif = brain.experience_events.popleft()
+                try:
+                    t_wall = wall - max(0.0, sim_t - float(stamp))
+                except (TypeError, ValueError):
+                    t_wall = wall
+                refs = {}
+                if motif is not None:
+                    pts = normalize_contour(motif)
+                    if pts is not None:
+                        key = xp.note_motif(pts, t_wall)
+                        if key is not None:
+                            refs["motif"] = key
+                xp.note(kind, t_wall, refs=refs)
+            # the bond thresholds — each level feeds once, ever. Decay
+            # and re-crossing is weather; the first deepening is history.
+            home = getattr(self, "home", None)
+            if home is not None and self._xp_bond_peak < 4:
+                try:
+                    score = home.bond_score()
+                    level = (4 if score >= 1.0 else 3 if score >= 0.75
+                             else 2 if score >= 0.5 else
+                             1 if score >= 0.25 else 0)
+                    if level > self._xp_bond_peak:
+                        self._xp_bond_peak = level
+                        xp.note("bond_deepened", wall, refs={"level": level})
+                except Exception:
+                    pass
+            # freshness bookkeeping LAST — a fault here must never
+            # starve the feeding above. A landed moment (from any feed)
+            # bumps the version so an open ledger repaints.
+            try:
+                if getattr(self, "_xp_seen_id", 0) and \
+                        xp._next_id != self._xp_seen_id:
+                    self._bump()
+                self._xp_seen_id = xp._next_id
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _tick_learning(self, now):
         learning = getattr(self, "learning", None)
         if learning is None or now < getattr(self, "_learning_next", 0.0):
@@ -3219,6 +3362,19 @@ class DiffyApp:
                         self.games.fallback_line(self._gamecast_pending),
                         self._gamecast_pending, model_line=False)
                     self._gamecast_pending = None
+            live = bool(self.games.covers_game())
+            if live and not getattr(self, "_xp_game_live", False):
+                self._xp_game_since = time.time()
+            elif not live and getattr(self, "_xp_game_live", False):
+                xp = getattr(self, "experience", None)
+                since = getattr(self, "_xp_game_since", 0.0)
+                if xp is not None and since > 0.0 and \
+                        time.time() - since >= 600.0:
+                    xp.note("game_session", time.time(),
+                            refs={"minutes": round(
+                                (time.time() - since) / 60.0, 1)})
+                self._xp_game_since = 0.0
+            self._xp_game_live = live
             blocked = self._gamecast_blocked() \
                 or self._gamecast_pending is not None
             moment = self.games.tick(now, app_id, blocked=blocked)
@@ -3573,6 +3729,69 @@ class DiffyApp:
         self._bump()
         return self.cfg.get("home." + key)
 
+    def set_experience(self, key, value, persist: bool = True):
+        """Write one experience knob — enabled | persist — normalized
+        and persisted. The live book picks it up immediately."""
+        if key not in ("enabled", "persist"):
+            return False
+        self.cfg.set("experience." + key, bool(value))
+        from .experience.settings import normalize_experience
+        self.cfg.data["experience"] = normalize_experience(
+            self.cfg.data.get("experience"))
+        if persist:
+            self.cfg.save()
+        xp = self.experience
+        if xp is not None:
+            if key == "enabled":
+                xp.enabled = bool(self.cfg.get("experience.enabled", True))
+            elif key == "persist":
+                xp.persist = bool(self.cfg.get("experience.persist", True))
+        self._bump()
+        return self.cfg.get("experience." + key)
+
+    def forget_experience(self):
+        """Total erasure in one call — entries, counts, motifs, file.
+        The bond-peak tracker goes with it: a forgotten life may be
+        lived again from the beginning."""
+        if self.experience is not None:
+            try:
+                self.experience.forget()
+            except Exception:
+                pass
+        self._xp_bond_peak = 0
+        self._bump()
+        return True
+
+    def experience_data(self):
+        """Inspectable experience state for the Nest — describe() plus
+        the live gates. Degrades honestly when the book is absent."""
+        data = {"available": False,
+                "enabled": bool(self.cfg.get("experience.enabled", True)),
+                "persist": bool(self.cfg.get("experience.persist", True))}
+        xp = self.experience
+        if xp is not None:
+            try:
+                data.update(xp.describe())
+                data["available"] = True
+                data["stats"] = xp.stats()
+            except Exception:
+                pass
+        return data
+
+    def creature_data(self):
+        """Inspectable identity state for the Nest — who this one is."""
+        c = self.creature
+        if c is None:
+            return {"available": False, "adopted": False,
+                    "species": None, "name": "Dïffy"}
+        try:
+            data = c.describe()
+            data["available"] = True
+            return data
+        except Exception:
+            return {"available": False, "adopted": False,
+                    "species": None, "name": "Dïffy"}
+
     def pause_home(self, paused: bool = True):
         """Session hold on the home map — notes, ticks, and reads all
         quiet until released. A runtime flag, never persisted."""
@@ -3819,6 +4038,16 @@ class DiffyApp:
         if self.home is not None:
             try:
                 self.home.flush()
+            except Exception:
+                pass
+        if self.experience is not None:
+            try:
+                self.experience.flush()
+            except Exception:
+                pass
+        if self.creature is not None:
+            try:
+                self.creature.save()
             except Exception:
                 pass
         if self.den is not None:

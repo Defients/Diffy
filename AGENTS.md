@@ -50,3 +50,14 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
 - Spatial observer freshness is wall-clock (`perf_counter`), not sim
   time — headless repros must stamp snapshots with real time or coverage
   silently reads as stale/empty.
+- VITATRIX: `diffy/experience/` (autobiographical memory — episodes
+  expire, milestones/firsts never do; kinds inherit their originating
+  permissions inside the store), `diffy/creature/` (persistent identity
+  in creature.json, species baselines), `diffy/migrations.py` (schema
+  migration framework — quarantine corrupt, never churn). Brain posts
+  moments to `brain.experience_events` (bounded, rng-free); the app
+  drains in `_drain_experience`. Timebases differ: the pump is
+  `perf_counter`, the memory is wall-clock — stamp notes with
+  `time.time()`. Trust Ledger: Nest "Trust" page (System hub).
+  Regression anchors: `tests/test_fingerprints.py` — rng states must
+  not drift; evidence in `docs/VITATRIX_PHASE0.md`.

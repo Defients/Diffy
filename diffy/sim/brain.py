@@ -256,6 +256,13 @@ class Brain:
         # Opt-in side channel: kinds and event ids only, never cursor samples.
         self.learning_capture = False
         self.learning_events = deque(maxlen=32)
+        # The creature's own autobiographical side channel: kinds,
+        # sim-time stamps and traded contours only — no cursor samples,
+        # no desktop anything. Always on (it is the creature's own
+        # life, not an observation of the user's); the app drains it
+        # into the experience memory. Bounded; a full deque drops the
+        # oldest moment, never a sim step.
+        self.experience_events = deque(maxlen=32)
         self._poke_ev = None             # latched tactile poke
         self._near_ev = None             # latched near-touch priming
         self._gesture_ev = {}            # kind -> latest gesture event
@@ -1089,6 +1096,7 @@ class Brain:
             # The hand's line, faithfully traded, is the session's motif.
             self._keep_motif(phrase)
             self._home_note("note_duet")
+            self._life("duet", motif=getattr(phrase, "points", None))
             return True
         return False
 
@@ -1339,6 +1347,7 @@ class Brain:
                 # a homecoming noticed — the bond grows whether or
                 # not the body is free to wave
                 self._home_note("note_return")
+                self._life("homecoming")
             self._idle_peak = 0.0
 
         # V1.5 spatial env change: a window appearing/shifting nearby is
@@ -1849,6 +1858,7 @@ class Brain:
         self._ledge_goal = None
         self._ledge_next = -1.0
         self._placed_until = self.t + self.PLACED_STAY_S
+        self._life("placement")
         self._enter(State.REST)
         # The settle: felt, then heard — a small press into the surface
         # and a contented sound. The haunt remembers where the hand
@@ -2296,6 +2306,10 @@ class Brain:
                     # delighted little dance; any other closed answer
                     # still earns an acknowledging hop.
                     self._home_note("note_duet")
+                    _offered = getattr(self.duet, "offered", None)
+                    self._life("echo", motif=(
+                        getattr(_offered, "points", None)
+                        if _offered is not None else None))
                     h = self.ctx.habit("echo")
                     reading = self.duet.last_reading or {}
                     tempo = float(reading.get("tempo", 1.0))
@@ -2498,6 +2512,7 @@ class Brain:
                 elif kind == "gesture_pet" and ev.pos is not None and gm > 0:
                     # a sustained rest on the skin: lean in, melt a little
                     self._home_note("note_pet")
+                    self._life("pet")
                     self.ctx.comfort = min(
                         1.0, self.ctx.comfort + 0.10 * gm)
                     self.ctx.engagement = min(
@@ -3131,6 +3146,18 @@ class Brain:
             return
         try:
             getattr(h, method)(*args)
+        except Exception:
+            pass
+
+    def _life(self, kind, motif=None):
+        """Post an autobiographical moment for the experience memory.
+
+        Fire-and-forget: a bounded deque append consumes no rng, no
+        wall clock and no decision state, so the fingerprints of every
+        behavioral baseline are untouched. `motif` is the immutable
+        write-protected contour array of a traded line, or None."""
+        try:
+            self.experience_events.append((kind, self.t, motif))
         except Exception:
             pass
 

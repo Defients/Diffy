@@ -183,6 +183,12 @@ class ExperienceBook:
             self.dirty = True
 
     def _enforce_caps(self):
+        # fast path: a tier can only exceed its cap when the whole
+        # memory exceeds the smaller cap — below it, enforcement is
+        # provably a no-op and costs one comparison instead of two
+        # scans of the whole life per note
+        if len(self.entries) <= MILESTONE_CAP:
+            return
         episodes = [i for i, r in enumerate(self.entries)
                     if r["tier"] == "episode"]
         if len(episodes) > EPISODE_CAP:

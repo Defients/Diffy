@@ -111,6 +111,46 @@ def clean_motif(points):
         return None
 
 
+def normalize_contour(points):
+    """Aspect-preserving normalization into the unit square: translate
+    to the bounding-box origin, scale uniformly by the longest span.
+    Position and scale are stripped entirely — what remains is the
+    qualitative shape of a traded line and nothing else. This is the
+    deliberate privacy-reviewed form in which motifs may persist
+    (the duet module's session-only posture covers raw desktop-space
+    contours; a shape with neither place nor scale is neither)."""
+    pts = clean_motif_input(points)
+    if pts is None:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0, y0 = min(xs), min(ys)
+    span = max(max(xs) - x0, max(ys) - y0)
+    if span <= 1e-9:
+        return None
+    return [[(x - x0) / span, (y - y0) / span] for x, y in pts]
+
+
+def clean_motif_input(points):
+    """Structural validation without unit-square assumptions — finite
+    [x, y] pairs, bounded count. Internal: the public cleaning path is
+    normalize_contour + clean_motif."""
+    if not hasattr(points, "__len__"):
+        return None
+    try:
+        pts = []
+        for pair in list(points)[:MOTIF_POINTS]:
+            x, y = float(pair[0]), float(pair[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return None
+            pts.append((x, y))
+        if len(pts) < 8:
+            return None
+        return pts
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def motif_key(points):
     """A short stable hash of a cleaned motif — the reference entries
     carry. Not reversible, not meaningful, just a name for a shape."""

@@ -129,6 +129,22 @@ class SettingsBridge:
             home = {"enabled": True, "persist": True,
                     "windows_opt_in": False, "fondness": True,
                     "paused": False}
+        experience = {}
+        try:
+            from ..experience.settings import normalize_experience
+            experience = normalize_experience(cfg.get("experience"))
+            xp = getattr(app, "experience", None)
+            if xp is not None:
+                experience["stats"] = xp.stats()
+        except Exception:
+            experience = {"enabled": True, "persist": True, "stats": {}}
+        creature = {}
+        try:
+            c = getattr(app, "creature", None)
+            if c is not None:
+                creature = c.describe()
+        except Exception:
+            creature = {}
         stardust = {}
         try:
             from ..stardust.settings import normalize_stardust
@@ -257,6 +273,8 @@ class SettingsBridge:
             "learning_question": self._learning_question(),
             "curiosity": curiosity,
             "home": home,
+            "experience": experience,
+            "creature": creature,
             "stardust": stardust,
         }
 
@@ -504,6 +522,74 @@ class SettingsBridge:
             self.app.open_home_map()
         except Exception:
             pass
+
+    def data_files(self) -> list:
+        """The trust audit — what exists on disk beside the config and
+        what each file honestly is. Read-only; sizes in bytes; missing
+        files reported absent rather than invented."""
+        import os
+        root = os.path.dirname(os.path.abspath(self.app.cfg.path))
+        honest = {
+            "config.json": "Your settings — every switch in this panel.",
+            "creature.json": "Who it is: species, name, when its life began. Nothing about you.",
+            "experience.json": "Its autobiographical memory — kinds of moments, never content.",
+            "home.json": "Familiar places as kind-prefixed cells. Never coordinates, titles or pixels.",
+            "den.json": "Its home world — the den's own local pieces, never desktop coordinates.",
+            "journal.json": "Difference entries — app-use facts, only because the journal is on.",
+            "awareness.json": "Bounded app-use baselines the difference engine compares against.",
+            "character.json": "Counted presentation quirks — observations, not approved facts.",
+            "curiosity.json": "Learned interests as abstract feature keys — only because persist is on.",
+            "mind.sqlite3": "Conversation memories you approved, and the learning tables.",
+        }
+        rows = []
+        for name, blurb in sorted(honest.items()):
+            path = os.path.join(root, name)
+            present = os.path.exists(path)
+            size = 0
+            if present:
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    pass
+            rows.append({"name": name, "present": present,
+                         "size": size, "blurb": blurb})
+        presets = os.path.join(root, "presets")
+        if os.path.isdir(presets):
+            try:
+                count = sum(1 for f in os.listdir(presets)
+                            if f.endswith(".json"))
+            except OSError:
+                count = 0
+            rows.append({"name": "presets/", "present": True,
+                         "size": count,
+                         "blurb": "Your custom trail presets."})
+        return rows
+
+    # ---------------------------------------------------- experience
+    def set_experience(self, key, value):
+        try:
+            return self.app.set_experience(key, value)
+        except Exception:
+            return False
+
+    def forget_experience(self) -> bool:
+        try:
+            return bool(self.app.forget_experience())
+        except Exception:
+            return False
+
+    def experience_data(self) -> dict:
+        try:
+            return self.app.experience_data()
+        except Exception:
+            return {}
+
+    def creature_data(self) -> dict:
+        try:
+            return self.app.creature_data()
+        except Exception:
+            return {"available": False, "adopted": False,
+                    "species": None, "name": "Dïffy"}
 
     # ------------------------------------------------------------- den
     def set_den_enabled(self, on=None) -> bool:

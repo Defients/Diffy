@@ -1,4 +1,11 @@
-"""The toy — a few safe scene objects with den-local scoot physics.
+"""The toy — safe scene objects with den-local scoot physics, v2.
+
+v1 was a few shards and one hardcoded weather machine. v2 generalizes:
+loose MATERIALS (pieces) and assembled INVENTIONS share the bench.
+Inventions are persistent wholes made through the creative grammar
+(`craft.py`) — what they are is data; what they do is an effect state
+machine driven by contact and time. Everything remains den-local,
+deterministic, and free of randomness — the creature supplies the noise.
 
 Pieces are small glow-shards the resident can push around. They know
 nothing about the desktop: positions are den-local (origin = the Den's
@@ -16,6 +23,8 @@ from __future__ import annotations
 
 import math
 
+from .craft import EFFECTS, blueprint, clean_invention
+
 PIECE_RADIUS = 11.0          # px, glow-shard core
 CONTACT_PAD = 30.0           # body radius margin that scoots a piece
 SNAP_DIST = 34.0             # centers closer than this click together
@@ -32,6 +41,135 @@ WEATHER_FLASH_S = 0.22       # one flash, gone before it can nag
 WEATHER_CLOUD_S = 2.1        # the little cloud gathers, holds, drifts
 WEATHER_COOLDOWN_S = 5.0     # a tap is an answer, not a loop
 WEATHER_TAP_SHOVE = 26.0     # below this a brush is not a tap
+
+
+class Invention:
+    """An assembled whole — persistent, scoot-able, answerable.
+
+    Identity and composition persist; effect state (timers, counts) is
+    session texture that never writes itself into continuity. The
+    weather machine's timers reproduce the legacy semantics exactly:
+    cooldown gates the answer, flash is instant-decay, cloud gathers
+    and drifts."""
+
+    __slots__ = ("iid", "bp", "x", "y", "vx", "vy", "rot",
+                 "materials", "motif", "params", "created",
+                 "flash_until", "cloud_until", "cooldown_until",
+                 "tap_count", "glow")
+
+    def __init__(self, iid, bp_key, x, y, *, materials=None, motif=None,
+                 params=None, created=None, rot=0.0):
+        self.iid = str(iid)
+        self.bp = str(bp_key)
+        self.x = float(x)
+        self.y = float(y)
+        self.vx = 0.0
+        self.vy = 0.0
+        self.rot = float(rot)
+        self.materials = dict(materials or {})
+        self.motif = dict(motif or {"type": "arc", "key": None})
+        self.params = dict(params or {})
+        self.created = dict(created or {})
+        # transient effect state — never persisted
+        self.flash_until = -1.0
+        self.cloud_until = -1.0
+        self.cooldown_until = -1.0
+        self.tap_count = 0
+        self.glow = 0.0             # constellation ambient intensity
+
+    @property
+    def effect(self):
+        spec = blueprint(self.bp)
+        return EFFECTS.get(spec["effect"]) if spec else None
+
+    @property
+    def kind(self):
+        """Renderer routing — the blueprint's effect class names the
+        visual family. Legacy readers asking 'weather' still work."""
+        spec = blueprint(self.bp)
+        return spec["effect"] if spec else "weather"
+
+    def tap(self, now):
+        """One touch answered. The legacy weather semantics verbatim:
+        flash + cloud + cooldown; chime shares the tap interaction with
+        its own channels. Proximity-effects ignore taps honestly."""
+        eff = self.effect
+        if eff is None or eff["interaction"] != "tap":
+            return False
+        if now < self.cooldown_until:
+            return False
+        cd = float(eff.get("cooldown_s", 0.0))
+        if self.effect_name == "weather":
+            self.flash_until = now + WEATHER_FLASH_S
+            self.cloud_until = now + WEATHER_CLOUD_S
+        else:
+            self.flash_until = now + 0.9     # chime ripple window
+        self.cooldown_until = now + cd if cd > 0 else now + 2.0
+        self.tap_count += 1
+        return True
+
+    @property
+    def effect_name(self):
+        spec = blueprint(self.bp)
+        return spec["effect"] if spec else "weather"
+
+    def fx(self, now):
+        """Presentation channels for the renderer — computed here so
+        the renderer never needs the den's clock. Weather channels
+        reproduce the legacy intensities bit-for-bit; the instance's
+        params ride along so composition shows."""
+        name = self.effect_name
+        if name == "weather":
+            flash = 0.0
+            if now < self.flash_until:
+                flash = max(0.0, (self.flash_until - now) /
+                            WEATHER_FLASH_S)
+            cloud = 0.0
+            if now < self.cloud_until:
+                remaining = self.cloud_until - now
+                age = WEATHER_CLOUD_S - remaining
+                cloud = min(1.0, age / 0.45) * \
+                    min(1.0, remaining / (WEATHER_CLOUD_S * 0.45))
+            return {"flash": min(1.0, flash), "cloud": min(1.0, cloud),
+                    "warmth": float(self.params.get("warmth", 0.35)),
+                    "pale": float(self.params.get("pale", 0.4))}
+        if name == "constellation":
+            # ambient, proximity-fed: glow follows presence, drifting
+            # points read the motif. No cooldown — it is a lamp, not
+            # a trick.
+            return {"glow": min(1.0, self.glow),
+                    "drift": (now % 1000.0),
+                    "warmth": float(self.params.get("warmth", 0.3)),
+                    "speed": float(self.params.get("speed", 1.0)),
+                    "size": float(self.params.get("size", 1.0))}
+        if name == "chime":
+            ripple = 0.0
+            if now < self.flash_until:
+                ripple = max(0.0, (self.flash_until - now) / 0.9)
+            return {"ripple": ripple,
+                    "warmth": float(self.params.get("warmth", 0.4)),
+                    "decay": float(self.params.get("decay", 1.0))}
+        return {}
+
+    def to_dict(self):
+        return {"iid": self.iid, "blueprint": self.bp,
+                "x": round(self.x, 1), "y": round(self.y, 1),
+                "rot": round(self.rot, 3),
+                "materials": dict(self.materials),
+                "motif": dict(self.motif),
+                "params": dict(self.params),
+                "created": dict(self.created)}
+
+    @classmethod
+    def from_row(cls, row, w, h):
+        clean = clean_invention(row, w, h)
+        if clean is None:
+            return None
+        inv = cls(clean["iid"], clean["blueprint"], clean["x"], clean["y"],
+                  materials=clean["materials"], motif=clean["motif"],
+                  params=clean["params"], created=clean["created"],
+                  rot=clean["rot"])
+        return inv
 
 
 class Piece:
@@ -83,11 +221,18 @@ class ToyWorld:
         self.weather_flash_until = -1.0
         self.weather_cloud_until = -1.0
         self.weather_cooldown_until = -1.0
-        self.weather_tap_count = 0      # session-only; the flash count
-                                        # is not continuity, just texture
+        self._legacy_tap_count = 0      # legacy loose-piece taps only
+        self.inventions = []            # assembled wholes (objects v2)
 
     # ------------------------------------------------------- the making
     def weather_piece(self):
+        """Legacy seam — the weather machine, wherever it lives. v2
+        keeps weather INVENTIONS in their own list; pre-migration
+        saves may still carry a weather PIECE. Either way the caller's
+        weather machine answers through one honest object."""
+        for inv in self.inventions:
+            if inv.effect_name == "weather":
+                return inv
         for p in self.pieces:
             if p.kind == WEATHER_KIND:
                 return p
@@ -114,22 +259,76 @@ class ToyWorld:
         self._rebuild_offsets()
         return toy
 
+    def assemble(self, bp_key, *, materials=None, motif=None, params=None,
+                 created=None):
+        """The v2 transformation, same atomic discipline as the legacy
+        snap: the loose pieces on the bench become one invention where
+        they lay — one call, one object, no intermediate state. Returns
+        the invention, or None when the bench is empty."""
+        if len(self.pieces) < 2:
+            return None
+        spec = blueprint(bp_key)
+        if spec is None:
+            return None
+        cx = sum(p.x for p in self.pieces) / len(self.pieces)
+        cy = sum(p.y for p in self.pieces) / len(self.pieces)
+        m = PIECE_RADIUS + 8.0
+        existing = {inv.iid for inv in self.inventions}
+        n = 1
+        while "inv_%d" % n in existing:
+            n += 1
+        inv = Invention("inv_%d" % n, bp_key,
+                        min(max(cx, m), max(m, self.w - m)),
+                        min(max(cy, m), max(m, self.h - m)),
+                        materials=materials or dict(spec["materials"]),
+                        motif=motif, params=params, created=created)
+        self.inventions.append(inv)
+        self.pieces = []
+        self.clusters = {}
+        self._rebuild_offsets()
+        return inv
+
     def tap_weather(self, now):
         """One tap answered: the flash, then the little cloud. Returns
         False while the toy is cooling down or absent — a tap is an
-        answer, never a loop."""
-        if self.weather_piece() is None or now < self.weather_cooldown_until:
+        answer, never a loop. v2: the weather machine is an invention
+        with its own state machine; the legacy loose-piece path still
+        answers exactly as it always did."""
+        piece = self.weather_piece()
+        if piece is None:
+            return False
+        if isinstance(piece, Invention):
+            # the invention counts its own answers — the world's
+            # weather_tap_count derives them (see the property below)
+            return piece.tap(now)
+        if now < self.weather_cooldown_until:
             return False
         self.weather_flash_until = now + WEATHER_FLASH_S
         self.weather_cloud_until = now + WEATHER_CLOUD_S
         self.weather_cooldown_until = now + WEATHER_COOLDOWN_S
-        self.weather_tap_count += 1
+        self._legacy_tap_count += 1
         return True
+
+    @property
+    def weather_tap_count(self):
+        """Session tap count however the machine is embodied — legacy
+        loose piece plus every weather invention. Session texture only,
+        never continuity: the runtime uses it purely as a change
+        detector for the tap event."""
+        return self._legacy_tap_count + sum(
+            inv.tap_count for inv in self.inventions
+            if inv.effect_name == "weather")
 
     def weather_fx(self, now):
         """Presentation intensities for the renderer: how visible the
         flash and cloud are right now, 0..1 — computed here so the
-        renderer never needs the den's clock."""
+        renderer never needs the den's clock. Bit-for-bit the legacy
+        channels whether the machine is an invention or a legacy piece."""
+        piece = self.weather_piece()
+        if isinstance(piece, Invention):
+            fx = piece.fx(now)
+            return {"flash": fx.get("flash", 0.0),
+                    "cloud": fx.get("cloud", 0.0)}
         flash = 0.0
         if now < self.weather_flash_until:
             flash = max(0.0, (self.weather_flash_until - now) /
@@ -187,7 +386,19 @@ class ToyWorld:
         for p in self.pieces:
             for bx, by, bspeed, bradius in all_bodies:
                 self._contact(p, dt, (bx, by), bspeed, bradius, now=now)
-        for p in self.pieces:
+        # inventions share the bench's physics — scooted by contact,
+        # damped by the same friction, walled by the same room. Their
+        # interactions answer through their own effect machines.
+        for inv in self.inventions:
+            nearest_d = 1e9
+            for bx, by, bspeed, bradius in all_bodies:
+                self._contact_invention(inv, dt, (bx, by), bspeed,
+                                        bradius, now=now)
+                d = math.hypot(inv.x - bx, inv.y - by)
+                nearest_d = min(nearest_d, d)
+            self._feed_ambient(inv, dt, nearest_d)
+        movable = self.pieces + self.inventions
+        for p in movable:
             damp = math.exp(-dt * FRICTION)
             p.vx *= damp
             p.vy *= damp
@@ -201,6 +412,46 @@ class ToyWorld:
             self._walls(p)
         self._cluster_springs(dt)
         self._snaps()
+
+    def _contact_invention(self, inv, dt, body_local, body_speed,
+                           body_radius, now=None):
+        """A body's touch on an invention: the same soft shove pieces
+        feel, plus the interaction the object's effect declares — a tap
+        answered once, or presence feeding a lamp."""
+        if body_local is None:
+            return
+        dx = inv.x - float(body_local[0])
+        dy = inv.y - float(body_local[1])
+        d = math.hypot(dx, dy)
+        reach = PIECE_RADIUS + body_radius * 0.55 + CONTACT_PAD * 0.4
+        if d >= reach:
+            return
+        if d < 1e-3:
+            nx, ny = 1.0, 0.0
+        else:
+            nx, ny = dx / d, dy / d
+        overlap = (reach - d) / reach
+        shove = overlap * (40.0 + body_speed * 0.55)
+        inv.vx += nx * shove
+        inv.vy += ny * shove
+        eff = inv.effect
+        if eff is not None and now is not None and \
+                eff["interaction"] == "tap" and shove >= WEATHER_TAP_SHOVE:
+            inv.tap(now)
+
+    def _feed_ambient(self, inv, dt, nearest_d):
+        """Proximity-interactive inventions breathe with presence:
+        glow gathers while anyone is near, settles when the room is
+        still. Slow enough to read as alive, never a beacon."""
+        eff = inv.effect
+        if eff is None or eff["interaction"] != "proximity":
+            return
+        near = 90.0
+        if nearest_d < near:
+            inv.glow = min(1.0, inv.glow + dt * 0.5 *
+                           (1.0 - nearest_d / near + 0.3))
+        else:
+            inv.glow = max(0.15, inv.glow - dt * 0.08)
 
     def _contact(self, p, dt, body_local, body_speed, body_radius, now=None):
         if body_local is None:
@@ -302,7 +553,8 @@ class ToyWorld:
     # ---------------------------------------------------- persistence
     def to_dict(self):
         return {"pieces": [p.to_dict() for p in self.pieces],
-                "next_group": self._next_group}
+                "next_group": self._next_group,
+                "inventions": [inv.to_dict() for inv in self.inventions]}
 
     @classmethod
     def from_dict(cls, w, h, data):
@@ -327,4 +579,10 @@ class ToyWorld:
                                     world._next_group)
         except (TypeError, ValueError):
             pass
+        for row in (data or {}).get("inventions") or ():
+            inv = Invention.from_row(row, w, h)
+            if inv is not None and \
+                    all(i.iid != inv.iid for i in world.inventions):
+                if len(world.inventions) < 8:    # bounded bench
+                    world.inventions.append(inv)
         return world

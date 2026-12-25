@@ -646,12 +646,14 @@ class TestFirstMaking(unittest.TestCase):
         # ordering: the snap precedes the tap, the tap precedes done
         self.assertLess(names.index("build_snap"), names.index("weather_tap"))
         self.assertLess(names.index("weather_tap"), names.index("build_done"))
-        # exactly one object, recognizably the toy — nothing duplicated,
-        # nothing missing
-        self.assertEqual(len(rt.toy.pieces), 1)
-        piece = rt.toy.pieces[0]
+        # exactly one object, recognizably the machine — nothing
+        # duplicated, nothing missing. Objects v2: the machine is an
+        # invention, the bench's loose pieces consumed in the snap.
+        self.assertEqual(len(rt.toy.pieces), 0)
+        self.assertEqual(len(rt.toy.inventions), 1)
+        piece = rt.toy.inventions[0]
         self.assertEqual(piece.kind, "weather")
-        self.assertEqual(piece.pid, "weather_toy")
+        self.assertEqual(piece.bp, "weather_machine")
         # on the bench: the making zone of the floor
         w, h = rt.frame_size()
         self.assertGreater(piece.y, h * 0.5)
@@ -660,8 +662,11 @@ class TestFirstMaking(unittest.TestCase):
         # persisted as one object already at snap time — no close needed
         with open(self.path, encoding="utf-8") as _f:
             saved = json.load(_f)
-        kinds = [(p["id"], p["kind"]) for p in saved["toy"]["pieces"]]
-        self.assertEqual(kinds, [("weather_toy", "weather")])
+        self.assertEqual(saved["toy"]["pieces"], [])
+        invs = [(i["iid"], i["blueprint"])
+                for i in saved["toy"]["inventions"]]
+        self.assertEqual(len(invs), 1)
+        self.assertEqual(invs[0][1], "weather_machine")
 
     def test_interrupted_build_reopens_consistent(self):
         """Exit mid-gather: the pieces are displaced but they are still
@@ -705,27 +710,27 @@ class TestFirstMaking(unittest.TestCase):
         _drive(rt2, sim2, 6.0, tstate2)
         seen2 = self._drive_events(rt2, sim2, 45.0, tstate2)
         self.assertIn("build_snap", [e for _, e in seen2])
-        self.assertEqual(len(rt2.toy.pieces), 1)
-        self.assertEqual(rt2.toy.pieces[0].kind, "weather")
+        self.assertEqual(len(rt2.toy.inventions), 1)
+        self.assertEqual(rt2.toy.inventions[0].kind, "weather")
 
     def test_restart_after_completion_no_replay_no_duplication(self):
         rt, sim, tstate = self._home_runtime()
         self._drive_events(rt, sim, 45.0, tstate)
-        self.assertEqual(len(rt.toy.pieces), 1)
-        x0, y0 = rt.toy.pieces[0].x, rt.toy.pieces[0].y
+        self.assertEqual(len(rt.toy.inventions), 1)
+        x0, y0 = rt.toy.inventions[0].x, rt.toy.inventions[0].y
         rt.close(sim)
-        # reopen — the same toy in the same spot, the build silent
+        # reopen — the same machine in the same spot, the build silent
         rt2 = DenRuntime(DenStore(self.path))
         rt2.enabled = True
         rt2.set_form_provider(lambda: "piv")
         union2 = Region([Rect(0, 0, 2560, 1440)])
         sim2 = Sim(union2, seed=11, center=(2200.0, 1200.0))
         rt2.open(sim2, union2, [Rect(0, 0, 2560, 1440)])
-        self.assertEqual(len(rt2.toy.pieces), 1)
-        piece = rt2.toy.pieces[0]
+        self.assertEqual(len(rt2.toy.inventions), 1)
+        piece = rt2.toy.inventions[0]
         self.assertEqual(piece.kind, "weather")
         self.assertAlmostEqual(piece.x, x0, delta=1.0,
-                               msg="the toy moved — not the same bench spot")
+                               msg="the machine moved — not the same spot")
         self.assertAlmostEqual(piece.y, y0, delta=1.0)
         tstate2 = {"t": 0.0}
         _drive(rt2, sim2, 6.0, tstate2)
@@ -733,7 +738,8 @@ class TestFirstMaking(unittest.TestCase):
         names = [e for _, e in seen]
         self.assertNotIn("build_started", names)
         self.assertNotIn("build_snap", names)
-        self.assertEqual(len(rt2.toy.pieces), 1, "pieces duplicated")
+        self.assertEqual(len(rt2.toy.inventions), 1,
+                         "inventions duplicated")
 
     def test_prechange_save_loads_and_builds(self):
         """A Den-I save — written before the making existed — must load
@@ -744,7 +750,7 @@ class TestFirstMaking(unittest.TestCase):
         self.assertEqual(len(rt.toy.pieces), 3)
         seen = self._drive_events(rt, sim, 45.0, tstate)
         self.assertIn("build_snap", [e for _, e in seen])
-        self.assertEqual(len(rt.toy.pieces), 1)
+        self.assertEqual(len(rt.toy.inventions), 1)
 
     def test_builder_uses_no_companion_rng(self):
         """The beat is scripted: builder ticks may touch only the

@@ -12,8 +12,51 @@ from __future__ import annotations
 import os
 
 from ..difference.store import _load, atomic_json
+from ..migrations import load_migrated
 
-SCHEMA = 1
+SCHEMA = 2
+
+
+def _migrate_1_to_2(data):
+    """Schema 1 -> 2: the weather machine becomes an invention.
+
+    Bit-for-bit continuity: position, rotation and identity survive;
+    the all-shard composition with default parameters reproduces the
+    exact legacy appearance; loose pieces are untouched. A den that
+    never finished its toy changes nothing but the stamp."""
+    out = dict(data)
+    toy = dict(out.get("toy") or {})
+    pieces = list(toy.get("pieces") or [])
+    inventions = list(toy.get("inventions") or [])
+    kept = []
+    n = len(inventions) + 1
+    for piece in pieces:
+        if isinstance(piece, dict) and piece.get("kind") == "weather":
+            while any(isinstance(i, dict) and
+                      i.get("iid") == "inv_%d" % n for i in inventions):
+                n += 1
+            inventions.append({
+                "iid": "inv_%d" % n,
+                "blueprint": "weather_machine",
+                "x": piece.get("x"), "y": piece.get("y"),
+                "rot": piece.get("rot", 0.0),
+                "materials": {"shard": 3},
+                "motif": {"type": "arc", "key": None},
+                # the legacy temper: defaults calibrated so the migrated
+                # machine looks and answers exactly as it always did
+                "params": {"warmth": 0.35, "pale": 0.4, "temper": 1.0},
+                "created": {},
+            })
+            n += 1
+        else:
+            kept.append(piece)
+    toy["pieces"] = kept
+    toy["inventions"] = inventions
+    out["toy"] = toy
+    return out
+
+
+MIGRATIONS = {1: _migrate_1_to_2}
 DEFAULT_SIZE = (560, 420)
 
 _DEFAULTS = {
@@ -53,6 +96,7 @@ def normalize_world(data):
                 out["size"] = [w, h]
         except (TypeError, ValueError):
             pass
+    out["toy"]["inventions"] = []
     toy = (data or {}).get("toy")
     if isinstance(toy, dict):
         pieces = toy.get("pieces")
@@ -63,6 +107,10 @@ def normalize_world(data):
             out["toy"]["next_group"] = max(1, int(toy.get("next_group", 1)))
         except (TypeError, ValueError):
             pass
+        invs = toy.get("inventions")
+        if isinstance(invs, list):
+            out["toy"]["inventions"] = [
+                i for i in invs[:8] if isinstance(i, dict)]
     return out
 
 
@@ -76,7 +124,7 @@ class DenStore:
     def load(self):
         if not self.path or not os.path.exists(self.path):
             return normalize_world(dict(_DEFAULTS))
-        data = _load(self.path)
+        data, _info = load_migrated(self.path, SCHEMA, MIGRATIONS)
         if not isinstance(data, dict):
             return normalize_world(dict(_DEFAULTS))
         return normalize_world(data)

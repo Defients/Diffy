@@ -201,6 +201,8 @@ class DiffyApp:
         self.den_window = None          # platform DenWindow (setup, lazy)
         self.den_chooser = None         # Tk chooser panel (ui/den_chooser)
         self._den_save_next = 0.0       # dirty-flush cadence
+        self._expedition_last = 0.0     # wall time of the last trip
+        self._expedition_eval_next = 0.0
         # The Expression Room: every channel's "can it express?" hold,
         # evaluated once per frame and shared. Probes stay lazy — this
         # first room costs nothing until something asks it.
@@ -1473,6 +1475,12 @@ class DiffyApp:
             rt = DenRuntime(store)
             rt.enabled = True
             rt.set_form_provider(lambda: self.cfg.get("den.form"))
+            rt.set_creation_provider(self._creation_plan)
+            rt.set_species_provider(
+                lambda: getattr(getattr(self, "creature", None),
+                                "species", None))
+            rt.set_restock_provider(self._restock_kinds)
+            rt.set_motif_resolver(self._motif_points_for)
             self.den = rt
             try:
                 from .platform_win.den_window import DenWindow
@@ -1490,6 +1498,124 @@ class DiffyApp:
             self.den = None
             self.den_window = None
         return self.den
+
+    # ------------------------------------------------- the creative mind
+    def _creation_species(self):
+        """The effective maker: the adopted species, or the den form in
+        a pre-adoption den (the legacy path — form was all there was)."""
+        try:
+            species = getattr(getattr(self, "creature", None),
+                              "species", None)
+        except Exception:
+            species = None
+        if species:
+            return species
+        try:
+            form = self.cfg.get("den.form")
+        except Exception:
+            form = None
+        return form if form in ("que", "piv", "glim") else None
+
+    def _creation_plan(self, toy):
+        """The Den asks what its resident would make. Everything the
+        plan carries traces to a life: species affinities, the bench's
+        physical truth, the treasury's traded lines, the census of
+        moments lived, the history of things already standing.
+
+        Legacy continuity: an unadopted pre-VITATRIX den keeps the
+        exact piv/weather behavior it has always had — identity
+        precedes creation, but what was already true stays true."""
+        try:
+            species = getattr(getattr(self, "creature", None),
+                              "species", None)
+        except Exception:
+            species = None
+        if not species:
+            # the legacy policy exactly: piv form, no machine yet
+            try:
+                if self.cfg.get("den.form") == "piv" and \
+                        toy.weather_piece() is None:
+                    return {"blueprint": "weather_machine",
+                            "materials": {"shard": 2, "ember": 1},
+                            "motif": {"type": "arc", "key": None},
+                            "params": {"warmth": 0.35, "pale": 0.4,
+                                       "temper": 1.0},
+                            "created": {}}
+            except Exception:
+                pass
+            return None
+        try:
+            from .creature.create import plan_creation
+            bench_kinds = [p.kind for p in toy.pieces]
+            history = {inv.bp for inv in toy.inventions}
+            treasury_keys = []
+            inspiration = {}
+            seed = 0
+            bond = 0.0
+            book = getattr(self, "experience", None)
+            if book is not None:
+                try:
+                    treasury_keys = sorted(book.motifs.keys())
+                except Exception:
+                    treasury_keys = []
+                try:
+                    inspiration = dict(book.counts)
+                    seed = sum(book.counts.values())
+                except Exception:
+                    inspiration = {}
+            try:
+                home = getattr(self, "home", None)
+                bond = float(home.bond_score()) if home is not None else 0.0
+            except Exception:
+                bond = 0.0
+            seed += len(history) * 7
+            import time as _time
+            return plan_creation(
+                species, bench_kinds=bench_kinds,
+                treasury_keys=treasury_keys, history=history,
+                inspiration=inspiration, seed=seed, bond=bond,
+                wall_t=_time.time())
+        except Exception:
+            log.exception("creation plan failed — the bench stays quiet")
+            return None
+
+    def _restock_kinds(self, n):
+        """What the creature brings home: species-weighted material
+        taste, deterministic per bench state — the den's own little
+        geology of preference."""
+        species = self._creation_species()
+        weights = {"shard": 1.0, "ember": 1.0, "silk": 1.0}
+        try:
+            from .creature.species import species_spec
+            spec = species_spec(species)
+            if spec is not None:
+                weights.update((spec.get("crafting") or {})
+                               .get("materials") or {})
+        except Exception:
+            pass
+        # deterministic cycling weighted by taste — no rng anywhere
+        order = sorted(weights, key=lambda k: -weights[k])
+        out = []
+        i = 0
+        while len(out) < n:
+            out.append(order[i % len(order)])
+            i += 1
+        return out
+
+    def _motif_points_for(self, key):
+        """The bridge into the treasury: a motif key becomes the
+        normalized contour the object redraws. Missing keys resolve to
+        nothing — the object falls back on book-learned geometry."""
+        book = getattr(self, "experience", None)
+        if book is None or not key:
+            return None
+        try:
+            row = book.motif(key)
+        except Exception:
+            return None
+        if not row:
+            return None
+        return row.get("pts")
 
     def _apply_form_visuals(self):
         """Form presentation channel: the cast palette applies live to
@@ -1526,11 +1652,99 @@ class DiffyApp:
         except Exception:
             log.exception("form palette apply failed")
 
+    def _maybe_expedition(self, now, rt):
+        """The creature decides to go make something. All the gates in
+        order: the owner's permission, an adopted identity, a live
+        making urge, the owner honestly away, expeditions paced. When
+        every gate passes the commute begins — and what happens then is
+        exactly what happens whenever the creature is home with a ready
+        bench: the room's own machinery, no special magic."""
+        import time as _time
+        if now < self._expedition_eval_next:
+            return
+        self._expedition_eval_next = now + 5.0     # evaluate at 0.2 Hz
+        try:
+            if not self.cfg.get("den.expeditions", True):
+                return
+        except Exception:
+            return
+        try:
+            species = getattr(getattr(self, "creature", None),
+                              "species", None)
+        except Exception:
+            species = None
+        if not species:
+            return                       # identity precedes creation
+        book = getattr(self, "experience", None)
+        if book is None:
+            return
+        try:
+            from .creature.motivation import (expedition_ready,
+                                              making_readiness,
+                                              meaningful_moments)
+            # the bench's truth whether or not the room is open: the
+            # live toy when it exists, the persisted world otherwise.
+            # A fresh meet-done den with nothing persisted yet holds
+            # the opening arrangement — three pieces, as the scene
+            # leaves them.
+            if rt.toy is not None:
+                materials = len(rt.toy.pieces)
+                inventions = list(rt.toy.inventions)
+            else:
+                toy_row = (rt.world or {}).get("toy") or {}
+                pieces = toy_row.get("pieces") or []
+                inv_rows = toy_row.get("inventions") or []
+                if not pieces and not inv_rows and \
+                        (rt.world or {}).get("meet_done"):
+                    materials = 3          # the opening arrangement
+                else:
+                    materials = len(pieces)
+                inventions = list(inv_rows)
+            counts = dict(book.counts)
+            history = len(inventions)
+            last = None
+            if history and rt.toy is not None and rt.toy.inventions:
+                # the meaningful-moment census at the latest making —
+                # carried in the object's own creation record
+                try:
+                    latest = max(
+                        rt.toy.inventions,
+                        key=lambda i: i.created.get("t", 0.0))
+                    last = meaningful_moments(
+                        (latest.created or {}).get("inspiration") or {})
+                except Exception:
+                    last = None
+            readiness = making_readiness(
+                adopted=True, counts=counts,
+                materials=materials, history=history,
+                moments_at_last_make=last)
+            idle = 0.0
+            try:
+                idle = float(idle_seconds())
+            except Exception:
+                idle = 0.0
+            since_last = (_time.time() - self._expedition_last) \
+                if self._expedition_last else 1e9
+            if not expedition_ready(
+                    readiness, idle_s=idle,
+                    since_last_expedition=since_last,
+                    first_expedition=not history and
+                    self._expedition_last == 0.0):
+                return
+            if rt.expedition(self.sim, self.region, self.region.rects):
+                self._expedition_last = _time.time()
+                log.info("den: expedition — the creature went home "
+                         "to make something (%s)",
+                         readiness.get("why", ""))
+        except Exception:
+            log.exception("expedition evaluation failed — staying out")
+
     def _tick_den(self, now, dt):
         rt = self.den
         if rt is None:
             return
         try:
+            self._maybe_expedition(now, rt)
             rt.tick(now, dt, self.sim)
             for e in rt.events:
                 log.info("den: %s", e)
@@ -1538,6 +1752,11 @@ class DiffyApp:
                     # the first making — the weather toy whole. A
                     # milestone wherever it happens in a creature's life.
                     self.experience.note("den_build")
+                if e.startswith("made:") and self.experience is not None:
+                    # every making is a milestone in the life — the
+                    # object it produced carries the why in its own
+                    # creation record; the memory marks that it happened
+                    self.experience.note("invention")
             rt.events.clear()
             if rt.chooser_requested:
                 self._open_den_chooser()
@@ -1683,8 +1902,36 @@ class DiffyApp:
         return True
 
     def den_state(self) -> dict:
-        """Inspectability for the Nest: what the Den is, honestly."""
+        """Inspectability for the Nest: what the Den is, honestly —
+        including what has been made there and the story each thing
+        tells. Stories are deterministic template prose over creation
+        records; nothing is embellished and nothing private appears."""
         rt = self.den
+        inventions = []
+        if rt is not None and rt.toy is not None:
+            import time as _time
+            name = None
+            adoption_t = None
+            try:
+                creature = getattr(self, "creature", None)
+                name = getattr(creature, "name", None)
+                adoption_t = getattr(creature, "born", None)
+            except Exception:
+                pass
+            try:
+                from .creature.story import age_phrase, creation_story
+                for inv in rt.toy.inventions:
+                    row = inv.to_dict()
+                    inventions.append({
+                        "blueprint": inv.bp,
+                        "story": creation_story(
+                            row, creature_name=name,
+                            adoption_t=adoption_t),
+                        "age": age_phrase((inv.created or {}).get("t"),
+                                          _time.time()),
+                    })
+            except Exception:
+                pass
         return {
             "enabled": bool(self.cfg.get("den.enabled", False)),
             "open": bool(self.cfg.get("den.open", False)),
@@ -1694,7 +1941,21 @@ class DiffyApp:
                 if rt is not None else False,
             "pieces": len(rt.toy.pieces)
                 if rt is not None and rt.toy is not None else 0,
+            "inventions": inventions,
+            "expeditions": bool(self.cfg.get("den.expeditions", True)),
         }
+
+    def set_den_expeditions(self, on=None) -> bool:
+        """The creature's license to go home and make things on its
+        own initiative. Owner-sovereign like every permission; the
+        Trust ledger mirrors it."""
+        cur = bool(self.cfg.get("den.expeditions", True))
+        new = (not cur) if on is None else bool(on)
+        if new == cur:
+            return cur
+        self.cfg.set("den.expeditions", new)
+        self._bump()
+        return new
 
     def den_replay_meet(self) -> bool:
         if self.den is None:

@@ -12,6 +12,11 @@ DEFAULT_DEN = {
     "enabled": False,        # master gate — off means zero cost
     "open": False,           # reopen the Den on launch (persisted intent)
     "form": None,            # None | "que" | "piv" | "glim"
+    # the creature may commute home on its own initiative to make
+    # things while the owner is away — bounded, inspectable, never
+    # during use. On by default: autonomous creation is the point of
+    # the creature, and the Trust ledger shows the switch honestly.
+    "expeditions": True,
 }
 
 FORM_KEYS = ("que", "piv", "glim")
@@ -22,7 +27,7 @@ def normalize_den(data):
     out = dict(DEFAULT_DEN)
     if not isinstance(data, dict):
         return out
-    for key in ("enabled", "open"):
+    for key in ("enabled", "open", "expeditions"):
         if isinstance(data.get(key), bool):
             out[key] = data[key]
     form = data.get("form")

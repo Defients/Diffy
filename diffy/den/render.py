@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..render.rasterizer import Rasterizer
+from .craft import MATERIALS
 
 ACTOR_VIEW = 176                  # actor viewport square, px
 BURST_LIFE = 0.9                  # s of catch-flash
@@ -37,6 +38,41 @@ def _composite(dst, src, dx, dy, alpha=1.0):
     out[..., :3] = sub[..., :3] + out[..., :3] * inv
     out[..., 3:4] = sub[..., 3:4] + out[..., 3:4] * inv
     dst[y0:y1, x0:x1] = np.clip(out, 0, 255).astype(np.uint8)
+
+
+def motif_points(motif_type, n=18, contour=None):
+    """Normalized point sets for the pattern language, unit square.
+
+    Primitives are parametric; a traded contour passes through as the
+    owner's own line — quantized, placeless, scaleless, exactly as the
+    treasury keeps it. The renderer scales the unit square into the
+    object's drift region; no position or size of the original gesture
+    ever survives."""
+    import math as _m
+    if motif_type == "traded" and contour:
+        pts = [(float(x), float(y)) for x, y in contour[:n]]
+        if len(pts) >= 4:
+            return pts
+    pts = []
+    if motif_type == "spiral":
+        for i in range(n):
+            t = i / max(1, n - 1)
+            ang = t * 2.4 * 2 * _m.pi
+            r = 0.08 + 0.42 * t
+            pts.append((0.5 + _m.cos(ang) * r, 0.5 + _m.sin(ang) * r))
+    elif motif_type == "lattice":
+        side = int(_m.sqrt(n)) or 1
+        for i in range(n):
+            row, col = divmod(i, side)
+            pts.append((0.15 + 0.7 * (col / max(1, side - 1)),
+                        0.15 + 0.7 * ((row % side) / max(1, side - 1))))
+    else:  # arc — the default sweep
+        for i in range(n):
+            t = i / max(1, n - 1)
+            ang = _m.pi * (0.15 + 0.7 * t)
+            pts.append((0.5 + 0.42 * _m.cos(ang),
+                        0.62 - 0.42 * _m.sin(ang)))
+    return pts
 
 
 class DenRenderer:
@@ -120,8 +156,17 @@ class DenRenderer:
         sharp = body ** 1.6
         halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2), 0.0, 1.0) ** 1.8 * 0.35
         a = np.clip(sharp + halo, 0.0, 1.0)
-        rgb = {"spark": (1.0, 0.88, 0.55),
-               "shard": (0.62, 0.78, 1.0)}.get(kind, (0.62, 0.78, 1.0))
+        if kind == "spark":
+            rgb = (1.0, 0.88, 0.55)
+        else:
+            rgb = MATERIALS.get(kind, MATERIALS["shard"])["rgb"]
+            grain = MATERIALS.get(kind, MATERIALS["shard"])["grain"]
+            if grain == "soft":
+                # silk reads softer — the same diamond under a heavier
+                # halo, edges breathing instead of cut
+                halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2),
+                               0.0, 1.0) ** 1.4 * 0.5
+                a = np.clip(sharp * 0.7 + halo, 0.0, 1.0)
         img = np.zeros((s, s, 4), np.float32)
         img[..., 0] = rgb[2] * 255.0 * a
         img[..., 1] = rgb[1] * 255.0 * a
@@ -236,6 +281,153 @@ class DenRenderer:
         self._piece_sprites[("fx_bolt", 0)] = spr
         return spr
 
+    # ------------------------------------------------------- inventions
+    def _invention_sprite(self, desc):
+        """One sprite per (blueprint, rot bucket, composition bucket).
+
+        The weather machine's palette is parameterized by composition:
+        warmth deepens the bolt, pale lifts the cloud — and at the
+        legacy defaults (warmth 0.35, pale 0.4) the colors are EXACTLY
+        the machine it has always been."""
+        bp = desc.get("bp", "weather_machine")
+        bucket = int(round(float(desc.get("rot", 0.0)) * 4.0)) % 16
+        warmth = float(desc.get("fx", {}).get("warmth",
+                     desc.get("params", {}).get("warmth", 0.35)))
+        pale = float(desc.get("fx", {}).get("pale",
+                    desc.get("params", {}).get("pale", 0.4)))
+        pq = (int(round(warmth * 8)), int(round(pale * 8)))
+        key = ("inv", bp, bucket, pq)
+        spr = self._piece_sprites.get(key)
+        if spr is not None:
+            return spr
+        if bp == "constellation_vessel":
+            spr = self._vessel_sprite(bucket, warmth)
+        elif bp == "chime_column":
+            spr = self._chime_sprite(bucket, warmth)
+        else:
+            spr = self._weather_machine_sprite(bucket, warmth, pale)
+        self._piece_sprites[key] = spr
+        return spr
+
+    def _weather_machine_sprite(self, bucket, warmth, pale):
+        """The reference machine — the legacy silhouette verbatim, with
+        the bolt and cloud tinted by composition. At warmth 0.35 /
+        pale 0.4 every channel reproduces the legacy sprite exactly."""
+        s = 64
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        a0 = bucket / 16.0 * 2 * np.pi
+        xr = xx * np.cos(a0) + yy * np.sin(a0)
+        yr = -xx * np.sin(a0) + yy * np.cos(a0)
+        cy = -11.0
+        d_cloud = np.full_like(xr, 99.0, dtype=np.float32)
+        for bx, by, br in ((-7.5, cy + 2.5, 9.5), (0.0, cy - 2.0, 11.0),
+                           (7.5, cy + 2.5, 9.0), (0.0, cy + 6.0, 10.5)):
+            d_cloud = np.minimum(
+                d_cloud, np.hypot(xr - bx, yr - by) / br)
+        cloud = np.clip(1.0 - d_cloud, 0.0, 1.0) ** 1.05
+        bx_mask = np.clip(1.0 - (np.abs(xr) - 5.5) / 4.0, 0.0, 1.0)
+        by_mask = np.clip(1.0 - (np.abs(yr - 13.0) - 3.0) / 3.5, 0.0, 1.0)
+        base = np.clip(bx_mask * by_mask, 0.0, 1.0) ** 1.2
+        d_bolt = np.abs(xr) / 4.0 + np.abs(yr - 4.0) / 6.5
+        bolt = np.clip(1.0 - d_bolt, 0.0, 1.0) ** 1.4
+        halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2), 0.0, 1.0) ** 1.9 * 0.30
+        # composition tinting — legacy-exact at the defaults
+        wt = min(1.0, max(0.0, (warmth - 0.35) / 0.6))
+        bolt_rgb = (1.0, 0.82 - 0.20 * wt, 0.38 - 0.16 * wt)
+        pt = min(1.0, max(0.0, (pale - 0.4) / 0.5))
+        cloud_rgb = (0.82 + 0.10 * pt, 0.88 + 0.06 * pt, 1.0)
+        img = np.zeros((s, s, 4), np.float32)
+        for mask, rgb in ((base, (0.42, 0.48, 0.66)),
+                          (cloud, cloud_rgb),
+                          (bolt, bolt_rgb)):
+            img[..., 0] = np.maximum(img[..., 0], rgb[2] * 255.0 * mask)
+            img[..., 1] = np.maximum(img[..., 1], rgb[1] * 255.0 * mask)
+            img[..., 2] = np.maximum(img[..., 2], rgb[0] * 255.0 * mask)
+        a = np.clip(cloud + base * 0.9 + bolt + halo, 0.0, 1.0)
+        img[..., 3] = a * 255.0
+        img[..., :3] = img[..., :3] * (img[..., 3:4] / 255.0)
+        return img.astype(np.uint8)
+
+    def _vessel_sprite(self, bucket, warmth):
+        """The constellation vessel: a still hoop of four material
+        motes with a hollow, glimmering heart. Where the weather
+        machine is a little house, this is a little orrery — round,
+        open, quietly turning."""
+        s = 64
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        a0 = bucket / 16.0 * 2 * np.pi * 0.25   # slow turn
+        xr = xx * np.cos(a0) + yy * np.sin(a0)
+        yr = -xx * np.sin(a0) + yy * np.cos(a0)
+        ring_r = 14.0
+        # four motes seated on the ring — large enough to read at a
+        # glance; the vessel is furniture, not filigree
+        body = np.zeros_like(xr)
+        for k in range(4):
+            ang = k / 4.0 * 2 * np.pi + 0.4
+            mx, my = np.cos(ang) * ring_r, np.sin(ang) * ring_r
+            d = np.hypot(xr - mx, yr - my) / 7.0
+            body = np.maximum(body, np.clip(1.0 - d, 0.0, 1.0) ** 1.15)
+        # the hoop itself — visible structure between the motes
+        hoop = np.clip(1.0 - np.abs(np.hypot(xr, yr) - ring_r) / 3.0,
+                       0.0, 1.0) ** 1.6 * 0.55
+        # the hollow heart glimmers — the promise of the light it holds
+        heart = np.clip(1.0 - np.hypot(xr, yr) / 8.5, 0.0, 1.0) ** 1.8 * 0.8
+        halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2), 0.0, 1.0) ** 1.9 * 0.34
+        cool = (0.62, 0.78, 1.0)
+        warm = (1.0, 0.72, 0.42)
+        wt = min(1.0, max(0.0, (warmth - 0.3) / 0.6))
+        mote_rgb = tuple(cool[i] + (warm[i] - cool[i]) * wt for i in range(3))
+        img = np.zeros((s, s, 4), np.float32)
+        for mask, rgb in ((hoop, (0.55, 0.62, 0.85)),
+                          (body, mote_rgb),
+                          (heart, (0.95, 0.9, 1.0))):
+            img[..., 0] = np.maximum(img[..., 0], rgb[2] * 255.0 * mask)
+            img[..., 1] = np.maximum(img[..., 1], rgb[1] * 255.0 * mask)
+            img[..., 2] = np.maximum(img[..., 2], rgb[0] * 255.0 * mask)
+        a = np.clip(body + hoop + heart + halo, 0.0, 1.0)
+        img[..., 3] = a * 255.0
+        img[..., :3] = img[..., :3] * (img[..., 3:4] / 255.0)
+        return img.astype(np.uint8)
+
+    def _chime_sprite(self, bucket, warmth):
+        """The chime column: three orbs hung in a still vertical line,
+        widest at the top — a little tower that reads as something
+        meant to ring."""
+        s = 64
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        body = np.zeros_like(xx)
+        core = np.zeros_like(xx)
+        for oy, r in ((-13.0, 8.5), (0.0, 7.0), (12.0, 5.6)):
+            # struck bells, not beads: wider than tall, so the column
+            # reads as something meant to sound
+            d = np.hypot(xx / 1.45, (yy - oy) / 0.95) / r
+            body = np.maximum(body, np.clip(1.0 - d, 0.0, 1.0) ** 1.1)
+            # a hot heart in every bell — the struck-metal read
+            dc = np.hypot(xx / 1.3, (yy - oy) / 0.9) / (r * 0.5)
+            core = np.maximum(core, np.clip(1.0 - dc, 0.0, 1.0) ** 1.3)
+        # the thread tying them — a faint vertical line
+        thread = np.clip(1.0 - np.abs(xx) / 1.6, 0.0, 1.0) * \
+            np.clip(1.0 - np.abs(yy) / 17.0, 0.0, 1.0) * 0.45
+        halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2), 0.0, 1.0) ** 1.9 * 0.34
+        cool = (0.62, 0.72, 1.0)
+        warm = (1.0, 0.66, 0.30)
+        wt = min(1.0, max(0.0, (warmth - 0.4) / 0.55))
+        orb_rgb = tuple(cool[i] + (warm[i] - cool[i]) * wt for i in range(3))
+        img = np.zeros((s, s, 4), np.float32)
+        core_rgb = tuple(min(1.0, c + 0.35) for c in orb_rgb)
+        for mask, rgb in ((thread, (0.6, 0.65, 0.85)), (body, orb_rgb),
+                          (core, core_rgb)):
+            img[..., 0] = np.maximum(img[..., 0], rgb[2] * 255.0 * mask)
+            img[..., 1] = np.maximum(img[..., 1], rgb[1] * 255.0 * mask)
+            img[..., 2] = np.maximum(img[..., 2], rgb[0] * 255.0 * mask)
+        a = np.clip(body + core * 0.9 + thread + halo, 0.0, 1.0)
+        img[..., 3] = a * 255.0
+        img[..., :3] = img[..., :3] * (img[..., 3:4] / 255.0)
+        return img.astype(np.uint8)
+
     # ----------------------------------------------------------- actors
     def _actor_raster(self, key, form):
         entry = self._actors.get(key)
@@ -254,8 +446,82 @@ class DenRenderer:
         self._actors.clear()
 
     # ------------------------------------------------------------ frame
+    def _invention_fx(self, frame, ix, iy, desc, fx, now):
+        """Effect channels, drawn. Every effect reads its precomputed
+        intensities — the renderer owns no clocks or state machines."""
+        import math as _m
+        if "flash" in fx or "cloud" in fx:
+            # a weather invention answers through the same sprites the
+            # legacy loose-piece path uses — composition tints them
+            cloud_a = float(fx.get("cloud", 0.0))
+            flash_a = float(fx.get("flash", 0.0))
+            if cloud_a > 0.01:
+                cspr = self._cloud_sprite()
+                cs = cspr.shape[0]
+                _composite(frame, cspr,
+                           int(ix - cs / 2), int(iy - 52 - cs / 2),
+                           alpha=cloud_a * 0.95)
+            if flash_a > 0.01:
+                bspr = self._bolt_sprite()
+                bs = bspr.shape[0]
+                _composite(frame, bspr,
+                           int(ix - bs / 2 + 6), int(iy - 44 - bs / 2),
+                           alpha=min(1.0, flash_a * 1.6))
+                ring = self._mote_sprite(30, (1.0, 0.95, 0.7))
+                _composite(frame, ring, int(ix - 15 + 6),
+                           int(iy - 44 - 15), alpha=flash_a * 0.55)
+        glow = float(fx.get("glow", 0.0))
+        if glow > 0.02:
+            # the constellation: the vessel's motif redrawn in slow
+            # drifting light above it. Points breathe in sequence along
+            # the contour — the line reads as drawn, not scattered.
+            motif = desc.get("motif") or {}
+            pts = motif_points(motif.get("type", "arc"),
+                               contour=desc.get("motif_pts"))
+            speed = float(fx.get("speed", 1.0))
+            size = float(fx.get("size", 1.0))
+            warmth = float(fx.get("warmth", 0.3))
+            scale = 34.0 * size
+            phase = now * 0.7 * speed
+            cool = (0.65, 0.8, 1.0)
+            warm = (1.0, 0.78, 0.45)
+            wt = min(1.0, max(0.0, (warmth - 0.3) / 0.5))
+            rgb = tuple(cool[i] + (warm[i] - cool[i]) * wt for i in range(3))
+            n = len(pts)
+            for k, (ux, uy) in enumerate(pts):
+                # slow orbital drift around the motif's home position,
+                # sequenced so the contour shimmer-travels
+                wob = phase + k * 0.45
+                px = ix + (ux - 0.5) * scale + _m.sin(wob) * 2.2
+                py = iy - 40.0 + (uy - 0.5) * scale * 0.72 + \
+                    _m.cos(wob * 0.8) * 1.8
+                breathe = 0.45 + 0.55 * (0.5 + 0.5 * _m.sin(
+                    phase * 1.7 - k * (6.28 / max(4, n))))
+                mote = self._mote_sprite(9, rgb)
+                _composite(frame, mote, int(px - 4), int(py - 4),
+                           alpha=glow * breathe * 0.85)
+        ripple = float(fx.get("ripple", 0.0))
+        if ripple > 0.01:
+            warmth = float(fx.get("warmth", 0.4))
+            cool = (0.7, 0.8, 1.0)
+            warm = (1.0, 0.72, 0.4)
+            wt = min(1.0, max(0.0, (warmth - 0.4) / 0.5))
+            rgb = tuple(cool[i] + (warm[i] - cool[i]) * wt for i in range(3))
+            prog = 1.0 - ripple          # 0 at strike, 1 at fade
+            for ring_i in range(3):
+                rr = 14.0 + (prog + ring_i * 0.33) * 46.0
+                rr = min(rr, 60.0)
+                fade = max(0.0, ripple - ring_i * 0.22)
+                if fade <= 0.0:
+                    continue
+                ring = self._mote_sprite(int(rr * 2), rgb)
+                rs = ring.shape[0]
+                _composite(frame, ring, int(ix - rs / 2),
+                           int(iy - rs / 2), alpha=fade * 0.3)
+
     def render_into(self, frame, dt, *, origin, pieces=(), spark=None,
-                    actors=(), bursts=(), now=0.0, fx=None):
+                    actors=(), bursts=(), now=0.0, fx=None,
+                    inventions=()):
         """Compose one frame. `origin` is the den's desktop (x, y) so
         callers pass desktop-space positions for scene objects; pieces
         are already den-local. All inputs are plain data — the renderer
@@ -278,6 +544,15 @@ class DenRenderer:
                 mote = self._mote_sprite(12, (1.0, 0.85, 0.5))
                 _composite(frame, mote, int(p.x - 6), int(p.y - 6),
                            alpha=0.25)
+        # ---- inventions: assembled wholes, then their answers
+        for desc in inventions:
+            spr = self._invention_sprite(desc)
+            s = spr.shape[0]
+            ix, iy = float(desc.get("x", 0.0)), float(desc.get("y", 0.0))
+            _composite(frame, spr, int(ix - s / 2), int(iy - s / 2))
+            ifx = desc.get("fx") or {}
+            self._invention_fx(frame, ix, iy, desc, ifx, now)
+
         # ---- the weather toy's answer: one flash, one little cloud
         if fx:
             fxp, fya = float(fx.get("x", 0.0)), float(fx.get("y", 0.0))

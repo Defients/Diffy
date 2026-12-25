@@ -39,11 +39,21 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   curiosity/stardust engines.
 - DEN: `diffy/den/` — opt-in desktop home (off by default; `--den` or
   `den.enabled`+`den.open`). Orchestrator `runtime.py`; scripted beats in
-  `scene.py` (meet) and `builder.py` (Piv's weather toy). Persistence
-  `den.json` beside config — den-local/monitor-relative coords only.
-  The weather toy (`objects.py assemble_weather`) transforms the three
-  loose pieces into one piece; the snap moment persists immediately so
-  a mid-build exit reopens whole (never missing/duplicated parts).
+  `scene.py` (meet) and `builder.py` (blueprint-parameterized build
+  director, any invention). Persistence `den.json` beside config
+  (schema 2) — den-local/monitor-relative coords only.
+  Objects v2: loose `Piece`s plus standing `Invention`s
+  (`objects.py`); the compositional grammar lives in `den/craft.py`
+  (materials, motifs, blueprints, effect dims) and `den/render.py`
+  draws inventions generically from effect descriptors — never
+  per-blueprint draw functions. The snap moment persists immediately
+  so a mid-build exit reopens whole. Creature-side creation decisions
+  live in `creature/create.py` (species hand + treasury + history ->
+  plan); autonomous expeditions in `creature/motivation.py` +
+  `app._maybe_expedition` (idle-gated, owner-paced); creation stories
+  in `creature/story.py` surface in the Nest Den page.
+  The milestone vertical slice is `tests/test_milestone.py` — the
+  product-defining integration gate.
 - Shell gotchas (Git Bash on Windows): `2>nul` creates a literal file
   named `nul` — use `2>/dev/null`. Heredocs mangle backslash line-
   continuations in injected Python — write edit scripts to a file first.

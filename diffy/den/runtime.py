@@ -71,6 +71,7 @@ class DenRuntime:
         self._rng = np.random.default_rng(seed)
         self.chooser_requested = False
         self.events = []                  # small strings for the app log
+        self._creation_provider = None    # instance-level: unset = legacy
 
     # --------------------------------------------------------- geometry
     def _compute_rect(self, monitor_rects):
@@ -112,14 +113,24 @@ class DenRuntime:
         w, h = self.world["size"]
         if self.toy is None:
             self.toy = ToyWorld.from_dict(w, h, self.world.get("toy"))
-            if not self.toy.pieces:
-                self.toy = ToyWorld(w, h)     # fresh den, default shards
+            if not self.toy.pieces and not self.toy.inventions:
+                # a truly empty bench is a fresh den — but a bench
+                # holding only inventions is a lived-in room, not a
+                # blank one (objects v2: the weather machine migrates
+                # out of the pieces list entirely)
+                self.toy = ToyWorld(w, h)
+        self._restock_bench()
         self._weather_at_open = self.toy.weather_piece() is not None
         if self.renderer is None:
             self.renderer = DenRenderer(w, h)
         self._union = union_region
         form = self._form()
-        if not self.world.get("meet_done") or form is None:
+        species = self._species()
+        # the meeting belongs to creatures with no identity at all:
+        # no species adopted AND no form chosen. A creature who IS
+        # someone — either way — simply comes home.
+        if not self.world.get("meet_done") or \
+                (form is None and species is None):
             self.director = SceneDirector(self.rect, self.toy)
             self.chooser_requested = False
             self.state = "meet"
@@ -174,9 +185,92 @@ class DenRuntime:
             return None
 
     _form_provider = staticmethod(lambda: None)
+    _species_provider = staticmethod(lambda: None)
 
     def set_form_provider(self, fn):
         self._form_provider = fn
+
+    def set_species_provider(self, fn):
+        """The creature's species, when adopted — identity proper.
+        A creature who IS someone never re-meets, whatever the
+        costume rack says."""
+        self._species_provider = fn
+
+    def _species(self):
+        try:
+            return self._species_provider()
+        except Exception:
+            return None
+
+    _creation_provider = None           # None -> legacy inline policy
+    _restock_provider = staticmethod(lambda n: ["shard"] * n)
+
+    def set_creation_provider(self, fn):
+        """toy -> build plan | None — the creative mind lives in the
+        app, which owns species, treasury and history. The room asks;
+        it never decides."""
+        self._creation_provider = fn
+
+    def _legacy_creation_plan(self):
+        """The pre-VITATRIX policy, verbatim: Piv-formed dens build the
+        weather machine once, whenever it is absent. Unconfigured
+        runtimes — tests, headless reconstructions, legacy saves —
+        inherit exactly what the hardcode used to do."""
+        if self._form() != "piv" or self.toy is None:
+            return None
+        if self.toy.weather_piece() is not None:
+            return None
+        return {"blueprint": "weather_machine",
+                "materials": {"shard": 2, "ember": 1},
+                "motif": {"type": "arc", "key": None},
+                "params": {"warmth": 0.35, "pale": 0.4, "temper": 1.0},
+                "created": {}}
+
+    def set_restock_provider(self, fn):
+        """count -> [material kinds] — what accretes on the bench over
+        time. The creature brings home what its taste runs to."""
+        self._restock_provider = fn
+
+    _motif_resolver = staticmethod(lambda key: None)
+
+    def set_motif_resolver(self, fn):
+        """key -> normalized contour pts (or None) — the app's bridge
+        into the experience treasury. The Den itself never touches
+        experience memory; it asks for a shape and draws what comes."""
+        self._motif_resolver = fn
+
+    def _restock_bench(self):
+        """A lived-in room slowly re-arms the bench: the creature
+        brings fragments home. Bounded honesty — never past five loose
+        pieces, never when the bench was never built on (the fresh-den
+        opening arrangement is the scene's own), never duplicates."""
+        if self.toy is None or not self.toy.inventions:
+            return                      # nothing made yet — no gathering
+        have = len(self.toy.pieces)
+        want = 3
+        if have >= want or have >= 5:
+            return
+        try:
+            kinds = list(self._restock_provider(want - have))
+        except Exception:
+            kinds = ["shard"] * (want - have)
+        from .objects import Piece
+        import random as _r
+        rng = _r.Random(int(self.world.get("toy", {}).get("next_group", 1))
+                        + len(self.toy.inventions))
+        n = 0
+        for kind in kinds[:max(0, 5 - have)]:
+            pid = "drift_%d" % (self.toy._next_group * 10 + n)
+            n += 1
+            if self.toy.piece(pid) is not None:
+                continue
+            x = self.toy.w * (0.25 + 0.5 * rng.random())
+            y = self.toy.h * (0.55 + 0.3 * rng.random())
+            self.toy.add_piece(Piece(pid, str(kind), x, y,
+                                     rot=rng.random() * 6.28))
+        if n:
+            self._dirty = True
+            self.events.append("bench_restocked")
 
     # ------------------------------------------------------------ scene
     def replay_meet(self):
@@ -210,6 +304,32 @@ class DenRuntime:
         if self.director is not None:
             self.director.skip()
         self.chooser_requested = False
+
+    # -------------------------------------------------------- expedition
+    def expedition(self, sim, union_region, monitor_rects):
+        """The creature's own trip home, self-initiated. Identical
+        machinery to an owner-opened recall — the room opens if it
+        was closed, the commute is the same honest steering — because
+        the magic is not in how it travels but in THAT it chose to.
+        Never interrupts the first meeting; never restarts a trip
+        already underway."""
+        if not self.enabled:
+            return False
+        was_recall = self.state == "recall"
+        if self.state == "closed":
+            self.open(sim, union_region, monitor_rects)
+        if self.state == "meet":
+            return False               # the first meeting is the owner's
+        if self.state == "home":
+            return True                # already where it meant to be
+        if self.state != "recall":
+            self._begin_recall()
+        if not was_recall:
+            # the mark that THIS trip was the creature's own idea —
+            # open() may have begun the recall itself; either way the
+            # initiative was the creature's
+            self.events.append("expedition_started")
+        return True
 
     # ----------------------------------------------------------- recall
     def _begin_recall(self):
@@ -442,20 +562,30 @@ class DenRuntime:
 
     def _tick_home(self, now, dt, sim):
         brain = sim.brain
-        # ---- the first making. Piv only, once per toy, never replayed:
-        # the finished weather piece in the save IS the completion
-        # latch, so a restart with the toy never rebuilds, and a
-        # restart with loose pieces simply lets the beat try again.
+        # ---- the making. Once per homecoming, never replayed within a
+        # session: what gets built is the creative mind's plan, or — for
+        # pre-adoption dens — the legacy weather machine exactly as it
+        # always was. The finished invention in the save IS the latch:
+        # a restart never rebuilds what already stands.
         if self.builder is None and not self._build_done_this_session and \
                 self._build_at > 0 and now >= self._build_at and \
                 self._play_until < 0 and \
                 self.toy is not None and \
-                self.toy.weather_piece() is None and \
-                len(self.toy.pieces) >= 2 and \
-                self._form() == "piv":
-            self.builder = BuildDirector(self.toy, self.rect, self._rng)
-            self._build_at = -1.0
-            self.events.append("build_started")
+                len(self.toy.pieces) >= 2:
+            plan = None
+            if self._creation_provider is not None:
+                try:
+                    plan = self._creation_provider(self.toy)
+                except Exception:
+                    plan = None
+            else:
+                plan = self._legacy_creation_plan()
+            if plan is not None:
+                self.builder = BuildDirector(
+                    self.toy, self.rect, self._rng, plan=plan,
+                    species=plan.get("created", {}).get("species"))
+                self._build_at = -1.0
+                self.events.append("build_started")
         # ---- the later acknowledgment: coming home to a toy he made
         # before this session earns one brief look — once per visit,
         # never every pass, never a cutscene.
@@ -480,7 +610,10 @@ class DenRuntime:
         # flyby can't pull it off the workbench.
         if now >= self._play_until:
             self._play_until = -1.0
+        build_due = self._build_at > 0 and now >= self._build_at and \
+            self.toy is not None and len(self.toy.pieces) >= 2
         if now >= self._play_next and self._play_until < 0 and \
+                not build_due and \
                 brain.state in (State.WANDER, State.CURIOUS) and \
                 self.toy is not None and self.toy.pieces:
             idx = int(self._rng.integers(0, len(self.toy.pieces)))
@@ -557,13 +690,31 @@ class DenRuntime:
         fx = None
         if self.toy is not None:
             piece = self.toy.weather_piece()
-            if piece is not None:
+            if piece is not None and not hasattr(piece, "effect_name"):
+                # the legacy loose-piece machine only — inventions draw
+                # their own answers through the invention channel
                 ints = self.toy.weather_fx(self._last_now)
                 if ints["flash"] > 0.0 or ints["cloud"] > 0.0:
                     fx = {"x": piece.x, "y": piece.y, **ints}
+        inv_descs = []
+        if self.toy is not None:
+            for inv in self.toy.inventions:
+                motif_pts = None
+                if inv.motif.get("type") == "traded" and                         inv.motif.get("key"):
+                    try:
+                        motif_pts = self._motif_resolver(inv.motif["key"])
+                    except Exception:
+                        motif_pts = None
+                inv_descs.append({
+                    "x": inv.x, "y": inv.y, "rot": inv.rot,
+                    "bp": inv.bp, "materials": inv.materials,
+                    "params": inv.params, "motif": inv.motif,
+                    "motif_pts": motif_pts,
+                    "fx": inv.fx(self._last_now)})
         self.renderer.render_into(
             frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
-            actors=actors, bursts=bursts, now=now, fx=fx)
+            actors=actors, bursts=bursts, now=now, fx=fx,
+            inventions=inv_descs)
 
     # ------------------------------------------------------- persistence
     def _persist(self):

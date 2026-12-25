@@ -1322,6 +1322,12 @@ class ControlNest:
             parent, "Open now", "the bounded room appears on a monitor "
             "edge — never over your work", "den_open",
             lambda: self.bridge.set_den_open(None))
+        self._toggle_row(
+            parent, "Make things while you're away",
+            "she may go home on her own initiative and build while "
+            "you are away — never during use, always in the ledger",
+            "den_expeditions",
+            lambda: self.bridge.set_den_expeditions(None))
         self._w["den_status"] = self._muted(
             parent, "", pady=(self._u(2), self._u(4)))
 
@@ -1353,6 +1359,12 @@ class ControlNest:
         none_tile.grid(row=(len(forms) + 1) // 2, column=0, sticky="nsew",
                        padx=(0, self._u(6)), pady=(0, self._u(6)))
         self._w["forms"]["__none__"] = none_tile
+
+        self._section(parent, "What she has made")
+        self._w["den_made"] = self._muted(
+            parent, "nothing yet — the things she makes will be "
+                    "listed here, with the story each one tells")
+        self._w["den_stories"] = []
 
         self._section(parent, "The meeting")
         self._link_row(parent, "Watch the meeting again",
@@ -1395,6 +1407,29 @@ class ControlNest:
             else:
                 txt = "the den is closed"
             line.configure(text=txt)
+        sw = self._w.get("tog_den_expeditions")
+        if sw is not None:
+            sw.set(bool(st.get("expeditions", True)))
+        made = self._w.get("den_made")
+        if made is not None:
+            invs = st.get("inventions") or []
+            if not invs:
+                made.configure(
+                    text="nothing yet — the things she makes will be "
+                         "listed here, with the story each one tells")
+            else:
+                lines = []
+                for inv in invs[:6]:
+                    blurb = {"weather_machine": "a weather machine",
+                             "constellation_vessel":
+                             "a constellation vessel",
+                             "chime_column": "a chime column"}.get(
+                                 inv.get("blueprint"), "a made thing")
+                    age = inv.get("age") or ""
+                    head = "\u25c6 " + blurb + (" — " + age if age else "")
+                    story = inv.get("story")
+                    lines.append(head + ("\n   " + story if story else ""))
+                made.configure(text="\n".join(lines))
         form = st.get("form")
         for k, t in self._w.get("forms", {}).items():
             t.set((k == "__none__" and form is None) or k == form)
@@ -2624,6 +2659,15 @@ class ControlNest:
         self._drift_wrap = tk.Frame(parent, bg=T.C_BG)
         self._drift_wrap.pack(fill="x", padx=self._u(14))
 
+        # --- what it may do on its own --------------------------------
+        self._section(parent, "What it may do on its own")
+        self._toggle_row(parent, "Make things while you're away",
+                         "It may go home on its own initiative and "
+                         "build while you are away — never during use. "
+                         "The same switch the Den page flips.",
+                         "den_expeditions",
+                         lambda: self.bridge.set_den_expeditions(None))
+
         # --- what it may notice --------------------------------------
         self._section(parent, "What it may notice")
         self._toggle_row(parent, "Application in front",
@@ -2675,6 +2719,13 @@ class ControlNest:
         self._link_row(parent, "Open the data folder", self.bridge.open_config_folder)
 
     def _sync_trust(self, s):
+        sw = self._w.get("tog_den_expeditions")
+        if sw is not None:
+            try:
+                sw.set(bool(self.bridge.den_state().get("expeditions",
+                                                        True)))
+            except Exception:
+                pass
         for key in ("app_activity", "idle_state", "spatial", "ears",
                     "ears_music", "games"):
             sw = self._w.get(f"tog_{key}")

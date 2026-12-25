@@ -634,6 +634,12 @@ class SettingsBridge:
         except Exception:
             return {}
 
+    def set_den_expeditions(self, on=None) -> bool:
+        try:
+            return bool(self.app.set_den_expeditions(on))
+        except Exception:
+            return False
+
     def den_replay_meet(self) -> bool:
         try:
             return bool(self.app.den_replay_meet())

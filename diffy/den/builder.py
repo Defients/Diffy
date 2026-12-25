@@ -26,6 +26,7 @@ import math
 import numpy as np
 
 from ..sim.brain import State
+from .craft import EFFECTS, STRUCTURES, blueprint as blueprint_spec
 
 INSPECT_S = 4.5          # look at each shard, one after another
 GATHER_S = 5.6           # two come together, a held fit, the third joins
@@ -42,15 +43,29 @@ BENCH_Y = (0.55, 0.85)   # fractions of den height
 FORMATION_R = 23.0       # px — the triangle the shards fit into
 
 
-class BuildDirector:
-    """One-shot choreographer for the first toy. The runtime owns its
-    lifetime: created when the resident is home, settled, Piv-formed
-    and the toy is unbuilt; dropped when the beat finishes."""
+# species hands in the timing — Que builds briskly, Glim holds every
+# beat a little longer, Piv is the reference pace. The rhythm of the
+# making is species-visible behavior, not decoration.
+SPECIES_PACE = {"que": 0.82, "piv": 1.0, "glim": 1.28}
 
-    def __init__(self, toy, rect, rng):
+
+class BuildDirector:
+    """One-shot choreographer for a making. The runtime owns its
+    lifetime: created when the resident is home, settled, and the
+    bench is ready; dropped when the beat finishes. v2: what gets made
+    is the plan the creative mind wrote — blueprint, materials, motif,
+    params — and the choreography adapts to it."""
+
+    def __init__(self, toy, rect, rng, plan=None, species=None):
         self.toy = toy
         self.rect = rect                # desktop-space den Rect
         self.rng = rng                  # the den-local rng, never the sim's
+        self.plan = dict(plan) if plan else {
+            "blueprint": "weather_machine", "materials": {},
+            "motif": {"type": "arc", "key": None}, "params": {},
+            "created": {}}
+        self.species = species
+        self.pace = SPECIES_PACE.get(str(species), 1.0)
         self.phase = "inspect"
         self.t = 0.0
         self.finished = False
@@ -143,7 +158,7 @@ class BuildDirector:
             self._notice_next = now + INSPECT_S / (len(ps) + 1)
         cx, cy = self._centroid_local()
         self._guide(brain, cx, cy, salience=0.55)
-        if self.t >= INSPECT_S:
+        if self.t >= INSPECT_S * self.pace:
             self._plan_gather()
             self._enter("gather")
             self.events.append("build_gather")
@@ -153,17 +168,28 @@ class BuildDirector:
         cx, cy = self._centroid_local()
         self._assemble_at = self._bench_point(cx, cy)
         ax, ay = self._assemble_at
+        spec = blueprint_spec(self.plan.get("blueprint"))
+        structure = STRUCTURES.get(spec["structure"]) if spec else None
+        offsets = structure["formation"] if structure else None
         n = len(self.toy.pieces)
         for i, p in enumerate(self.toy.pieces):
-            ang = -math.pi / 2 + i * (2 * math.pi / max(3, n))
-            self._formation[p.pid] = (
-                ax + math.cos(ang) * FORMATION_R,
-                ay + math.sin(ang) * FORMATION_R)
+            if offsets and i < len(offsets):
+                ox, oy = offsets[i]
+                self._formation[p.pid] = (ax + ox * FORMATION_R,
+                                          ay + oy * FORMATION_R)
+            else:
+                # extra pieces beyond the structure's members seat in a
+                # quiet outer orbit — they are material too
+                ang = -math.pi / 2 + i * (2 * math.pi / max(3, n))
+                rr = FORMATION_R * (1.5 if offsets else 1.0)
+                self._formation[p.pid] = (
+                    ax + math.cos(ang) * rr,
+                    ay + math.sin(ang) * rr)
 
     def _step_gather(self, dt, now, brain):
         ax, ay = self._assemble_at
         self._guide(brain, ax, ay, salience=0.65)
-        wave2 = self.t >= GATHER_WAVE2_AT
+        wave2 = self.t >= GATHER_WAVE2_AT * self.pace
         k = 1.0 - math.exp(-dt * GLIDE_K)
         for i, p in enumerate(self.toy.pieces):
             if i >= 2 and not wave2:
@@ -176,23 +202,34 @@ class BuildDirector:
             p.vx = 0.0                  # scripted hands are steadier
             p.vy = 0.0                  # than sliding physics
             p.rot += dt * 0.6           # a slow turn as it seats
-        if self.t >= GATHER_S:
+        if self.t >= GATHER_S * self.pace:
             self._enter("snap")
 
     # ------------------------------------------------------------- snap
     def _step_snap(self, now, brain):
-        toy_piece = self.toy.assemble_weather()
+        made = self.toy.assemble(
+            self.plan.get("blueprint", "weather_machine"),
+            materials=self.plan.get("materials"),
+            motif=self.plan.get("motif"),
+            params=self.plan.get("params"),
+            created=self.plan.get("created"))
         self.snapped = True
-        if toy_piece is not None:
+        if made is not None:
             self.events.append("build_snap")
-            self.bursts.append((self.rect.left + toy_piece.x,
-                                self.rect.top + toy_piece.y, now))
+            self.events.append("made:%s" % self.plan.get("blueprint"))
+            self.bursts.append((self.rect.left + made.x,
+                                self.rect.top + made.y, now))
         self._enter("test")
         self.events.append("build_first_test")
 
     # ------------------------------------------------------------- test
+    def _made_piece(self):
+        if not self.toy.inventions:
+            return None
+        return self.toy.inventions[-1]
+
     def _step_test(self, dt, now, brain):
-        piece = self.toy.weather_piece()
+        piece = self._made_piece() or self.toy.weather_piece()
         if piece is None:
             self.finished = True
             return
@@ -201,21 +238,41 @@ class BuildDirector:
         watch_x = piece.x - 46.0
         watch_y = piece.y - 30.0
         self._guide(brain, watch_x, watch_y, salience=0.7)
-        if not self._tapped and self.t >= TEST_TAP_AT:
+        bp_row = blueprint_spec(self.plan.get("blueprint",
+                                              "weather_machine")) or {}
+        effect = EFFECTS.get(bp_row.get("effect", "weather"))
+        interaction = effect["interaction"] if effect else "tap"
+        effect_name = bp_row.get("effect", "weather")
+        if not self._tapped and self.t >= TEST_TAP_AT * self.pace:
             self._tapped = True
-            if self.toy.tap_weather(now):
-                self.events.append("weather_tap")
-            # the tap itself: a tiny physical flinch so the object
-            # reads as touched, not spontaneous
-            piece.vx += 34.0
-            piece.vy -= 22.0
+            if interaction == "tap":
+                if piece.tap(now):
+                    # the legacy event name stays exact for the machine
+                    # it has always described; other answers are their own
+                    self.events.append(
+                        "weather_tap" if effect_name == "weather"
+                        else "invention_tested")
+                # the tap itself: a tiny physical flinch so the object
+                # reads as touched, not spontaneous
+                piece.vx += 34.0
+                piece.vy -= 22.0
+            else:
+                # proximity effects are not poked — they are woken:
+                # the maker simply stays close, and the lamp answers.
+                # The lingering IS the test.
+                self.events.append("invention_tested")
             try:
                 brain.regard.notice(
                     np.array(self._desktop(piece.x, piece.y), dtype=float),
                     brain.t, salience=0.95)
             except Exception:
                 pass
-        if self.t >= TEST_S:
+        if interaction != "tap" and self._tapped and piece is not None:
+            # hold the close watch through the test — the creature's
+            # own nearness feeds the answer it is watching for
+            self._guide(brain, piece.x - 30.0, piece.y - 20.0,
+                        salience=0.75)
+        if self.t >= TEST_S * self.pace:
             self._release_guidance(brain)
             self.finished = True
             self.events.append("build_done")

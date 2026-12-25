@@ -240,6 +240,9 @@ class SettingsBridge:
             "voice": bool(cfg.get("voice.enabled", False)),
             "voice_volume": float(cfg.get("voice.volume", 0.45)),
             "ears": bool(cfg.get("ears.enabled", False)),
+            "presentation": bool(cfg.get("presentation.enabled", False)),
+            "capture": bool(cfg.get("capture.enabled", False)),
+            "events": bool(cfg.get("events.enabled", False)),
             "ears_keywords": bool(cfg.get("ears.keywords", True)),
             "ears_device": cfg.get("ears.device", -1),
             "ears_devices": [(i, n) for i, n in self.ears_devices()],
@@ -346,6 +349,25 @@ class SettingsBridge:
     # -------------------------------------------------------- voice
     def toggle_voice(self) -> bool:
         return self.app.set_voice(None)
+
+    # -------------------------------------------------------- presentation
+    def toggle_presentation(self) -> bool:
+        return self.app.set_presentation(None)
+
+    # -------------------------------------------------------- connected
+    def toggle_capture(self) -> bool:
+        return self.app.set_capture(None)
+
+    def set_capture_spec(self, background=None, size=None, position=None):
+        self.app.set_capture_spec(background=background, size=size,
+                                  position=position)
+
+    def toggle_events(self) -> bool:
+        return self.app.set_events(None)
+
+    def events_token(self) -> str:
+        fn = getattr(self.app, "events_token", None)
+        return fn() if fn is not None else ""
 
     # -------------------------------------------------------- ears
     def toggle_ears(self) -> bool:

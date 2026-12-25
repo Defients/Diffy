@@ -27,6 +27,7 @@ from .sim.telemetry import FrameProfiler
 from .sim.world import Sim
 from .voice import Voice
 from .render.rasterizer import Rasterizer
+from . import presentation
 from .render.mood_glow import MoodGlow
 from .render.debug_marks import DebugMarks
 from .render.theme import (THEMES, normalize_hex_palette, random_palette,
@@ -71,6 +72,7 @@ CMD_ADAPTIVE = 13
 CMD_SPATIAL = 14
 CMD_SPATIAL_AVOID = 15
 CMD_INTERACT = 16
+CMD_PRESENTATION = 17
 CMD_PERS = 200
 CMD_THEME = 300
 CMD_FPS = 400
@@ -120,6 +122,7 @@ class DiffyApp:
         self.region = None
         self.sim = None
         self.overlay = None
+        self.capture_window = None     # built lazily by the capture gate
         self.trail_overlay = None
         self.raster = None
         self.preset_store = None
@@ -158,6 +161,7 @@ class DiffyApp:
         self.curiosity_inspector = None  # built in setup
         self.home_inspector = None       # built in setup
         self.ears = None                # opt-in hearing; built in setup
+        self.event_interface = None     # opt-in audience endpoint
         self.music = None               # opt-in music ear; built in setup
         self.mood_glow = MoodGlow()     # opt-in adaptive orb coloring
         self.onboarding = None
@@ -674,6 +678,9 @@ class DiffyApp:
                                   for r in enum_monitors())
         if self.open_studio_on_start:
             self.open_trail_studio()
+        self._capture_xy = None
+        self._sync_capture_window()
+        self._sync_events()
         log.info("setup complete")
 
     def open_trail_studio(self, tab: str | None = None):
@@ -684,6 +691,9 @@ class DiffyApp:
         return tuple(float(v) for v in self.sim.body.center), float(self.sim.body.p.ring_radius)
 
     def open_conversation(self):
+        if self._presentation_active():
+            log.info("presentation mode holds — conversation stays closed")
+            return
         if self.chat is not None:
             try:
                 self.chat.open_window()
@@ -691,11 +701,55 @@ class DiffyApp:
                 log.exception("Could not open conversation")
 
     def open_mind_settings(self, tab="connection"):
+        if self._presentation_active():
+            log.info("presentation mode holds — mind settings stay closed")
+            return
         if self.mind_settings is not None:
             try:
                 self.mind_settings.open_window(tab)
             except Exception:
                 log.exception("Could not open Mind settings")
+
+    # ---- presentation mode ------------------------------------
+    def _presentation_active(self) -> bool:
+        """One question, one answer — read live so the toggle applies
+        the moment it flips, in either direction."""
+        return presentation.active(self.cfg)
+
+    def _tick_presentation(self, now):
+        """Enforcement, cheap: while the mode holds, no private window
+        stays open no matter which path opened it — the bars in the
+        open_* methods are the polite layer, this is the guarantee."""
+        if now < getattr(self, "_present_next", 0.0):
+            return
+        self._present_next = now + 0.5
+        if not self._presentation_active():
+            return
+        try:
+            for name in presentation.PRIVATE_WINDOWS:
+                surf = getattr(self, name, None)
+                if surf is not None and getattr(surf, "is_open", False):
+                    try:
+                        surf.close_window()
+                    except Exception:
+                        pass
+            # the aside toast is a separate transient window the chat
+            # close does not own — and model text floating beside the
+            # creature is the single most leak-prone pixel on the
+            # desktop. It goes first, not eventually.
+            chat = getattr(self, "chat", None)
+            toast = getattr(chat, "_toast", None) if chat is not None else None
+            if toast is not None:
+                try:
+                    toast.close_window()
+                except Exception:
+                    pass
+                try:
+                    chat._toast = None
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _tick_mind(self, now):
         if self.mind is None:
@@ -716,7 +770,8 @@ class DiffyApp:
                 self.mind.behavior.reduced_motion = pref == "on" or (pref == "auto" and reduced_motion())
                 opportunity = self.mind.scheduler.tick(now, self.cfg.get("mind", {}),
                     blocked=(not self.cfg.get("mind.enabled") or self.hidden or self.paused
-                             or social or self._room.proactive()),
+                             or social or self._room.proactive()
+                             or self._presentation_active()),
                     chatting=self.chat.is_open or self.mind.busy or self.mind_settings.is_open,
                     activity=self._initiative_activity())
                 if opportunity:
@@ -725,6 +780,7 @@ class DiffyApp:
             can_show = (
                 not self.chat.is_open and not self.hidden and not self.paused
                 and not social
+                and not self._presentation_active()
                 and not self._room.proactive()
                 and self.mind.scheduler.allowed(self.cfg.get("mind", {}))
             )
@@ -742,10 +798,32 @@ class DiffyApp:
     # ------------------------------------------------------ the nest
     def _on_menu_request(self):
         """Tray right-click — open (or raise) The Nest; native menu only
-        survives as an emergency fallback when Tk can't run."""
+        survives as an emergency fallback when Tk can't run. While the
+        creature is presenting, the tray is the one guaranteed reach:
+        the Nest is itself a private surface, so the mode is ended here."""
+        if self._presentation_active():
+            if self.tray is not None:
+                self.tray.show_menu([
+                    ("Dïffy — presenting (private surfaces hidden)",
+                     None, None),
+                    SEP,
+                    ("End presentation mode", CMD_PRESENTATION, True),
+                    SEP,
+                    ("Pause" if not self.paused else "Resume", CMD_PAUSE,
+                     self.paused),
+                    ("Hide creature" if not self.hidden else "Show creature",
+                     CMD_HIDDEN, self.hidden),
+                    SEP,
+                    ("Exit Dïffy", CMD_EXIT, False),
+                ])
+            return
         self.open_nest()
 
     def open_nest(self, anchor=None):
+        if self._presentation_active():
+            log.info("presentation mode holds — the Nest stays closed "
+                     "(toggle it off from the tray)")
+            return
         if self._nest_broken or self.nest is None:
             if self.tray is not None:
                 self.tray.show_menu(self._fallback_menu_spec())
@@ -1007,6 +1085,8 @@ class DiffyApp:
                 ui_started = time.perf_counter()
                 self.ui_host.pump(now)
                 self._tick_mind(now)
+                self._tick_presentation(now)
+                self._tick_events(now)
                 self._tick_difference(now)
                 self._tick_curiosity(now)
                 self._tick_learning(now)
@@ -1210,7 +1290,8 @@ class DiffyApp:
                         from .impressions import composite_blooms
                         composite_blooms(
                             frame, origin,
-                            (snap.get("glass") or {}).get("blooms"))
+                            [] if self._presentation_active()
+                            else (snap.get("glass") or {}).get("blooms"))
                     self.frame_prof.record_subsystem(
                         "raster", (time.perf_counter() - t_r) * 1000.0)
                     # transformation dissolve: while a ceremony holds
@@ -1228,6 +1309,7 @@ class DiffyApp:
                         pass
                     t_p = time.perf_counter()
                     self.overlay.present(cx, cy)
+                    self._tick_capture()
                     self.frame_prof.record_subsystem(
                         "present", (time.perf_counter() - t_p) * 1000.0)
                     # Only a frame that actually reached the screen counts
@@ -1372,7 +1454,8 @@ class DiffyApp:
 
         try:
             from .impressions import composite_blooms, expand_bounds
-            blooms = (snap.get("glass") or {}).get("blooms") or []
+            blooms = ([] if self._presentation_active()
+                      else (snap.get("glass") or {}).get("blooms") or [])
             q_bud = QUALITY_BUDGETS["balanced"]
             if self.trail_engine is not None:
                 q_bud = QUALITY_BUDGETS.get(
@@ -2648,11 +2731,26 @@ class DiffyApp:
             line = fact or label
         if not line:
             return
+        if self._presentation_active():
+            return
         try:
             self.game_tips.show(line[:220], priority=1,
                                 pos=ut.get("pos"), life=4.2)
         except Exception:
             pass
+
+    def set_presentation(self, v=None) -> bool:
+        """Presentation mode — privacy scrubbing for streaming/recording.
+        Live effect is immediate: every seam reads the flag fresh each
+        frame; the enforcement tick closes what was already open."""
+        v = (not bool(self.cfg.get("presentation.enabled", False))) \
+            if v is None else bool(v)
+        self.cfg.set("presentation.enabled", v)
+        self.cfg.save()
+        log.info("presentation mode %s", "ON — private surfaces suppressed"
+                 if v else "off")
+        self._bump()
+        return v
 
     # ------------------------------------------------- settings facade
     # V1.6: every live mutation lives behind a public method so The Nest,
@@ -2690,6 +2788,10 @@ class DiffyApp:
         self.hidden = (not self.hidden) if on is None else bool(on)
         log.info("hidden=%s", self.hidden)
         self._bump()
+        try:
+            self._sync_capture_window()
+        except Exception:
+            pass
         return self.hidden
 
     def set_debug(self, on=None) -> bool:
@@ -2721,6 +2823,188 @@ class DiffyApp:
             except Exception:
                 pass
         return on
+
+    # ---- audience events -----------------------------------------
+    def _sync_events(self):
+        """The socket exists exactly when the gate is open — no enabled
+        flag inside the interface, no thread without a need. Token is
+        generated once per install on first enable and persisted."""
+        try:
+            enabled = bool(self.cfg.get("events.enabled", False))
+        except Exception:
+            enabled = False
+        iface = self.event_interface
+        if not enabled:
+            if iface is not None:
+                try:
+                    iface.close()
+                except Exception:
+                    pass
+                self.event_interface = None
+            return
+        if iface is not None:
+            return
+        try:
+            from .events.server import EventInterface, generate_token
+            token = str(self.cfg.get("events.token", "") or "")
+            if not token:
+                token = generate_token()
+                self.cfg.set("events.token", token)
+                self.cfg.save()
+                log.info("event interface token generated (see Trust page)")
+            port = int(self.cfg.get("events.port", 8471))
+            iface = EventInterface(token, port)
+            if iface.start():
+                self.event_interface = iface
+        except Exception:
+            log.exception("event interface construction failed")
+            self.event_interface = None
+
+    def _tick_events(self, now):
+        """Drain accepted audience events onto the behavior bridge.
+        The interface already validated, paced and bounded them; what
+        remains is one gesture request each, priority 1 — the same gate
+        a model reply passes, with the creature's own arbitration fully
+        in force (evade/startle/carry always win)."""
+        iface = self.event_interface
+        if iface is None:
+            return
+        try:
+            items = iface.drain()
+        except Exception:
+            return
+        if not items:
+            return
+        sim = self.sim
+        bridge = getattr(sim, "mind_bridge", None) if sim is not None else None
+        if bridge is None:
+            return
+        for name, gesture, priority, _t in items:
+            try:
+                bridge.request(gesture, now, priority=priority)
+            except Exception:
+                pass
+        log.info("audience: %s", ",".join(n for n, _g, _p, _t in items))
+
+    def set_events(self, on=None) -> bool:
+        v = (not bool(self.cfg.get("events.enabled", False))) \
+            if on is None else bool(on)
+        self.cfg.set("events.enabled", v)
+        self.cfg.save()
+        log.info("audience events=%s", v)
+        self._sync_events()
+        self._bump()
+        return v
+
+    def events_token(self) -> str:
+        """The Trust page shows the token so the streamer can copy it
+        into their bot. Empty when the interface is off."""
+        if not bool(self.cfg.get("events.enabled", False)):
+            return ""
+        return str(self.cfg.get("events.token", "") or "")
+
+    # ---- capture surface --------------------------------------
+    def _capture_cfg(self):
+        return (bool(self.cfg.get("capture.enabled", False)),
+                str(self.cfg.get("capture.background", "chroma")),
+                int(self.cfg.get("capture.size", 480)),
+                str(self.cfg.get("capture.position", "bottom-right")))
+
+    def _sync_capture_window(self):
+        """Lifecycle follows the gate exactly: enabled+visible creature
+        means the window exists and shows; anything else means it does
+        not. Recreated when size changes — the DIB is size-fixed."""
+        try:
+            enabled, bg, size, pos = self._capture_cfg()
+            want = enabled and not self.hidden
+            cw = self.capture_window
+            if not want:
+                if cw is not None:
+                    try:
+                        cw.destroy()
+                    except Exception:
+                        pass
+                    self.capture_window = None
+                return
+            if cw is not None and cw.size != size:
+                try:
+                    cw.destroy()
+                except Exception:
+                    pass
+                cw = None
+                self.capture_window = None
+            if cw is None:
+                try:
+                    from .platform_win.capture_window import CaptureWindow
+                    cw = CaptureWindow(size)
+                    if not cw.create():
+                        log.warning("capture surface could not be created")
+                        return
+                    cw.on_placed = self._capture_placed
+                    self.capture_window = cw
+                except Exception:
+                    log.exception("capture surface construction failed")
+                    self.capture_window = None
+                    return
+            if pos != "free" or getattr(self, "_capture_xy", None) is None:
+                x, y = cw.corner_position(pos)
+                cw.place(x, y)
+            if not cw.visible:
+                cw.set_visible(True)
+        except Exception:
+            pass
+
+    def _capture_placed(self, x, y):
+        """A user drag lands — free placement remembers it."""
+        try:
+            self._capture_xy = (int(x), int(y))
+            if self.cfg.get("capture.position", "") != "free":
+                self.cfg.set("capture.position", "free")
+                self.cfg.save()
+        except Exception:
+            pass
+
+    def _tick_capture(self):
+        """Per-frame mirror: copy the creature's frame into the capture
+        surface. Runs only when the surface exists — the gate's zero-
+        cost invariant is structural, not just a skipped branch."""
+        cw = self.capture_window
+        if cw is None or not cw.visible:
+            return
+        ov = self.overlay
+        if ov is None or ov.frame is None:
+            return
+        try:
+            bg = str(self.cfg.get("capture.background", "chroma"))
+            cost = cw.present_from(ov, bg)
+            self.frame_prof.record_subsystem("capture", cost)
+        except Exception:
+            pass
+
+    def set_capture(self, on=None) -> bool:
+        v = (not bool(self.cfg.get("capture.enabled", False))) \
+            if on is None else bool(on)
+        self.cfg.set("capture.enabled", v)
+        self.cfg.save()
+        log.info("capture surface=%s", v)
+        self._capture_xy = None
+        self._sync_capture_window()
+        self._bump()
+        return v
+
+    def set_capture_spec(self, background=None, size=None, position=None):
+        if background in ("chroma", "opaque"):
+            self.cfg.set("capture.background", background)
+        if size in (320, 480, 640):
+            self.cfg.set("capture.size", int(size))
+        if position in ("bottom-right", "bottom-left", "top-right",
+                        "top-left", "free"):
+            self.cfg.set("capture.position", position)
+            if position != "free":
+                self._capture_xy = None
+        self.cfg.save()
+        self._sync_capture_window()
+        self._bump()
 
     def set_voice(self, on=None) -> bool:
         v = (not bool(self.cfg.get("voice.enabled", False))) \
@@ -3184,6 +3468,8 @@ class DiffyApp:
             self.request_exit()
         elif cid == CMD_PAUSE:
             self.set_paused()
+        elif cid == CMD_PRESENTATION:
+            self.set_presentation()
         elif cid == CMD_HIDDEN:
             self.set_hidden()
         elif cid == CMD_DEBUG:
@@ -4162,7 +4448,9 @@ class DiffyApp:
                             action="express", score=0.5, fact="Inspect this learning event in the Glasshouse.",
                             signature="learning:" + event["id"], pos=self.sim.body.center, t=self.sim.t)
         question = learning.ready_question()
-        if question and self.chat is not None and question["id"] != getattr(self, "_learning_question", None):
+        if (question and self.chat is not None
+                and not self._presentation_active()
+                and question["id"] != getattr(self, "_learning_question", None)):
             self._learning_question = question["id"]
             text = ("I have a little theory to check. It is waiting in the Glasshouse Journal."
                     if policy["streaming_safe"] else question["text"])
@@ -4973,6 +5261,18 @@ class DiffyApp:
             log.warning("trail overlay cleanup: %s", e)
         try:
             if self.overlay:
+                if self.capture_window is not None:
+                    try:
+                        self.capture_window.destroy()
+                    except Exception:
+                        pass
+                    self.capture_window = None
+                if self.event_interface is not None:
+                    try:
+                        self.event_interface.close()
+                    except Exception:
+                        pass
+                    self.event_interface = None
                 self.overlay.destroy()
         except Exception as e:
             log.warning("overlay cleanup: %s", e)

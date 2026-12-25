@@ -2811,6 +2811,51 @@ class ControlNest:
                          "Known games by process name, League match facts "
                          "by the game's own loopback feed. Needs Application in front.",
                          "games", self.bridge.toggle_games)
+        self._toggle_row(parent, "Presentation mode",
+                         "For streaming and recording: chat, journals, "
+                         "inspectors and notices hide completely while it "
+                         "holds. The creature performs on. End it from the "
+                         "tray — the Nest itself is private and closes.",
+                         "presentation", self.bridge.toggle_presentation)
+        self._toggle_row(parent, "Capture window",
+                         "A plain square window mirroring the creature, "
+                         "for OBS window capture and virtual cameras — the "
+                         "desktop overlay is invisible to them. Green "
+                         "background keys out in your streaming software.",
+                         "capture", self.bridge.toggle_capture)
+        self._toggle_row(parent, "Audience events",
+                         "Lets streaming tools on this PC ask the creature "
+                         "to react — cheers, treats, pats — over a local "
+                         "token-locked endpoint. Gestures only: no text, "
+                         "no memory, no settings. Paced and finite.",
+                         "events", self.bridge.toggle_events)
+        self._w["events_token_row"] = self._muted(parent, "", pady=(self._u(2), 0))
+
+        # capture layout chips — small reachability for the streaming
+        # layout decisions: how big, keyed or solid, which corner.
+        cap = tk.Frame(parent, bg=T.C_BG)
+        cap.pack(fill="x", padx=self._u(14), pady=(self._u(3), 0))
+        for label, kind, val in (
+                ("320px", "size", 320), ("480px", "size", 480),
+                ("640px", "size", 640),
+                ("chroma", "background", "chroma"),
+                ("charcoal", "background", "opaque"),
+                ("↙", "position", "bottom-left"),
+                ("↘", "position", "bottom-right"),
+                ("↖", "position", "top-left"),
+                ("↗", "position", "top-right")):
+            b = tk.Label(cap, text=label, bg=T.C_CARD, fg=T.C_MUTED,
+                         font=self._f(7), padx=self._u(6),
+                         pady=self._u(3), cursor="hand2", takefocus=1,
+                         highlightthickness=1,
+                         highlightbackground=T.C_CARD,
+                         highlightcolor=T.C_ACCENT)
+            b.pack(side="left", padx=(0, self._u(3)))
+            b.bind("<Button-1>",
+                   lambda _e, k=kind, v=val: self._capture_chip(k, v))
+            b.bind("<Return>",
+                   lambda _e, k=kind, v=val: self._capture_chip(k, v))
+            _hover(b, T.C_CARD, T.C_CARD_HI)
         self._w["trust_mind"] = self._muted(parent, "", pady=(self._u(4), 0))
         self._link_row(parent, "Conversation, screen text and memory live in Mind & Voice",
                        lambda: self._show("intelligence"))
@@ -2822,6 +2867,17 @@ class ControlNest:
         self._files_wrap.pack(fill="x", padx=self._u(14))
         self._link_row(parent, "Open the data folder", self.bridge.open_config_folder)
 
+    def _capture_chip(self, kind, val):
+        try:
+            if kind == "size":
+                self.bridge.set_capture_spec(size=val)
+            elif kind == "background":
+                self.bridge.set_capture_spec(background=val)
+            else:
+                self.bridge.set_capture_spec(position=val)
+        except Exception:
+            pass
+
     def _sync_trust(self, s):
         sw = self._w.get("tog_den_expeditions")
         if sw is not None:
@@ -2831,10 +2887,24 @@ class ControlNest:
             except Exception:
                 pass
         for key in ("app_activity", "idle_state", "spatial", "ears",
-                    "ears_music", "games"):
+                    "ears_music", "games", "presentation", "capture",
+                    "events"):
             sw = self._w.get(f"tog_{key}")
             if sw is not None:
                 sw.set(s.get(key))
+        lbl = self._w.get("events_token_row")
+        if lbl is not None:
+            try:
+                tok = self.bridge.events_token()
+                if tok:
+                    lbl.configure(
+                        text=f"event token for your streaming tool: {tok}")
+                elif s.get("events"):
+                    lbl.configure(text="event token generates on first enable")
+                else:
+                    lbl.configure(text="")
+            except Exception:
+                pass
         xp = s.get("experience") or {}
         for key, leaf in (("xp_enabled", "enabled"), ("xp_persist", "persist")):
             sw = self._w.get(f"tog_{key}")

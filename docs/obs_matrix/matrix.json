@@ -1,0 +1,23 @@
+[
+ {
+  "row": "capture_window",
+  "verdict": "PASS",
+  "path": "docs/obs_matrix\\capture_window.png",
+  "notes": "window-capture of the opaque capture surface \u2014 creature surface captured; chroma purity 89%",
+  "green_frac": 0.889,
+  "lit_frac": 1.0
+ },
+ {
+  "row": "layered_overlay",
+  "verdict": "EXPECTED-ABSENT",
+  "notes": "screenshot: GetSourceScreenshot failed: 702 Failed to render screenshot. \u2014 layered windows are invisible to window capture; this absence is why the capture surface exists"
+ },
+ {
+  "row": "chroma_keyed",
+  "verdict": "PASS",
+  "path": "docs/obs_matrix\\chroma_keyed.png",
+  "notes": "chroma-key filter applied \u2014 keyed output \u2014 keyed clean: 92% transparent, green 0.0%",
+  "green_frac": 0.0,
+  "lit_frac": 0.084
+ }
+]

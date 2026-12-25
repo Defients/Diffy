@@ -158,6 +158,34 @@ DEFAULTS = {
         "reduce_motion": "auto",       # auto | on | off (decorative anim)
     },
     "autostart": False,                # launch on login — strictly opt-in
+    # PRESENTATION MODE — privacy scrubbing for streaming/recording.
+    # While active: private windows (chat, journals, inspectors, the
+    # Nest) are closed and barred; composited private content (glass
+    # sigils, asides, commentary, proactive text) is suppressed at the
+    # source. The creature itself performs on — that is the point.
+    # Not a permission: it grants nothing and forgets nothing.
+    "presentation": {
+        "enabled": False,
+    },
+    # CAPTURE SURFACE — a plain opaque window mirroring the creature,
+    # sized and placed for streaming layouts, capturable by OBS window
+    # capture and virtual cameras where the layered desktop overlay is
+    # not. Off means zero cost — no window, no frame work.
+    "capture": {
+        "enabled": False,
+        "background": "chroma",        # chroma | opaque
+        "size": 480,                   # 320 | 480 | 640 px square
+        "position": "bottom-right",    # corner presets + free
+    },
+    # AUDIENCE EVENTS — opt-in local event interface. Loopback-only,
+    # token-authorized, schema-validated against a finite effect enum,
+    # rate-limited, fail-closed. Off by default: no socket, no thread,
+    # zero cost. The token generates on first enable.
+    "events": {
+        "enabled": False,
+        "port": 8471,                  # loopback bind only, always
+        "token": "",                   # generated per-install, never hardcoded
+    },
     "debug": False,
     "debug_marks": False,
 }
@@ -450,6 +478,40 @@ class Config:
         self.data["home"] = normalize_home(self.data.get("home"))
         self.data["experience"] = normalize_experience(self.data.get("experience"))
         self.data["den"] = normalize_den(self.data.get("den"))
+        # presentation / capture / events — Connected Readiness surfaces.
+        # Hand-edited junk degrades to off-and-safe, never to open.
+        pr = self.data.setdefault("presentation", {})
+        if not isinstance(pr, dict):
+            pr = {}
+            self.data["presentation"] = pr
+        pr["enabled"] = bool(pr.get("enabled", False))
+        ca = self.data.setdefault("capture", {})
+        if not isinstance(ca, dict):
+            ca = {}
+            self.data["capture"] = ca
+        ca["enabled"] = bool(ca.get("enabled", False))
+        if ca.get("background") not in ("chroma", "opaque"):
+            ca["background"] = "chroma"
+        try:
+            ca["size"] = int(ca.get("size", 480))
+        except (TypeError, ValueError):
+            ca["size"] = 480
+        if ca["size"] not in (320, 480, 640):
+            ca["size"] = 480
+        if ca.get("position") not in ("bottom-right", "bottom-left",
+                                      "top-right", "top-left", "free"):
+            ca["position"] = "bottom-right"
+        ev = self.data.setdefault("events", {})
+        if not isinstance(ev, dict):
+            ev = {}
+            self.data["events"] = ev
+        ev["enabled"] = bool(ev.get("enabled", False))
+        try:
+            ev["port"] = min(max(int(ev.get("port", 8471)), 1024), 65535)
+        except (TypeError, ValueError):
+            ev["port"] = 8471
+        tok = ev.get("token", "")
+        ev["token"] = tok if isinstance(tok, str) and len(tok) <= 128 else ""
         st = self.data.setdefault("studio", {})
         if not isinstance(st, dict):
             st = {}

@@ -149,6 +149,19 @@ class FakeBridge:
 
     def toggle_games(self):
         self.calls.append(("toggle_games",))
+    def toggle_presentation(self):
+        self.calls.append(("toggle_presentation",))
+        return False
+    def toggle_capture(self):
+        self.calls.append(("toggle_capture",))
+        return False
+    def toggle_events(self):
+        self.calls.append(("toggle_events",))
+        return False
+    def events_token(self):
+        return ""
+    def set_capture_spec(self, **kw):
+        self.calls.append(("set_capture_spec", kw))
         self.snap["games"] = not self.snap.get("games", False)
         self._ver += 1
         return True

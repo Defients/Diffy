@@ -116,3 +116,14 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   `reset_drift` re-zeros without erasing. Behavioral probes:
   `tests/test_divergence.py` — seed-pooled occupancy, never per-seed
   directional asserts (chaotic sensitivity makes them noise).
+- CONNECTED READINESS: `diffy/presentation.py` (privacy matrix —
+  windows close-and-bar, composited content suppresses at source;
+  tray is the guaranteed escape), `diffy/platform_win/capture_window.py`
+  (opaque mirror for OBS — NEVER WS_EX_TOOLWINDOW, that style is what
+  capture enumeration filters out), `diffy/events/` (loopback-only
+  audience endpoint — finite gesture enum, token, rate-limited,
+  fail-closed; BIND_HOST is a constant, never config). Trust rows +
+  capture chips in the Nest Trust page. tests/test_events.py is the
+  V1.4.1 tactile suite — audience tests live in test_audience_events.py
+  (do not overwrite). OBS qualification: tools/obs_capture_matrix.py
+  (obs-websocket v5, restores scene after). Spec: docs/CONNECTED_READINESS.md.

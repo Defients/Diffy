@@ -1,0 +1,127 @@
+"""The experience model — kinds, tiers, permissions, validation.
+
+Privacy contract (load-bearing, tested):
+  * entries carry a kind, a timestamp, a significance and a bounded
+    refs dict. Refs values are booleans, finite numbers, or short enum-
+    like strings (`^[a-z0-9_:.-]{1,64}$`) — never free text, never a
+    coordinate, never a title, never anything a user typed or showed.
+  * permission inheritance (VITATRIX amendment 3): a kind whose
+    `permissions` list is non-empty may only be recorded while EVERY
+    dotted config key in that list is enabled. The creature's own life
+    events (a duet traded, a homecoming noticed) need nothing beyond
+    the creature existing; observations of the user's world inherit
+    the exact gates of the subsystem that perceived them.
+  * motifs — the creature's creative treasury — are normalized
+    unit-square contours of traded lines. They encode a shape, not a
+    place: quantized to two decimals in [0,1], bounded to 49 points,
+    referenced by hash. They are the closest thing the memory has to
+    creative material, and they are still not user content in any
+    meaningful sense: no screen, no text, no position on any desktop.
+
+Two tiers (VITATRIX amendment 1): episodes fade; milestones do not.
+The first occurrence of any kind is always a milestone — the
+developmental history of an individual is exactly the set of things
+that must never be silently evicted.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+
+# kind -> (tier, significance, permissions, summary)
+# permissions: dotted config keys that must ALL be enabled to record.
+KINDS = {
+    # --- the creature's own life: always permitted -------------------
+    "duet":         ("episode", 0.55, (), "traded a line with the hand"),
+    "echo":         ("episode", 0.60, (), "heard its own line back"),
+    "pet":          ("episode", 0.35, (), "sustained gentle contact"),
+    "homecoming":   ("episode", 0.40, (), "the owner returned after a long away"),
+    "placement":    ("episode", 0.30, (), "carried and set down somewhere new"),
+    "adopted":      ("milestone", 1.00, (), "an identity was chosen"),
+    "bond_deepened": ("milestone", 0.70, (), "the attachment deepened"),
+    "den_build":    ("milestone", 0.85, (), "built something in the den"),
+    "invention":    ("milestone", 0.90, (), "conceived and made something new"),
+    "keepsake":     ("milestone", 0.80, (), "a shared moment became a keepsake"),
+    "evolution":    ("milestone", 1.00, (), "became something more"),
+    # --- permission-inherited observations of the shared world -------
+    "discovery":    ("episode", 0.45, ("curiosity.enabled",),
+                     "investigated something worth noticing"),
+    "dream_woven":  ("episode", 0.50, ("learning.enabled",),
+                     "imagined a constellation while asleep"),
+    "game_session": ("episode", 0.45, ("games.enabled", "diffy.permissions.app_activity"),
+                     "shared time in a game"),
+}
+
+EPISODE_CAP = 500
+EPISODE_MAX_AGE = 90.0 * 86400.0
+MILESTONE_CAP = 256       # safety valve only — years of life to fill
+MAX_REFS = 6
+MAX_MOTIFS = 24
+MOTIF_POINTS = 49
+
+_REF_STR = re.compile(r"^[a-z0-9_:.\-]{1,64}$")
+_REF_KEY = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
+
+
+def kind_spec(kind):
+    return KINDS.get(kind)
+
+
+def clean_refs(refs):
+    """Whitelist filter — invalid entries are dropped one by one, so a
+    hand-edited or buggy feed can never smuggle content into the record.
+    Returns the cleaned refs dict (possibly empty)."""
+    out = {}
+    if not isinstance(refs, dict):
+        return out
+    for key, value in list(refs.items())[:MAX_REFS * 2]:
+        if len(out) >= MAX_REFS:
+            break
+        if not isinstance(key, str) or not _REF_KEY.match(key):
+            continue
+        if isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, (int, float)) and math.isfinite(value):
+            out[key] = max(-1e6, min(1e6, value))
+        elif isinstance(value, str) and _REF_STR.match(value):
+            out[key] = value
+        # everything else — text, lists, dicts, None — never enters
+    return out
+
+
+def clean_motif(points):
+    """Quantize a contour into the treasury form: at most MOTIF_POINTS
+    [x, y] pairs in the unit square, two-decimal precision. None when
+    the input is not contour-shaped."""
+    if not hasattr(points, "__len__"):
+        return None
+    try:
+        pts = []
+        for pair in list(points)[:MOTIF_POINTS]:
+            x, y = float(pair[0]), float(pair[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return None
+            pts.append([round(min(1.0, max(0.0, x)), 2),
+                        round(min(1.0, max(0.0, y)), 2)])
+        if len(pts) < 8:
+            return None
+        return pts
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def motif_key(points):
+    """A short stable hash of a cleaned motif — the reference entries
+    carry. Not reversible, not meaningful, just a name for a shape."""
+    pts = clean_motif(points)
+    if pts is None:
+        return None
+    # FNV-1a over the quantized bytes — deterministic across runs,
+    # no randomness, no dependency.
+    h = 1469598103934665603
+    for x, y in pts:
+        for v in (x, y):
+            for ch in ("%.2f" % v).encode("ascii"):
+                h = ((h ^ ch) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return "m%x" % h

@@ -22,6 +22,7 @@ from .games.settings import DEFAULT_GAMES, normalize_games
 from .curiosity.settings import DEFAULT_CURIOSITY, normalize_curiosity
 from .stardust.settings import DEFAULT_STARDUST, normalize_stardust
 from .sim.home import DEFAULT_HOME, normalize_home
+from .experience.settings import DEFAULT_EXPERIENCE, normalize_experience
 from .den.settings import DEFAULT_DEN, normalize_den
 from .difference.migrate import data_root, migrate_legacy
 
@@ -142,6 +143,7 @@ DEFAULTS = {
     # Own-body memory (perches/haunts) defaults on; window familiarity
     # is a separate opt-in; `persist` gates the file, not the memory.
     "home": copy.deepcopy(DEFAULT_HOME),
+    "experience": copy.deepcopy(DEFAULT_EXPERIENCE),
     # THE DEN — the creature's physical home on the desktop. Strictly
     # opt-in: enabled=false means zero cost — no actors, no surface,
     # no tick work. `open` is the persisted intent to reopen on launch.
@@ -446,6 +448,7 @@ class Config:
         self.data["curiosity"] = normalize_curiosity(self.data.get("curiosity"))
         self.data["stardust"] = normalize_stardust(self.data.get("stardust"))
         self.data["home"] = normalize_home(self.data.get("home"))
+        self.data["experience"] = normalize_experience(self.data.get("experience"))
         self.data["den"] = normalize_den(self.data.get("den"))
         st = self.data.setdefault("studio", {})
         if not isinstance(st, dict):

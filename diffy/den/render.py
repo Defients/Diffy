@@ -630,7 +630,7 @@ class DenRenderer:
 
     def render_into(self, frame, dt, *, origin, pieces=(), spark=None,
                     actors=(), bursts=(), now=0.0, fx=None,
-                    inventions=(), keepsakes=()):
+                    inventions=(), keepsakes=(), ceremony=None):
         """Compose one frame. `origin` is the den's desktop (x, y) so
         callers pass desktop-space positions for scene objects; pieces
         are already den-local. All inputs are plain data — the renderer
@@ -732,3 +732,41 @@ class DenRenderer:
             rs = ring.shape[0]
             _composite(frame, ring, int(lx - rs / 2), int(ly - rs / 2),
                        alpha=max(0.0, 0.5 - f * 0.5))
+        # ---- the transformation cocoon: attention narrows (the whole
+        # room dims), light-motes gather or open, and at the heart a
+        # bloom in the branch's hue. Drawn last of the room: nothing
+        # in the den outshines a becoming.
+        if ceremony is not None:
+            try:
+                dim = float(ceremony.get("dim", 0.0))
+                if dim > 0.0:
+                    frame[..., :3] = (frame[..., :3].astype(np.float32)
+                                      * (1.0 - dim)).astype(np.uint8)
+                hue = ceremony.get("hue") or (1.0, 0.9, 0.65)
+                lx = float(ceremony.get("x", 0.0))
+                ly = float(ceremony.get("y", 0.0))
+                bloom = float(ceremony.get("bloom", 0.0))
+                ring_r = float(ceremony.get("ring", 1.0))
+                outward = float(ceremony.get("outward", 0.0))
+                u = float(ceremony.get("u", 0.0))
+                if bloom > 0.01:
+                    core = self._mote_sprite(int(90 + 60 * bloom), hue)
+                    cs = core.shape[0]
+                    _composite(frame, core, int(lx - cs / 2),
+                               int(ly - cs / 2), alpha=0.85 * bloom)
+                # the ring: twelve motes converging (swaddle) or
+                # opening outward (emergence), each a little breath
+                n_motes = 12
+                base_rad = 110.0 * ring_r + 18.0
+                for k in range(n_motes):
+                    ang = k / n_motes * 2 * np.pi + self.t * 0.35
+                    wob = 1.0 + 0.08 * np.sin(self.t * 2.1 + k * 1.7)
+                    rad = base_rad * wob
+                    px = int(lx + np.cos(ang) * rad)
+                    py = int(ly + np.sin(ang) * rad)
+                    fade = 1.0 - outward * 0.9
+                    mote = self._mote_sprite(14, hue)
+                    _composite(frame, mote, px - 7, py - 7,
+                               alpha=max(0.0, 0.75 * u * fade))
+            except Exception:
+                pass

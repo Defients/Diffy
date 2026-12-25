@@ -63,6 +63,9 @@ class DenRuntime:
                                           # making is choreographed
         self._build_at = -1.0             # earliest trigger time
         self._build_done_this_session = False
+        self.ceremony = None              # TransformationCeremony —
+                                          # outranks every other beat
+        self._ceremony_reform = None      # app callback: branch -> bool
         self.pressing = None              # PressingDirector while a
                                           # memory crystallizes
         self._pressing_candidate = None   # (entry, texture, born)
@@ -526,13 +529,80 @@ class DenRuntime:
             self.events.append("released")
 
     # ------------------------------------------------------------- tick
+    def set_ceremony_reform(self, fn):
+        """The app's reform callback: (branch) -> bool. Wired once —
+        the moment itself does attain/express/persist outside the den,
+        because identity is bigger than the room it happens in."""
+        self._ceremony_reform = fn
+
+    def begin_ceremony(self, branch, spec, sim):
+        """Arm the transformation. The room must be home and quiet —
+        no build, no pressing, no ceremony already. Returns True when
+        the beat actually begins; anything else is an honest no."""
+        if sim is None or self.state != "home":
+            return False
+        if self.ceremony is not None or self.builder is not None or                 self.pressing is not None:
+            return False
+        if self.rect is None:
+            return False
+        try:
+            from ..evolution.ceremony import TransformationCeremony
+            w = self.rect.width if hasattr(self.rect, "width") else 560
+            h = self.rect.height if hasattr(self.rect, "height") else 420
+            center_local = (w / 2.0, h * 0.42)
+            self.ceremony = TransformationCeremony(
+                self.rect, branch, spec, center_local)
+            self.events.append("ceremony_started")
+            return True
+        except Exception:
+            log.exception("ceremony could not begin")
+            self.ceremony = None
+            return False
+
+    @property
+    def creature_alpha(self):
+        """The creature frame's compositing alpha — 1.0 always except
+        inside the light phases of a transformation."""
+        if self.ceremony is not None:
+            try:
+                return self.ceremony.creature_alpha
+            except Exception:
+                pass
+        return 1.0
+
     def tick(self, now, dt, sim):
         if self.state == "closed" or self.rect is None:
             return
         self._last_now = now
+        # the transformation — first, always: nothing in the room
+        # outranks a becoming, and nothing else may begin during one
+        if self.ceremony is not None and sim is not None:
+            self.ceremony.step(dt, now, sim.brain,
+                               body_center=sim.body.center,
+                               body_speed=float(sim.body.speed))
+            if "reform" in self.ceremony.events:
+                self.ceremony.events.remove("reform")
+                ok = False
+                try:
+                    if self._ceremony_reform is not None:
+                        ok = bool(self._ceremony_reform(
+                            self.ceremony.branch))
+                except Exception:
+                    log.exception("ceremony reform callback failed")
+                if not ok:
+                    # no false emergence — without the reform the light
+                    # simply fades and the creature is unchanged
+                    self.ceremony.aborted = True
+            if self.ceremony.events:
+                self.events.extend(self.ceremony.events)
+                self.ceremony.events.clear()
+            if self.ceremony.finished or self.ceremony.aborted:
+                if self.ceremony.finished:
+                    self.events.append("ceremony_done")
+                self.ceremony = None
         # the first making: choreographed before physics so the scripted
         # glide writes positions this frame's friction then settles
-        if self.builder is not None and sim is not None:
+        if self.ceremony is None and self.builder is not None                 and sim is not None:
             self.builder.step(dt, now, sim.brain)
             if self.builder.events:
                 self.events.extend(self.builder.events)
@@ -549,7 +619,7 @@ class DenRuntime:
                 self.builder = None
                 self._build_done_this_session = True
         # the pressing: quieter than the making and never concurrent
-        if self.pressing is not None and sim is not None:
+        if self.ceremony is None and self.pressing is not None                 and sim is not None:
             self.pressing.step(dt, now, sim.brain,
                                body_center=sim.body.center)
             if "pressed" in self.pressing.events and \
@@ -834,10 +904,30 @@ class DenRuntime:
                 else:
                     fxk["arrive"] = 1.0
                 keep_descs.append({"x": k.x, "y": k.y, "fx": fxk})
+        cer_desc = None
+        if self.ceremony is not None:
+            try:
+                coc = self.ceremony.cocoon
+                if coc is not None:
+                    hue = (1.0, 0.9, 0.65)
+                    try:
+                        from ..render.theme import THEMES
+                        th = THEMES.get(str((self.ceremony.spec or {})
+                                            .get("theme", "")), None)
+                        if th is not None:
+                            hue = tuple(th.get("rim", th.get("core")))
+                    except Exception:
+                        pass
+                    cer_desc = dict(coc)
+                    cer_desc["dim"] = self.ceremony.room_dim
+                    cer_desc["hue"] = hue
+            except Exception:
+                cer_desc = None
         self.renderer.render_into(
             frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
             actors=actors, bursts=bursts, now=now, fx=fx,
-            inventions=inv_descs, keepsakes=keep_descs)
+            inventions=inv_descs, keepsakes=keep_descs,
+            ceremony=cer_desc)
 
     # ------------------------------------------------------- persistence
     def _persist(self):

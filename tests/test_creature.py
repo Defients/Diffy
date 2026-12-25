@@ -238,8 +238,15 @@ class TestIdentity(unittest.TestCase):
         # a contract violation
         self.assertEqual(set(payload), {"schema", "id", "name", "species",
                                         "born", "seed", "evolution"})
+        # pending — reviewed when added (Phase 4): a registry branch
+        # key or None. Not user data — it names a form from the
+        # composable registry, the same vocabulary as branch/attained.
         self.assertEqual(set(payload["evolution"]),
-                         {"branch", "stage", "attained"})
+                         {"branch", "stage", "attained", "pending"})
+        pend = payload["evolution"]["pending"]
+        self.assertTrue(pend is None or
+                        (isinstance(pend, str) and len(pend) <= 40
+                         and " " not in pend))
 
     def test_describe_is_inspectable(self):
         c = CreatureIdentity(self.path)

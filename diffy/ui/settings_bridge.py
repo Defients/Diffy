@@ -603,6 +603,25 @@ class SettingsBridge:
             return {"available": False, "adopted": False,
                     "species": None, "name": "Dïffy"}
 
+    # ------------------------------------------------------ evolution
+    def evolution_state(self) -> dict:
+        try:
+            return self.app.evolution_state()
+        except Exception:
+            return {"adopted": False}
+
+    def consent_evolution(self, branch) -> bool:
+        with self._mut:
+            return bool(self.app.consent_evolution(branch))
+
+    def decline_evolution(self) -> bool:
+        with self._mut:
+            return bool(self.app.decline_evolution())
+
+    def express_form(self, branch) -> bool:
+        with self._mut:
+            return bool(self.app.express_form(branch))
+
     # ------------------------------------------------------------- den
     def set_den_enabled(self, on=None) -> bool:
         try:

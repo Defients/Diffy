@@ -138,6 +138,30 @@ class Sim:
         glass on a stale map."""
         return self.region.contains(x, y, margin)
 
+    def reform(self, body_params: BodyParams) -> None:
+        """Transform the body's geometry in place — evolution's physical
+        act. The mind is untouched: the brain reads the body fresh as a
+        per-step argument, so memory, intention, mood and every work-in-
+        progress gesture persist exactly as they should. What transfers
+        is physical continuity: position and the motion it carried.
+
+        Deterministic given the same life replayed: the new body's
+        cosmetic layout draws from the sim's own rng stream, so the
+        same seed at the same moment reforms identically. Must be
+        called BETWEEN steps, never mid-step."""
+        old = self.body
+        center = old.center.copy()
+        core_vel = old.vel[0].copy()
+        scale = float(getattr(self.p, "size_scale", 1.0))
+        new = SoftBody(body_params, center=center, rng=self.rng)
+        # the motion it carried: core velocity transfers whole, the
+        # ring inherits it too — the spring lattice re-equilibrates
+        # within a breath, which is honestly what a new body does
+        new.vel[:] = core_vel
+        self.body = new
+        if scale != 1.0:
+            new.set_scale(scale, instant=True)
+
     def set_size_scale(self, s: float, instant: bool = False) -> float:
         """Runtime body-size control. Updates `Params.size_scale` (brain
         maneuver geometry reads it live) and drives a smooth, drift-free

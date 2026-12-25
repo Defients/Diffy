@@ -126,7 +126,8 @@ class CreatureIdentity:
                 "seed": self.seed,
                 "evolution": {"branch": self.evolution.get("branch"),
                               "stage": int(self.evolution.get("stage", 0)),
-                              "attained": list(self.evolution.get("attained", []))}}
+                              "attained": list(self.evolution.get("attained", [])),
+                              "pending": self.evolution.get("pending")}}
 
     def flush(self):
         if not self.path or not self.dirty:
@@ -196,5 +197,13 @@ class CreatureIdentity:
                 self.evolution["stage"] = max(0, min(8, int(evo.get("stage", 0))))
             except (TypeError, ValueError):
                 pass
+            pending = evo.get("pending")
+            if isinstance(pending, str) and 3 <= len(pending) <= 40 and                     pending not in self.evolution["attained"]:
+                try:
+                    from ..evolution.forms import branch_spec
+                    if branch_spec(pending) is not None:
+                        self.evolution["pending"] = pending
+                except Exception:
+                    pass
         self._persisted = True
         self.dirty = False

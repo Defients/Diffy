@@ -69,6 +69,17 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
 - Spatial observer freshness is wall-clock (`perf_counter`), not sim
   time — headless repros must stamp snapshots with real time or coverage
   silently reads as stale/empty.
+- EVOLUTION: `diffy/evolution/` — forms.py registry (species x stage
+  channels, keys `<species>.<concept>` stable, display names cosmetic),
+  eligibility.py (significance-weighted ever-lived counts, saturating
+  1-exp(-m/pivot) per dimension, multi-dimensional + relationship
+  gate, monotone, deterministic), ceremony.py (den-native witnessed
+  beat). Consent: `evolution.pending` in creature.json, two-step in
+  Nest Trust. `sim.reform(body_params)` swaps geometry live — the
+  brain reads body per-step so the mind never leaves. Harness note:
+  `_tick_den` calls `_maybe_ceremony`/`_build_params`/etc on self —
+  the milestone namespace must wire the complete production surface
+  or every tick dies silently into the fault-degrades handler.
 - VITATRIX: `diffy/experience/` (autobiographical memory — episodes
   expire, milestones/firsts never do; kinds inherit their originating
   permissions inside the store), `diffy/creature/` (persistent identity

@@ -2711,6 +2711,14 @@ class ControlNest:
         self._drift_wrap = tk.Frame(parent, bg=T.C_BG)
         self._drift_wrap.pack(fill="x", padx=self._u(14))
 
+        # --- what it may become ---------------------------------------
+        self._section(parent, "What it may become")
+        self._muted(parent, "a shared life ripens toward transformation — "
+                            "never a clock, never a count, and never "
+                            "without you")
+        self._evo_wrap = tk.Frame(parent, bg=T.C_BG)
+        self._evo_wrap.pack(fill="x", padx=self._u(14))
+
         # --- what it may do on its own --------------------------------
         self._section(parent, "What it may do on its own")
         self._toggle_row(parent, "Make things while you're away",
@@ -2821,6 +2829,7 @@ class ControlNest:
                     "The audition is coming." % c.get("name", "Dïffy")))
         self._sync_trust_moments()
         self._sync_trust_drift()
+        self._sync_trust_evolution()
         mind = self._w.get("trust_mind")
         if mind is not None:
             screen_on = bool(self.bridge.get("mind.screen_awareness", False))
@@ -2945,6 +2954,153 @@ class ControlNest:
             ok = False
         if ok:
             self.bridge.reset_drift()
+
+    def _sync_trust_evolution(self):
+        wrap = getattr(self, "_evo_wrap", None)
+        if wrap is None:
+            return
+        try:
+            if not wrap.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for ch in wrap.winfo_children():
+            ch.destroy()
+        try:
+            data = self.bridge.evolution_state()
+        except Exception:
+            data = {}
+        if not data.get("adopted"):
+            return
+        names = data.get("names") or {}
+        attained = data.get("attained") or []
+        expressed = data.get("expressed")
+        pending = data.get("pending")
+        clue = int(data.get("clue", 0))
+
+        def _lbl(txt, fg=T.C_MUTED):
+            tk.Label(wrap, text=txt, bg=T.C_BG, fg=fg,
+                     font=self._f(7), anchor="w",
+                     justify="left", wraplength=self._u(300)).pack(
+                         fill="x", pady=(0, self._u(2)))
+
+        # --- what it is now -------------------------------------------
+        if expressed and expressed in names:
+            nm = names[expressed]
+            _lbl("It is %s — %s. It will always also have been a %s."
+                 % (nm.get("name"), nm.get("epithet"),
+                    (data.get("species") or "creature")), fg=T.C_TEXT)
+        # --- attained shapes may be remembered ------------------------
+        if attained:
+            row = tk.Frame(wrap, bg=T.C_BG)
+            row.pack(fill="x", pady=(0, self._u(3)))
+            if expressed:
+                self._mini_btn(row, "remember its first shape",
+                               lambda: self._express_and_sync(None),
+                               fg=T.C_MUTED).pack(side="left",
+                                                  padx=(0, self._u(6)))
+            for key in attained:
+                if key == expressed:
+                    continue
+                nm = names.get(key) or {}
+                self._mini_btn(
+                    row, "remember %s" % (nm.get("name") or key),
+                    lambda k=key: self._express_and_sync(k),
+                    fg=T.C_MUTED).pack(side="left", padx=(0, self._u(6)))
+        # --- consent outstanding: the creature waits ------------------
+        if pending and pending in names:
+            nm = names[pending]
+            _lbl("Becoming %s waits for a quiet moment at home, "
+                 "with you there to see it." % nm.get("name"),
+                 fg=T.C_TEXT)
+            row = tk.Frame(wrap, bg=T.C_BG)
+            row.pack(fill="x", pady=(0, self._u(3)))
+            self._mini_btn(row, "not yet, after all",
+                           self._decline_evolution,
+                           fg=T.C_MUTED).pack(side="left")
+            return
+        # --- ripeness: the offer itself --------------------------------
+        if data.get("ripe") and data.get("branch") in names:
+            nm = names[data["branch"]]
+            _lbl("It is ready to become %s — %s. This is permanent: "
+                 "it will always have been both. When you are ready, "
+                 "open the Den and watch — it will not happen without "
+                 "you there." % (nm.get("name"), nm.get("epithet")),
+                 fg=T.C_TEXT)
+            row = tk.Frame(wrap, bg=T.C_BG)
+            row.pack(fill="x", pady=(0, self._u(3)))
+            self._consent_btn(row, data["branch"], nm)
+            return
+        # --- development short of ripeness: honest clues, never a bar -
+        if clue == 2:
+            _lbl("Something is gathering in it — you can feel it in "
+                 "how it moves.")
+        elif clue == 1:
+            _lbl("Small shifts — a creature becoming more itself.")
+        elif not attained:
+            _lbl("No sign yet — becoming takes a shared life, "
+                 "not a clock.")
+
+    def _express_and_sync(self, branch):
+        try:
+            self.bridge.express_form(branch)
+        except Exception:
+            pass
+        self._sync_trust_evolution()
+
+    def _decline_evolution(self):
+        try:
+            self.bridge.decline_evolution()
+        except Exception:
+            pass
+        self._sync_trust_evolution()
+
+    def _consent_btn(self, parent, branch, nm):
+        """Two deliberate clicks, the adoption pattern exactly: the
+        first arms, the second means it. Anything else disarms.
+        Built directly — _mini_btn binds its closure at construction,
+        so the arm/confirm label needs its own wiring."""
+        state = {"armed": False}
+        btn = tk.Label(parent, text="let it become", bg=T.C_CARD,
+                       fg=T.C_WARN, font=self._f(8),
+                       padx=self._u(10), pady=self._u(6), cursor="hand2",
+                       takefocus=1, highlightthickness=1,
+                       highlightbackground=T.C_BORDER,
+                       highlightcolor=T.C_ACCENT)
+        btn.pack(side="left")
+
+        def _click(_e=None):
+            if state["armed"]:
+                state["armed"] = False
+                try:
+                    btn.configure(text="let it become")
+                except tk.TclError:
+                    pass
+                self.bridge.consent_evolution(branch)
+                self._sync_trust_evolution()
+                return
+            state["armed"] = True
+            try:
+                btn.configure(text="truly — let it become %s"
+                              % (nm.get("name") or ""))
+            except tk.TclError:
+                return
+
+            def _disarm():
+                state["armed"] = False
+                try:
+                    btn.configure(text="let it become")
+                except tk.TclError:
+                    pass
+            try:
+                self.win.after(4000, _disarm)
+            except tk.TclError:
+                pass
+
+        btn.bind("<Button-1>", _click)
+        btn.bind("<Return>", _click)
+        btn.bind("<space>", _click)
+        _hover(btn, T.C_CARD, T.C_CARD_HI)
 
     def _sync_trust_files(self):
         wrap = getattr(self, "_files_wrap", None)

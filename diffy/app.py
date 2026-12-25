@@ -248,6 +248,19 @@ class DiffyApp:
         if species:
             from .creature.species import apply_species_baseline
             apply_species_baseline(p, species)
+        # VITATRIX evolution — what the creature has become, composed
+        # after species and before drift: deepening, never replacement.
+        # Neutral for base-form and pre-adoption creatures alike, so
+        # the behavioral fingerprints are untouched until a life has
+        # actually ripened AND the owner has consented.
+        try:
+            _evo = getattr(getattr(self, "creature", None), "evolution", None)
+            _branch = (_evo or {}).get("branch")
+        except Exception:
+            _branch = None
+        if _branch:
+            from .evolution.forms import apply_branch_baseline
+            apply_branch_baseline(p, _branch)
         # VITATRIX individuality drift — the life lived since the last
         # reset, as bounded multipliers over species temperament. Below
         # the quick-mode layer for the same reason species is: the
@@ -322,11 +335,19 @@ class DiffyApp:
             from .creature.species import species_spec
             _spec = species_spec(_sp)
             if _spec is not None:
+                _sil = dict(_spec["silhouette"])
+                try:
+                    _evo = getattr(self.creature, "evolution", None)
+                    _br = (_evo or {}).get("branch")
+                    if _br:
+                        from .evolution.forms import compose_silhouette
+                        _sil = compose_silhouette(_sil, _br)
+                except Exception:
+                    pass
                 if int(self.cfg.get("creature.particle_count", 13)) == 13:
-                    n_outer = max(6, int(_spec["silhouette"]["n_outer"]))
-                    ring_ratio = float(_spec["silhouette"].get(
-                        "ring_ratio", 1.13))
-                size_bias = float(_spec["silhouette"].get("size_bias", 1.0))
+                    n_outer = max(6, int(_sil["n_outer"]))
+                    ring_ratio = float(_sil.get("ring_ratio", 1.13))
+                size_bias = float(_sil.get("size_bias", 1.0))
         bp = BodyParams(
             n_outer=n_outer,
             ring_radius=self.cfg.get("creature.base_radius", 31.0) * ring_ratio * size_bias,
@@ -1192,6 +1213,19 @@ class DiffyApp:
                             (snap.get("glass") or {}).get("blooms"))
                     self.frame_prof.record_subsystem(
                         "raster", (time.perf_counter() - t_r) * 1000.0)
+                    # transformation dissolve: while a ceremony holds
+                    # the light phases the creature frame itself dims —
+                    # the body becomes the light that remakes it.
+                    # Premultiplied: scaling the whole frame is exact.
+                    try:
+                        rt = getattr(self, "den", None)
+                        if rt is not None:
+                            al = float(getattr(rt, "creature_alpha", 1.0))
+                            if al < 0.999:
+                                np.multiply(frame, al, out=frame,
+                                            casting="unsafe")
+                    except Exception:
+                        pass
                     t_p = time.perf_counter()
                     self.overlay.present(cx, cy)
                     self.frame_prof.record_subsystem(
@@ -1483,6 +1517,7 @@ class DiffyApp:
             rt.set_motif_resolver(self._motif_points_for)
             rt.set_keepsake_provider(self._keepsake_candidate)
             rt.set_presence_provider(self._owner_present)
+            rt.set_ceremony_reform(self._evolution_reform)
             self.den = rt
             try:
                 from .platform_win.den_window import DenWindow
@@ -1632,14 +1667,119 @@ class DiffyApp:
                 bond = 0.0
             seed += len(history) * 7
             import time as _time
+            try:
+                _evo = getattr(getattr(self, "creature", None),
+                               "evolution", None)
+                _branch = (_evo or {}).get("branch")
+            except Exception:
+                _branch = None
             return plan_creation(
                 species, bench_kinds=bench_kinds,
                 treasury_keys=treasury_keys, history=history,
                 inspiration=inspiration, seed=seed, bond=bond,
-                wall_t=_time.time())
+                wall_t=_time.time(), branch=_branch)
         except Exception:
             log.exception("creation plan failed — the bench stays quiet")
             return None
+
+    def _evolution_assessment(self):
+        """The creature's ripening, honestly computed on demand —
+        pure function of the book and the identity, no hidden state."""
+        try:
+            from .evolution.eligibility import evaluate
+            book = getattr(self, "experience", None)
+            cr = getattr(self, "creature", None)
+            if book is None or cr is None or not getattr(cr, "species", None):
+                return None
+            counts = dict(getattr(book, "counts", {}) or {})
+            motifs = len(getattr(book, "motifs", {}) or {})
+            return evaluate(cr.species, counts, motifs)
+        except Exception:
+            return None
+
+    def _evolution_reform(self, branch):
+        """The exact instant of transformation — the app owns what is
+        bigger than the room: identity, memory, persistence, and the
+        live re-application of everything the new form means."""
+        try:
+            from .evolution.forms import branch_spec
+            spec = branch_spec(branch)
+            cr = getattr(self, "creature", None)
+            if spec is None or cr is None:
+                return False
+            # consent must actually be armed for THIS branch — the
+            # ceremony cannot fire unprompted even by accident
+            pending = (cr.evolution or {}).get("pending")
+            if pending != branch:
+                log.warning("reform refused: no consent for %s", branch)
+                return False
+            # identity first: attain + express, unconditionally written
+            cr.attain(branch)
+            cr.express(branch)
+            cr.evolution["stage"] = int(spec.get("stage", 1))
+            cr.evolution.pop("pending", None)
+            cr.save()
+            # the body — geometry composed from species x branch
+            self._reform_body_live(spec)
+            # temperament re-composed live: species x branch x drift
+            try:
+                p_new = self._build_params()
+                self.sim.p = self.sim.brain.p = p_new
+                self.sim.brain.ctx.enabled = p_new.adaptive
+            except Exception:
+                log.exception("post-reform params rebuild failed")
+            # the palette of the new form — same live channel as species
+            try:
+                if self.raster is not None:
+                    self.raster.set_theme(str(spec.get("theme", "cosmos")))
+            except Exception:
+                pass
+            # the milestone — significance 1.0, never expiring
+            try:
+                book = getattr(self, "experience", None)
+                if book is not None:
+                    book.note("evolution",
+                              refs={"branch": str(branch)[:32],
+                                    "species": str(cr.species or "")[:12]})
+            except Exception:
+                log.exception("evolution milestone filing failed")
+            log.info("EVOLUTION: %s has become %s",
+                     getattr(cr, "name", "the creature"), branch)
+            return True
+        except Exception:
+            log.exception("reform failed — the creature is unchanged")
+            return False
+
+    def _reform_body_live(self, spec):
+        """The physical act: swap the sim's body for the evolved
+        geometry, continuity of position and motion preserved."""
+        try:
+            from .creature.species import species_spec
+            from .evolution.forms import compose_silhouette
+            from .sim.body import BodyParams
+            cr = getattr(self, "creature", None)
+            sp = species_spec(getattr(cr, "species", None))
+            if sp is None or self.sim is None:
+                return
+            sil = compose_silhouette(dict(sp["silhouette"]),
+                                     (cr.evolution or {}).get("branch"))
+            base = self.cfg.get("creature.base_radius", 31.0)
+            size_bias = float(sil.get("size_bias", 1.0))
+            n_outer = max(6, int(sil.get("n_outer", 12)))
+            # the owner's hand on particle count stays sovereign —
+            # evolution composes only over an untouched default
+            if int(self.cfg.get("creature.particle_count", 13)) != 13:
+                n_outer = max(6, int(
+                    self.cfg.get("creature.particle_count", 13)) - 1)
+            ring_ratio = float(sil.get("ring_ratio", 1.13))
+            bp = BodyParams(
+                n_outer=n_outer,
+                ring_radius=base * ring_ratio * size_bias,
+                core_radius=base * 0.65 * size_bias,
+                outer_radius=base * 0.48 * size_bias)
+            self.sim.reform(bp)
+        except Exception:
+            log.exception("live body reformation failed")
 
     def _restock_kinds(self, n):
         """What the creature brings home: species-weighted material
@@ -1713,6 +1853,158 @@ class DiffyApp:
                 self.raster.set_theme(self.cfg.get("render.theme", "cosmos"))
         except Exception:
             log.exception("form palette apply failed")
+
+    def _maybe_ceremony(self, rt):
+        """Consent armed + creature home + the owner watching + the
+        room quiet -> the becoming begins. Every gate is honest: no
+        consent no ceremony, no audience no theatre."""
+        try:
+            if rt.ceremony is not None or rt.state != "home":
+                return
+            cr = getattr(self, "creature", None)
+            if cr is None:
+                return
+            pending = (cr.evolution or {}).get("pending")
+            if not pending:
+                return
+            if not self._owner_present():
+                return
+            from .evolution.forms import branch_spec
+            spec = branch_spec(pending)
+            if spec is None:
+                # a corrupt pending clears rather than looping forever
+                try:
+                    cr.evolution.pop("pending", None)
+                    cr.flush()
+                except Exception:
+                    pass
+                return
+            rt.begin_ceremony(pending, spec, self.sim)
+        except Exception:
+            pass
+
+    # ------------------------------------------- evolution surface API
+    def evolution_state(self):
+        """The Nest's honest window into development: the assessment,
+        the clue tier, what has been attained, what (if anything)
+        awaits consent. Data only — the UI owns the words."""
+        try:
+            cr = getattr(self, "creature", None)
+            if cr is None or not getattr(cr, "adopted", False):
+                return {"adopted": False}
+            a = self._evolution_assessment()
+            from .evolution.eligibility import clue_level
+            from .evolution.forms import branch_spec
+            attained = list((cr.evolution or {}).get("attained", []))
+            expressed = (cr.evolution or {}).get("branch")
+            pending = (cr.evolution or {}).get("pending")
+            out = {"adopted": True,
+                   "species": getattr(cr, "species", None),
+                   "attained": attained,
+                   "expressed": expressed,
+                   "pending": pending,
+                   "names": {},
+                   "clue": 0, "ripe": False, "mean": 0.0}
+            for key in set(attained + [expressed, pending,
+                                       (a or {}).get("branch")]):
+                if key:
+                    spec = branch_spec(key)
+                    if spec is not None:
+                        out["names"][key] = {
+                            "name": spec.get("name"),
+                            "epithet": spec.get("epithet")}
+            if a is not None:
+                out["clue"] = clue_level(a)
+                out["ripe"] = bool(a.get("ripe"))
+                out["mean"] = float(a.get("mean", 0.0))
+                out["branch"] = a.get("branch")
+            return out
+        except Exception:
+            return {"adopted": False}
+
+    def consent_evolution(self, branch):
+        """Arm the transformation — the conclusion of the Nest's
+        two-step consent. Never ambiguous: only a ripe branch can be
+        consented, only the exact branch keyed. Returns True when the
+        consent actually armed."""
+        try:
+            cr = getattr(self, "creature", None)
+            if cr is None:
+                return False
+            a = self._evolution_assessment()
+            if not a or not a.get("ripe") or a.get("branch") != branch:
+                return False
+            if branch in (cr.evolution or {}).get("attained", []):
+                return False          # already is — nothing to consent to
+            cr.evolution["pending"] = str(branch)
+            cr.flush()
+            log.info("evolution consent armed for %s", branch)
+            self._bump()
+            return True
+        except Exception:
+            return False
+
+    def decline_evolution(self):
+        """Consent withdrawn — never punitive: the ripeness remains,
+        the offer can be accepted later. The creature's becoming waits
+        on the owner, always."""
+        try:
+            cr = getattr(self, "creature", None)
+            if cr is not None and "pending" in (cr.evolution or {}):
+                cr.evolution.pop("pending", None)
+                cr.flush()
+                self._bump()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def express_form(self, branch):
+        """Amendment 2: re-express any attained form — or None for the
+        base species. Presentation follows development; development is
+        never rewritten. The body re-forms live; no ceremony, because
+        this is not a becoming — it is a remembering of shape."""
+        try:
+            cr = getattr(self, "creature", None)
+            if cr is None:
+                return False
+            if not cr.express(branch):
+                return False
+            cr.save()
+            from .evolution.forms import branch_spec
+            spec = branch_spec(branch)
+            if spec is not None:
+                self._reform_body_live(spec)
+                try:
+                    if self.raster is not None:
+                        self.raster.set_theme(str(spec.get("theme",
+                                                           "cosmos")))
+                except Exception:
+                    pass
+            else:
+                # base form: species geometry, species theme
+                try:
+                    from .creature.species import species_spec
+                    sp = species_spec(cr.species)
+                    if sp is not None:
+                        self._reform_body_live({"silhouette": {},
+                                                "stage": 0})
+                        if self.raster is not None:
+                            self.raster.set_theme(
+                                str(sp.get("theme", "cosmos")))
+                except Exception:
+                    pass
+            try:
+                p_new = self._build_params()
+                self.sim.p = self.sim.brain.p = p_new
+                self.sim.brain.ctx.enabled = p_new.adaptive
+            except Exception:
+                pass
+            self._bump()
+            return True
+        except Exception:
+            log.exception("express form failed")
+            return False
 
     def _maybe_expedition(self, now, rt):
         """The creature decides to go make something. All the gates in
@@ -1806,7 +2098,9 @@ class DiffyApp:
         if rt is None:
             return
         try:
-            self._maybe_expedition(now, rt)
+            self._maybe_ceremony(rt)
+            if rt.ceremony is None:
+                self._maybe_expedition(now, rt)
             rt.tick(now, dt, self.sim)
             for e in rt.events:
                 log.info("den: %s", e)

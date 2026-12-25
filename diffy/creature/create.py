@@ -29,11 +29,19 @@ from .species import species_spec
 EFFECT_BOLDNESS = {"weather": 0.45, "constellation": 0.2, "chime": 0.6}
 
 
-def effect_scores(species_key):
+def effect_scores(species_key, branch=None):
     """species key -> {effect name: affinity}, blending the registry's
-    bold/subtle taste across each effect's character."""
+    bold/subtle taste across each effect's character. An expressed
+    evolution branch deepens the taste multiplicatively — never
+    replaces it."""
     spec = species_spec(species_key) or {}
     crafting = spec.get("crafting") or {}
+    if branch:
+        try:
+            from ..evolution.forms import composed_crafting
+            crafting = composed_crafting(crafting, branch)
+        except Exception:
+            pass
     fx_aff = crafting.get("effects") or {"bold": 1.0, "subtle": 1.0}
     bold = float(fx_aff.get("bold", 1.0))
     subtle = float(fx_aff.get("subtle", 1.0))
@@ -55,7 +63,7 @@ def available_blueprints(piece_count):
 
 def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
                   history=(), inspiration=None, seed=0, bond=0.0,
-                  creature_name=None, wall_t=None):
+                  creature_name=None, wall_t=None, branch=None):
     """One build plan, or None when there is nothing to make.
 
     bench_kinds: the material kinds physically on the bench (one per
@@ -71,12 +79,18 @@ def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
     avail = available_blueprints(len(bench_kinds))
     if not avail:
         return None
-    scores = effect_scores(species_key)
+    scores = effect_scores(species_key, branch)
     bp_key = select_blueprint(avail, scores, set(history), seed)
     if bp_key is None:
         return None
     spec = species_spec(species_key) or {}
     crafting = spec.get("crafting") or {}
+    if branch:
+        try:
+            from ..evolution.forms import composed_crafting
+            crafting = composed_crafting(crafting, branch)
+        except Exception:
+            pass
     motif_affs = crafting.get("motifs") or {}
     motif = choose_motif(motif_affs, list(treasury_keys), seed)
     # the composition is the bench's truth — the snap consumes every

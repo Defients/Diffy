@@ -39,6 +39,10 @@ class _Cfg:
     def __init__(self, data):
         self._data = data
 
+    @property
+    def data(self):
+        return self._data
+
     def get(self, dotted, default=None):
         node = self._data
         for part in dotted.split("."):
@@ -50,6 +54,22 @@ class _Cfg:
 
 def _cfg():
     return _Cfg({
+        # behavior/motion mirror config DEFAULTS exactly — post-reform
+        # params rebuilds exercise the production path, not the except
+        "behavior": {"activity": 0.6, "curiosity": 0.6, "shyness": 0.3,
+                     "expressiveness": 0.7, "preferred_distance": 160.0,
+                     "interest_radius": 460.0, "scare_radius": 170.0,
+                     "rest_after_idle": 240.0, "maneuver_cooldown": 6.0,
+                     "adaptive": True},
+        "motion": {"style": "expressive", "anticipation": 0.7,
+                   "anticipation_time": 1.0, "follow_through": 0.7,
+                   "elasticity": 0.7, "recovery_softness": 0.5,
+                   "per_maneuver": {}},
+        "creature": {"size": 1.0, "particle_count": 13,
+                     "base_radius": 31.0},
+        "interaction": {"enabled": True, "level": "playful"},
+        "spatial": {"avoid_windows": True},
+        "nest": {"quick_mode": "roam"},
         "den": {"enabled": True, "open": False, "form": None,
                 "expeditions": True},
         "curiosity": {"enabled": True},
@@ -155,6 +175,16 @@ class TestMilestone(unittest.TestCase):
         rt.set_keepsake_provider(app._keepsake_candidate)
         app._owner_present = lambda: DiffyApp._owner_present(app)
         rt.set_presence_provider(app._owner_present)
+        rt.set_ceremony_reform(
+            lambda branch: DiffyApp._evolution_reform(app, branch))
+        app._bump = lambda: None      # UI refresh — no UI in the harness
+        app._build_params = lambda: DiffyApp._build_params(app)
+        app._maybe_ceremony = lambda rt_: \
+            DiffyApp._maybe_ceremony(app, rt_)
+        app._evolution_assessment = lambda: \
+            DiffyApp._evolution_assessment(app)
+        app._reform_body_live = lambda spec: \
+            DiffyApp._reform_body_live(app, spec)
 
         # ---- the audition completes: adoption is the first milestone
         xp.note("adopted", time.time())

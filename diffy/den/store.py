@@ -14,7 +14,7 @@ import os
 from ..difference.store import _load, atomic_json
 from ..migrations import load_migrated
 
-SCHEMA = 2
+SCHEMA = 3
 
 
 def _migrate_1_to_2(data):
@@ -56,7 +56,23 @@ def _migrate_1_to_2(data):
     return out
 
 
-MIGRATIONS = {1: _migrate_1_to_2}
+def _migrate_2_to_3(data):
+    """Schema 2 -> 3: the den becomes a place an apprentice can live.
+
+    Purely additive by amendment 5: tools and outcrops enter the toy
+    world as empty lists; no apprentice arrives retroactively — the
+    record appears only when a little one actually does. Every piece,
+    invention, keepsake and released-moment row carries forward
+    untouched."""
+    out = dict(data)
+    toy = dict(out.get("toy") or {})
+    toy.setdefault("tools", [])
+    toy.setdefault("outcrops", [])
+    out["toy"] = toy
+    return out
+
+
+MIGRATIONS = {1: _migrate_1_to_2, 2: _migrate_2_to_3}
 DEFAULT_SIZE = (560, 420)
 
 _DEFAULTS = {
@@ -98,7 +114,10 @@ def normalize_world(data):
             pass
     out["toy"]["inventions"] = []
     out["toy"]["keepsakes"] = []
+    out["toy"]["tools"] = []
+    out["toy"]["outcrops"] = []
     out["keepsake_released"] = []
+    out["apprentice"] = None
     toy = (data or {}).get("toy")
     if isinstance(toy, dict):
         pieces = toy.get("pieces")
@@ -117,6 +136,14 @@ def normalize_world(data):
         if isinstance(keeps, list):
             out["toy"]["keepsakes"] = [
                 k for k in keeps[:12] if isinstance(k, dict)]
+        tls = toy.get("tools")
+        if isinstance(tls, list):
+            out["toy"]["tools"] = [
+                t for t in tls[:4] if isinstance(t, dict)]
+        ocs = toy.get("outcrops")
+        if isinstance(ocs, list):
+            out["toy"]["outcrops"] = [
+                o for o in ocs[:3] if isinstance(o, dict)]
     rel = (data or {}).get("keepsake_released")
     if isinstance(rel, list):
         clean_rel = []
@@ -126,6 +153,23 @@ def normalize_world(data):
             except (TypeError, ValueError):
                 continue
         out["keepsake_released"] = clean_rel
+    ap = (data or {}).get("apprentice")
+    if isinstance(ap, dict) and isinstance(ap.get("key"), str)             and len(ap["key"]) <= 24:
+        try:
+            ax = min(1.0, max(0.0, float(ap.get("x", 0.5))))
+            ay = min(1.0, max(0.0, float(ap.get("y", 0.7))))
+        except (TypeError, ValueError):
+            ax, ay = 0.5, 0.7
+        dev = ap.get("development")
+        dev = dev if isinstance(dev, dict) else {}
+        try:
+            arrived = float(ap.get("arrived", 0.0))
+        except (TypeError, ValueError):
+            arrived = 0.0
+        out["apprentice"] = {"key": ap["key"][:24],
+                             "x": round(ax, 4), "y": round(ay, 4),
+                             "arrived": arrived,
+                             "development": dev}
     return out
 
 

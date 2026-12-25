@@ -84,6 +84,16 @@ class DenRuntime:
         self.chooser_requested = False
         self.events = []                  # small strings for the app log
         self._creation_provider = None    # instance-level: unset = legacy
+        # the little one — den-native, never a second companion. None
+        # until the room is lived-in enough to attract one; the record
+        # persists in den.json and the body is rebuilt each opening.
+        self.apprentice = None
+        self.mentorship = None
+        self._actor_acc = 0.0             # fixed-step accumulator, H=1/60
+        self._arrive_at = -1.0            # den-time of a pending arrival
+        self._session_t = 0.0
+        self._assist_started = False
+        self._apprentice_form = {"theme": "lagoon"}   # render cache key
 
     # --------------------------------------------------------- geometry
     def _compute_rect(self, monitor_rects):
@@ -135,6 +145,7 @@ class DenRuntime:
         self._weather_at_open = self.toy.weather_piece() is not None
         if self.renderer is None:
             self.renderer = DenRenderer(w, h)
+        self._open_apprentice()
         self._union = union_region
         form = self._form()
         species = self._species()
@@ -190,7 +201,333 @@ class DenRuntime:
         self._weather_acked = False
         self._ack_at = -1.0
         self._assembled_celebrated = False
+        self.apprentice = None
+        self.mentorship = None
+        self._arrive_at = -1.0
+        self._session_t = 0.0
+        self._assist_started = False
         self.events.append("reset")
+
+    # ------------------------------------------------------ apprentice
+    def _open_apprentice(self):
+        """Rebuild the little one from the persisted record, or evaluate
+        whether the room is now lived-in enough to attract one. Arrival
+        is scheduled, never instant — he slips in mid-session while
+        nobody is making a point of watching the door."""
+        self.apprentice = None
+        self.mentorship = None
+        self._arrive_at = -1.0
+        self._session_t = 0.0
+        rec = self.world.get("apprentice")
+        if isinstance(rec, dict) and rec.get("key"):
+            try:
+                self._spawn_apprentice(rec["key"], record=rec)
+                log.info("apprentice %s home", rec["key"])
+                self._maybe_regrow_veins()
+            except Exception:
+                log.exception("apprentice reconstruction failed — "
+                              "the room goes on without him")
+                self.apprentice = None
+            return
+        # no one yet — is this a room worth a little one's while?
+        # The making is what attracts: an invention standing in the room
+        # says someone here builds things, and a little miner follows
+        # that the way downstream follows water.
+        if self.toy is not None and self.toy.inventions:
+            delay = float(self._rng.uniform(150.0, 420.0))
+            self._arrive_at = delay      # den-time seconds into session
+            self._session_t = 0.0
+
+    def _spawn_apprentice(self, key, record=None):
+        from .actors import Apprentice
+        from .mentorship import Mentorship
+        w, h = self.world["size"]
+        if record is not None:
+            cx = self.rect.left + float(record.get("x", 0.5)) * w
+            cy = self.rect.top + float(record.get("y", 0.7)) * h
+        else:
+            cx = self.rect.left + w * 0.5
+            cy = self.rect.top + h * 0.75
+        ap = Apprentice(key, center=(cx, cy),
+                        rng_seed=int(self._rng.integers(1, 1 << 30)))
+        if record is not None:
+            ap.load_development(record.get("development"))
+            ap.alpha = 1.0                  # he was already home
+        self.apprentice = ap
+        self.mentorship = Mentorship(self._rng)
+        # his pickaxe is part of him — if the world doesn't hold it yet,
+        # it arrives with him, dropped nearby in the happy disorder of
+        # a little creature moving in
+        if self.toy is not None and \
+                not any(t.owner == key for t in self.toy.tools):
+            from .objects import Tool
+            self.toy.tools.append(Tool(
+                "tool_%s" % key, "pickaxe",
+                cx - self.rect.left + 26.0, cy - self.rect.top + 14.0,
+                owner=key, rot=0.7))
+        # and the reason he came: crystal in the walls. The room was
+        # always stone; now someone small knows what the stone is for.
+        # First arrival only — reconstruction must not resurrect veins
+        # he honestly spent; regrowth is the slow patient path.
+        if record is None and self.toy is not None and not self.toy.outcrops:
+            from .objects import Outcrop
+            self.toy.outcrops.append(Outcrop(
+                "oc_1", w * 0.06, h * 0.82, integrity=4,
+                yield_kind="shard"))
+            self.toy.outcrops.append(Outcrop(
+                "oc_2", w * 0.93, h * 0.78, integrity=3,
+                yield_kind="ember"))
+
+    def _maybe_regrow_veins(self):
+        """The room is stone, and stone is patient: spent veins very
+        occasionally open anew. Evaluated once per opening, seeded from
+        the den's own stream — a new vein is a small event in a long
+        life, never a faucet. Cap two; most openings nothing happens."""
+        if self.toy is None or len(self.toy.outcrops) >= 2:
+            return
+        if float(self._rng.random()) > 0.35:
+            return
+        from .objects import Outcrop
+        w, h = self.world["size"]
+        existing = {o.oid for o in self.toy.outcrops}
+        n = 1
+        while "oc_%d" % n in existing:
+            n += 1
+        side = float(self._rng.random())
+        x = w * (0.06 if side < 0.5 else 0.93)
+        y = h * float(self._rng.uniform(0.72, 0.86))
+        kind = "shard" if side < 0.5 else "ember"
+        self.toy.outcrops.append(Outcrop(
+            "oc_%d" % n, x, y,
+            integrity=int(self._rng.integers(2, 5)), yield_kind=kind))
+        self.events.append("vein_opened")
+        self._dirty = True
+
+    def _tick_apprentice(self, now, dt, sim):
+        """One frame of the little one's life: fixed-step the body and
+        mind, execute his decided intents against the world, pin what he
+        carries, and let the mentorship watch them both. Costs nothing
+        when he isn't here — the absent-apprentice invariant is one
+        truthy check."""
+        if self.apprentice is None:
+            # a pending arrival ripens on den-time, not wall-clock —
+            # the room's own time is the honest one
+            if self._arrive_at > 0.0:
+                self._session_t += dt
+                if self._session_t >= self._arrive_at:
+                    self._arrive_at = -1.0
+                    try:
+                        self._spawn_apprentice("zi")
+                        self.events.append("apprentice_arrived")
+                        self._dirty = True
+                        self._persist()
+                    except Exception:
+                        log.exception("apprentice arrival failed")
+            return
+        # half the companion's cadence: a small creature's motions are
+        # slow enough that 60 Hz resolves them fully, and the fixed
+        # step cost of a soft body is dominated by per-step overhead,
+        # not per-particle math — this is where the budget lives.
+        # Stability under worst-case excitation proven in the soak
+        # (tests.test_apprenticeship budget + the phase evidence).
+        H = 1.0 / 60.0
+        self._actor_acc = min(self._actor_acc + dt, 0.25)
+        while self._actor_acc >= H:
+            self._actor_acc -= H
+            self._step_apprentice_fixed(H, now, sim)
+        # arrival fade is render-time, not physics
+        if self.apprentice is not None and self.apprentice.alpha < 1.0:
+            self.apprentice.alpha = min(
+                1.0, self.apprentice.alpha + dt * 0.5)
+
+    def _step_apprentice_fixed(self, H, now, sim):
+        ap = self.apprentice
+        w, h = self.world["size"]
+        ox, oy = self.rect.left, self.rect.top
+        # the room as he may know it — desktop coordinates throughout,
+        # because his body lives there like the meet actors before him
+        pieces = {}
+        if self.toy is not None:
+            for p in self.toy.pieces:
+                pieces[p.pid] = {"x": ox + p.x, "y": oy + p.y,
+                                 "carried": p.carried}
+        comp = None
+        if sim is not None and self.state == "home":
+            comp = {"pos": (float(sim.body.center[0]),
+                            float(sim.body.center[1])),
+                    "speed": float(sim.body.speed)}
+        teach = None
+        if self.mentorship is not None:
+            try:
+                teach = self.mentorship.teachable_now(
+                    sim, self.builder, self.pressing)
+            except Exception:
+                teach = None
+        out = None
+        if self.toy is not None and self.toy.outcrops:
+            o = self.toy.outcrops[0]
+            out = {"x": ox + o.x, "y": oy + o.y}
+        from ..sim.region import Region as _R
+        view = {"rect": (ox, oy, w, h), "region": _R([self.rect]),
+                "pieces": pieces, "companion": comp, "teachable": teach,
+                "outcrop": out}
+        try:
+            intents = ap.step(H, view)
+        except Exception:
+            log.exception("apprentice step failed — he sits out a breath")
+            return
+        self._execute_intents(ap, intents, now)
+        self._pin_carried(ap)
+        if self.mentorship is not None:
+            try:
+                self.mentorship.step(H, now, ap, view, self.toy)
+                if self.builder is not None and \
+                        self.builder.phase == "gather":
+                    if not self._assist_started:
+                        self._assist_started = True
+                        n = self.mentorship.begin_assist(
+                            self.builder, ap, self.toy,
+                            (ox, oy, w, h))
+                        if n:
+                            for pid in self.mentorship._claims:
+                                self.builder.assist_claims[pid] = True
+                    self.mentorship.assist_step(
+                        H, now, self.builder, ap, self.toy,
+                        (ox, oy, w, h))
+                    # claims the patience window released rejoin the glide
+                    for pid in list(self.builder.assist_claims):
+                        if pid not in self.mentorship._claims:
+                            del self.builder.assist_claims[pid]
+            except Exception:
+                log.exception("mentorship step failed")
+            # the imitate urge: when the room is quiet and he has
+            # watched enough, the director sends him to try it himself
+            try:
+                urge = self.mentorship.maybe_imitate(
+                    now, ap, self.toy, (ox, oy, w, h))
+                if urge is not None:
+                    ap.mind.assign(urge)
+            except Exception:
+                pass
+        if self.mentorship is not None and self.mentorship.events:
+            self.events.extend(self.mentorship.events)
+            self.mentorship.events.clear()
+
+    def _execute_intents(self, ap, intents, now):
+        """The world's answers to his decisions. Every mutation of the
+        room passes through here — the mind decides, the runtime is
+        the physics of consequence."""
+        if self.toy is None:
+            return
+        pieces = {p.pid: p for p in self.toy.pieces}
+        for ev in intents:
+            kind = ev.get("kind")
+            try:
+                if kind == "grab":
+                    p = pieces.get(ev.get("pid"))
+                    if p is not None and not p.carried:
+                        p.carried = ap.key
+                        ap.mind.note_grabbed(p.pid)
+                elif kind == "drop":
+                    p = pieces.get(ev.get("pid"))
+                    if p is not None and p.carried == ap.key:
+                        p.carried = None
+                        # a dropped piece is a small accident with small
+                        # momentum — it rolls a little, honestly
+                        p.vx = float(self._rng.uniform(-60.0, 60.0))
+                        p.vy = float(self._rng.uniform(-30.0, 20.0))
+                        ap.mind.note_dropped()
+                        if ev.get("why") == "fumble":
+                            self.events.append("apprentice_fumbled")
+                            ap.development["fumbles"] = \
+                                int(ap.development.get("fumbles", 0)) + 1
+                            self._dirty = True
+                elif kind == "deliver":
+                    p = pieces.get(ev.get("pid"))
+                    if p is not None and p.carried == ap.key:
+                        p.carried = None
+                        p.vx = 0.0
+                        p.vy = 0.0
+                        ap.mind.note_delivered()
+                        self.events.append("apprentice_carried_one")
+                elif kind == "strike":
+                    self._strike_outcrop(ap, ev)
+                elif kind == "visit":
+                    self._apprentice_visit(ap, ev, now)
+                elif kind == "abort_fetch":
+                    pid = ev.get("pid")
+                    if self.mentorship is not None and \
+                            pid in self.mentorship._claims:
+                        del self.mentorship._claims[pid]
+            except Exception:
+                log.exception("apprentice intent %s failed", kind)
+
+    def _strike_outcrop(self, ap, ev):
+        if not self.toy.outcrops:
+            return
+        o = self.toy.outcrops[0]
+        still_stands = o.strike()
+        self.events.append("apprentice_chips")
+        if not still_stands:
+            # the formation yields one honest piece at its feet and is
+            # spent — never a faucet
+            from .objects import Piece
+            n = 1
+            existing = {p.pid for p in self.toy.pieces}
+            while "ore_%d" % n in existing:
+                n += 1
+            self.toy.pieces.append(Piece(
+                "ore_%d" % n, o.yield_kind,
+                o.x + 14.0, o.y - 10.0,
+                rot=float(self._rng.uniform(0.0, 6.28))))
+            self.toy.outcrops.remove(o)
+            self.events.append("outcrop_yielded")
+            ap.development["harvests"] = \
+                int(ap.development.get("harvests", 0)) + 1
+            ap.note_skill("harvest", 0.25)
+            self._dirty = True
+            # the work isn't done until the ore is home — he made this
+            # piece, he knows exactly where it fell, and the bench is
+            # where bench things go. The errand completes the economy:
+            # wall → strike → piece → bench → someday, a made thing.
+            w, h = self.world["size"]
+            bench = (self.rect.left + w * 0.5, self.rect.top + h * 0.68)
+            ap.mind.assign({"act": "fetch", "pid": "ore_%d" % n,
+                            "target": bench})
+
+    def _apprentice_visit(self, ap, ev, now):
+        """The imitation executed: what he watched, tried by small hands."""
+        if ev.get("what") == "invention" and self.toy is not None:
+            for inv in self.toy.inventions:
+                if inv.iid == ev.get("ref"):
+                    try:
+                        inv.tap(now)
+                    except Exception:
+                        pass
+                    break
+        if self.mentorship is not None:
+            self.mentorship.note_imitation(ap)
+
+    def _pin_carried(self, ap):
+        """A carried piece is where its carrier is — the glide idiom's
+        honest inversion: not scripted hands, but small real ones."""
+        if self.toy is None:
+            return
+        ax, ay = ap.carry_anchor()
+        ox, oy = self.rect.left, self.rect.top
+        for p in self.toy.pieces:
+            if p.carried == ap.key:
+                p.x = ax - ox
+                p.y = ay - oy
+                p.vx = 0.0
+                p.vy = 0.0
+        # his pickaxe rides too when he carries it
+        for t in self.toy.tools:
+            if t.carried == ap.key:
+                t.x = ax - ox + 8.0
+                t.y = ay - oy + 4.0
+                t.vx = 0.0
+                t.vy = 0.0
 
     # ------------------------------------------------------------ forms
     def _form(self):
@@ -607,6 +944,38 @@ class DenRuntime:
             if self.builder.events:
                 self.events.extend(self.builder.events)
                 self.builder.events.clear()
+            if self.builder.snapped and self.mentorship is not None:
+                # hands inside the transformation: a piece he was
+                # carrying when the snap took it is delivered in the
+                # only way that matters — it is part of what was made.
+                # Reconciled before provenance is judged, so honesty
+                # flows in both directions: it counts, and he lets go.
+                ap = self.apprentice
+                if ap is not None and ap.mind._carrying and \
+                        self.toy is not None:
+                    held = ap.mind._carrying
+                    if all(p.pid != held for p in self.toy.pieces):
+                        if held in self.mentorship._claims and \
+                                held not in self.mentorship._delivered:
+                            self.mentorship._delivered.append(held)
+                            ap.development["assists"] = int(
+                                ap.development.get("assists", 0)) + 1
+                            self.events.append("apprentice_delivered")
+                        ap.mind.note_delivered()
+                note = self.mentorship.assist_note(
+                    self.builder, self.toy,
+                    (self.rect.left, self.rect.top,
+                     self.rect.width, self.rect.height),
+                    actor=self.apprentice)
+                if note and self.toy is not None and self.toy.inventions:
+                    inv = self.toy.inventions[-1]
+                    try:
+                        inv.created["assisted_by"] = note
+                        self.events.append("build_assisted:%s" % note)
+                    except Exception:
+                        pass
+                self.mentorship.end_build()
+                self._assist_started = False
             if self.builder.snapped and not self._snap_persisted:
                 # the transformation is the moment continuity hinges on —
                 # flush it now, not at the cadence: an exit after this
@@ -649,6 +1018,10 @@ class DenRuntime:
                 self.events.append("chooser_ready")
             if self.director.finished:
                 self.director = None
+        # the little one — after the directors whose work he watches,
+        # before the physics his small body joins
+        if self.state in ("home", "recall"):
+            self._tick_apprentice(now, dt, sim)
         # toy physics: every body in the room pushes pieces
         bodies = []
         if self.director is not None:
@@ -656,6 +1029,11 @@ class DenRuntime:
                 c = a.center
                 bodies.append((c[0] - self.rect.left, c[1] - self.rect.top,
                                float(a.sim.body.speed), 31.0))
+        if self.apprentice is not None:
+            ac = self.apprentice.body.center
+            bodies.append((ac[0] - self.rect.left, ac[1] - self.rect.top,
+                           float(self.apprentice.body.speed),
+                           31.0 * self.apprentice.size_scale))
         body_local = None
         body_speed = 0.0
         if self.state == "home" and sim is not None:
@@ -860,6 +1238,10 @@ class DenRuntime:
         spark = self.director.spark if self.director is not None else None
         actors = self.director.actor_snapshots() \
             if self.director is not None else ()
+        if self.apprentice is not None:
+            actors = list(actors) + [
+                (self.apprentice.key, self._apprentice_form,
+                 self.apprentice, self.apprentice.alpha)]
         bursts = list(self.director.bursts) \
             if self.director is not None else []
         if self.builder is not None:
@@ -923,16 +1305,29 @@ class DenRuntime:
                     cer_desc["hue"] = hue
             except Exception:
                 cer_desc = None
+        tools = list(self.toy.tools) if self.toy is not None else []
+        outcrops = list(self.toy.outcrops) if self.toy is not None else []
         self.renderer.render_into(
             frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
             actors=actors, bursts=bursts, now=now, fx=fx,
             inventions=inv_descs, keepsakes=keep_descs,
-            ceremony=cer_desc)
+            ceremony=cer_desc, tools=tools, outcrops=outcrops)
 
     # ------------------------------------------------------- persistence
     def _persist(self):
         if self.toy is not None:
             self.world["toy"] = self.toy.to_dict()
+        if self.apprentice is not None and self.rect is not None:
+            try:
+                self.world["apprentice"] = self.apprentice.to_dict(
+                    (self.rect.left, self.rect.top,
+                     self.rect.width, self.rect.height))
+            except Exception:
+                log.exception("apprentice persist failed — he keeps "
+                              "living anyway")
+        # absence never erases the record: a reconstruction failure is
+        # not a departure, and departure — when it exists one day —
+        # will be deliberate, never accidental
         if self.store.save(self.world):
             self._dirty = False
 

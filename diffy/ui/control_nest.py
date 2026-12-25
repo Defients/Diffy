@@ -1373,6 +1373,12 @@ class ControlNest:
                     "object here at home")
         self._keepsake_rows = []
 
+        self._section(parent, "The little one")
+        self._w["den_apprentice"] = self._muted(
+            parent, "none yet — dens that are lived in long enough "
+                    "sometimes attract a small creature who moves in, "
+                    "watches, and learns")
+
         self._section(parent, "The meeting")
         self._link_row(parent, "Watch the meeting again",
                        self.bridge.den_replay_meet)
@@ -1425,6 +1431,44 @@ class ControlNest:
         sw = self._w.get("tog_den_expeditions")
         if sw is not None:
             sw.set(bool(st.get("expeditions", True)))
+        ap_line = self._w.get("den_apprentice")
+        if ap_line is not None:
+            ap = st.get("apprentice")
+            if not ap:
+                ap_line.configure(
+                    text="none yet — dens that are lived in long enough "
+                         "sometimes attract a small creature who moves "
+                         "in, watches, and learns")
+            else:
+                name = ap.get("name") or "the little one"
+                bits = ["%s lives here — %s" % (name,
+                                                ap.get("stage_phrase") or
+                                                "watching everything")]
+                watched = ap.get("watched") or []
+                if watched:
+                    nice = {"line-work": "the lines you trade",
+                            "making": "how things get made",
+                            "play": "how games go",
+                            "stillness": "the quiet of just being here"}
+                    learned = ", ".join(nice.get(w, w) for w in watched[:3])
+                    bits.append("he studies " + learned)
+                harvests = int(ap.get("harvests") or 0)
+                assists = int(ap.get("assists") or 0)
+                fumbles = int(ap.get("fumbles") or 0)
+                deeds = []
+                if harvests:
+                    deeds.append("%d vein%s worked" % (
+                        harvests, "" if harvests == 1 else "s"))
+                if assists:
+                    deeds.append("%d build%s helped along" % (
+                        assists, "" if assists == 1 else "s"))
+                if deeds:
+                    bits.append("so far: " + ", ".join(deeds))
+                if fumbles:
+                    bits.append("and %d small thing%s dropped, picked "
+                                "straight back up" % (
+                                    fumbles, "" if fumbles == 1 else "s"))
+                ap_line.configure(text="\n".join(bits))
         made = self._w.get("den_made")
         if made is not None:
             invs = st.get("inventions") or []

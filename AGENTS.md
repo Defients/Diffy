@@ -41,7 +41,7 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   `den.enabled`+`den.open`). Orchestrator `runtime.py`; scripted beats in
   `scene.py` (meet) and `builder.py` (blueprint-parameterized build
   director, any invention). Persistence `den.json` beside config
-  (schema 2) — den-local/monitor-relative coords only.
+  (schema 3) — den-local/monitor-relative coords only.
   Objects v2: loose `Piece`s plus standing `Invention`s
   (`objects.py`); the compositional grammar lives in `den/craft.py`
   (materials, motifs, blueprints, effect dims) and `den/render.py`
@@ -63,6 +63,22 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   Discovery: presence-gated show-off regard + Nest listing with
   let-go affordance; discarded entry ids join `keepsake_released`
   and never re-crystallize. Acceptance: `tests/test_keepsake_flow.py`.
+  Apprentices (Phase 5): `den/actors/` — registry.py (identity/form
+  specs; reference apprentice is Zi), mind.py (reduced utility mind —
+  NEVER a full Brain), actor.py (composes SoftBody directly, 9
+  particles, steps at 60 Hz — half cadence is where the budget lives,
+  ≤30% of companion per-second cost enforced in test). den.json
+  schema 3 (tools/outcrops/apprentice record — migration additive).
+  `den/mentorship.py` — observe mass → imitate (invention-visit
+  errands) → assist (build piece claims, PATIENCE window so fumbles
+  can never obstruct). Snap honesty: `ToyWorld.assemble(participants=)`
+  consumes only pieces physically at the bench — carried pieces across
+  the room survive; pieces carried INTO the snap count as delivered
+  (reconciled in runtime before provenance). Harvest economy:
+  outcrops strike → ore piece → carried to bench; veins sometimes
+  regrow on den open (seeded, cap 2). Acceptance:
+  `tests/test_apprenticeship.py` — deterministic replay, honest
+  assisted_by provenance, corrupt/absent resilience, budget proof.
 - Shell gotchas (Git Bash on Windows): `2>nul` creates a literal file
   named `nul` — use `2>/dev/null`. Heredocs mangle backslash line-
   continuations in injected Python — write edit scripts to a file first.

@@ -174,7 +174,8 @@ class Invention:
 
 
 class Piece:
-    __slots__ = ("pid", "kind", "x", "y", "vx", "vy", "rot", "group")
+    __slots__ = ("pid", "kind", "x", "y", "vx", "vy", "rot", "group",
+                 "carried")
 
     def __init__(self, pid, kind, x, y, rot=0.0):
         self.pid = pid
@@ -185,11 +186,103 @@ class Piece:
         self.vy = 0.0
         self.rot = float(rot)
         self.group = 0              # 0 = loose; >0 = cluster id
+        self.carried = None         # None, or the carrier's key — while
+                                    # carried the carrier's motion IS
+                                    # the piece's physics; contact,
+                                    # friction and walls stand down
 
     def to_dict(self):
         return {"id": self.pid, "kind": self.kind,
                 "x": round(self.x, 1), "y": round(self.y, 1),
                 "rot": round(self.rot, 3), "group": self.group}
+
+
+class Tool:
+    """A tool is a small world object with an owner — the ownership
+    half of the object model, exercised honestly: it can be carried,
+    dropped, transferred, re-acquired. The pickaxe is the reference:
+    what it DOES lives in the outcrop harvest loop, never in passive
+    generation."""
+
+    __slots__ = ("tid", "kind", "x", "y", "vx", "vy", "rot",
+                 "owner", "carried")
+
+    def __init__(self, tid, kind, x, y, owner="world", rot=0.0):
+        self.tid = tid
+        self.kind = kind            # "pickaxe" — drill class admitted
+        self.x = float(x)
+        self.y = float(y)
+        self.vx = 0.0
+        self.vy = 0.0
+        self.rot = float(rot)
+        self.owner = owner          # "world" | actor key
+        self.carried = None         # None, or the carrier's key
+
+    def to_dict(self):
+        return {"id": self.tid, "kind": self.kind,
+                "x": round(self.x, 1), "y": round(self.y, 1),
+                "rot": round(self.rot, 3), "owner": self.owner}
+
+    @classmethod
+    def from_row(cls, row, w, h):
+        try:
+            t = cls(str(row["id"]), str(row.get("kind", "pickaxe")),
+                    float(row["x"]), float(row["y"]),
+                    owner=str(row.get("owner", "world")),
+                    rot=float(row.get("rot", 0.0)))
+        except (KeyError, TypeError, ValueError):
+            return None
+        m = 14.0
+        t.x = min(max(t.x, m), max(m, float(w) - m))
+        t.y = min(max(t.y, m), max(m, float(h) - m))
+        if len(t.owner) > 24:
+            t.owner = "world"
+        return t
+
+
+class Outcrop:
+    """A crystal formation embedded at the den's edge — the room being
+    a living place. Immovable by construction: it is part of the wall,
+    not furniture. Integrity counts strikes remaining; depletion yields
+    one piece of its kind and the formation is spent. Regrowth, when it
+    happens, is the runtime's rare seeded event — never a faucet."""
+
+    __slots__ = ("oid", "x", "y", "integrity", "yield_kind", "size")
+
+    def __init__(self, oid, x, y, integrity=4, yield_kind="shard",
+                 size=1.0):
+        self.oid = oid
+        self.x = float(x)
+        self.y = float(y)
+        self.integrity = int(integrity)
+        self.yield_kind = yield_kind
+        self.size = float(size)
+
+    def strike(self):
+        """One honest blow. Returns True while the formation still
+        stands afterward — False on the blow that breaks it."""
+        if self.integrity <= 0:
+            return False
+        self.integrity -= 1
+        return self.integrity > 0
+
+    def to_dict(self):
+        return {"id": self.oid, "x": round(self.x, 1),
+                "y": round(self.y, 1), "integrity": self.integrity,
+                "yield": self.yield_kind, "size": round(self.size, 2)}
+
+    @classmethod
+    def from_row(cls, row, w, h):
+        try:
+            o = cls(str(row["id"]), float(row["x"]), float(row["y"]),
+                    integrity=int(row.get("integrity", 4)),
+                    yield_kind=str(row.get("yield", "shard")),
+                    size=float(row.get("size", 1.0)))
+        except (KeyError, TypeError, ValueError):
+            return None
+        o.x = min(max(o.x, 8.0), max(8.0, float(w) - 8.0))
+        o.y = min(max(o.y, 8.0), max(8.0, float(h) - 8.0))
+        return o
 
 
 def default_pieces(w, h):
@@ -226,6 +319,9 @@ class ToyWorld:
         self.inventions = []            # assembled wholes (objects v2)
         self.keepsakes = []             # crystallized moments — small,
                                         # heavy, still; never built
+        self.tools = []                 # owned small objects (pickaxe)
+        self.outcrops = []              # embedded crystal — the room
+                                        # being a living place
 
     # ------------------------------------------------------- the making
     def weather_piece(self):
@@ -263,18 +359,25 @@ class ToyWorld:
         return toy
 
     def assemble(self, bp_key, *, materials=None, motif=None, params=None,
-                 created=None):
+                 created=None, participants=None):
         """The v2 transformation, same atomic discipline as the legacy
         snap: the loose pieces on the bench become one invention where
         they lay — one call, one object, no intermediate state. Returns
-        the invention, or None when the bench is empty."""
-        if len(self.pieces) < 2:
+        the invention, or None when the bench is empty.
+
+        `participants`, when given, is the honest physical truth of the
+        making: only pieces in the set join the transformation. A piece
+        in small hands halfway across the room is NOT part of what was
+        made — it survives the snap still carried."""
+        taking = self.pieces if participants is None else \
+            [p for p in self.pieces if p.pid in participants]
+        if len(taking) < 2:
             return None
         spec = blueprint(bp_key)
         if spec is None:
             return None
-        cx = sum(p.x for p in self.pieces) / len(self.pieces)
-        cy = sum(p.y for p in self.pieces) / len(self.pieces)
+        cx = sum(p.x for p in taking) / len(taking)
+        cy = sum(p.y for p in taking) / len(taking)
         m = PIECE_RADIUS + 8.0
         existing = {inv.iid for inv in self.inventions}
         n = 1
@@ -286,7 +389,8 @@ class ToyWorld:
                         materials=materials or dict(spec["materials"]),
                         motif=motif, params=params, created=created)
         self.inventions.append(inv)
-        self.pieces = []
+        consumed = {p.pid for p in taking}
+        self.pieces = [p for p in self.pieces if p.pid not in consumed]
         self.clusters = {}
         self._rebuild_offsets()
         return inv
@@ -437,6 +541,9 @@ class ToyWorld:
             all_bodies.append((float(body_local[0]), float(body_local[1]),
                                float(body_speed), float(body_radius)))
         for p in self.pieces:
+            if p.carried:
+                continue            # a carried piece is where its
+                                    # carrier is — no shoves reach it
             for bx, by, bspeed, bradius in all_bodies:
                 self._contact(p, dt, (bx, by), bspeed, bradius, now=now)
         # inventions share the bench's physics — scooted by contact,
@@ -464,7 +571,17 @@ class ToyWorld:
                              (1.0 - max(0.0, nearest_k) / near + 0.3))
             else:
                 k.glow = max(0.12, k.glow - dt * 0.06)
-        movable = self.pieces + self.inventions
+        # tools share the pieces' humble physics — contact-shoved,
+        # frictioned, walled — unless carried, when the carrier's body
+        # IS their physics exactly as it is for pieces
+        for tl in self.tools:
+            if tl.carried:
+                continue
+            for bx, by, bspeed, bradius in all_bodies:
+                self._contact(tl, dt, (bx, by), bspeed, bradius, now=now)
+        movable = [p for p in self.pieces + self.inventions
+                   if not getattr(p, "carried", None)]
+        movable += [tl for tl in self.tools if not tl.carried]
         for p in movable:
             damp = math.exp(-dt * FRICTION)
             p.vx *= damp
@@ -539,13 +656,13 @@ class ToyWorld:
         # bowling through scatters pieces, a slow nuzzle nudges them
         overlap = (reach - d) / reach
         shove = overlap * (40.0 + body_speed * 0.55)
-        members = self._group_members(p)
+        members = self._group_members(p) if hasattr(p, "group") else [p]
         for m in members:
             m.vx += nx * shove
             m.vy += ny * shove
         # a real touch on the finished toy is a tap — it answers once,
         # then needs a moment before it will answer again
-        if now is not None and p.kind == WEATHER_KIND and \
+        if now is not None and getattr(p, "kind", None) == WEATHER_KIND and \
                 shove >= WEATHER_TAP_SHOVE:
             self.tap_weather(now)
 
@@ -622,7 +739,9 @@ class ToyWorld:
         return {"pieces": [p.to_dict() for p in self.pieces],
                 "next_group": self._next_group,
                 "inventions": [inv.to_dict() for inv in self.inventions],
-                "keepsakes": [k.to_dict() for k in self.keepsakes]}
+                "keepsakes": [k.to_dict() for k in self.keepsakes],
+                "tools": [t.to_dict() for t in self.tools],
+                "outcrops": [o.to_dict() for o in self.outcrops]}
 
     @classmethod
     def from_dict(cls, w, h, data):
@@ -664,4 +783,14 @@ class ToyWorld:
             if len(world.keepsakes) < 12:        # the shelf is finite
                 world.keepsakes.append(k)
                 seen_keep.add(k.kid)
+        for row in (data or {}).get("tools") or ():
+            tl = Tool.from_row(row, w, h)
+            if tl is not None and all(t.tid != tl.tid for t in world.tools):
+                if len(world.tools) < 4:         # bounded honestly
+                    world.tools.append(tl)
+        for row in (data or {}).get("outcrops") or ():
+            o = Outcrop.from_row(row, w, h)
+            if o is not None and all(c.oid != o.oid for c in world.outcrops):
+                if len(world.outcrops) < 3:      # the walls hold few
+                    world.outcrops.append(o)
         return world

@@ -75,6 +75,9 @@ class BuildDirector:
         self._study_idx = 0
         self._assemble_at = None        # den-local bench point
         self._formation = {}            # pid -> (x, y) den-local target
+        self.assist_claims = {}         # pid -> True while the little
+                                        # one's errand owns the piece;
+                                        # the glide honestly waits
         self._tapped = False
         self.events = []
 
@@ -194,6 +197,13 @@ class BuildDirector:
         for i, p in enumerate(self.toy.pieces):
             if i >= 2 and not wave2:
                 continue                # the held beat: the first fit waits
+            if p.pid in self.assist_claims:
+                continue                # the little one's errand — his
+                                        # body moves it or it waits for
+                                        # the mentor's patience, never
+                                        # both at once
+            if p.carried:
+                continue                # in small hands this frame
             target = self._formation.get(p.pid)
             if target is None:
                 continue
@@ -207,12 +217,33 @@ class BuildDirector:
 
     # ------------------------------------------------------------- snap
     def _step_snap(self, now, brain):
+        # physical truth at the transformation: what joins the making is
+        # what is actually AT the bench — loose pieces gathered into
+        # formation, plus anything small hands are holding inside the
+        # formation circle. A piece the little one is still carrying
+        # across the room is not part of what was made; it survives
+        # the snap in his hands, and his errand simply becomes one for
+        # the bench stock instead.
+        participants = None
+        ax, ay = self._assemble_at or (None, None)
+        if ax is not None:
+            participants = set()
+            for piece in self.toy.pieces:
+                d = math.hypot(piece.x - ax, piece.y - ay)
+                if piece.carried:
+                    # in-hand pieces join only when the carrier has
+                    # truly brought them into the making's heart
+                    if d < 120.0:
+                        participants.add(piece.pid)
+                elif d < 170.0:
+                    participants.add(piece.pid)
         made = self.toy.assemble(
             self.plan.get("blueprint", "weather_machine"),
             materials=self.plan.get("materials"),
             motif=self.plan.get("motif"),
             params=self.plan.get("params"),
-            created=self.plan.get("created"))
+            created=self.plan.get("created"),
+            participants=participants)
         self.snapped = True
         if made is not None:
             self.events.append("build_snap")

@@ -134,6 +134,91 @@ class DenRenderer:
         img[..., 3] = a * 255.0
         return img.astype(np.uint8)
 
+    def _outcrop_sprite(self, yield_kind, integrity, size=1.0):
+        """Crystal in the wall: a small cluster of spikes on a dark
+        stone foot, hue answering the vein's kind. Integrity is visible
+        honestly — a half-spent formation is a smaller cluster, because
+        the room keeps no secrets it doesn't have to."""
+        key = ("outcrop", yield_kind, int(integrity), round(float(size), 2))
+        spr = self._piece_sprites.get(key)
+        if spr is not None:
+            return spr
+        s = 64
+        img = np.zeros((s, s, 4), np.float32)
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        rgb = MATERIALS.get(yield_kind, MATERIALS["shard"])["rgb"]
+        # stone foot — dim, wide, heavy: the room being stone
+        foot = np.clip(1.0 - (np.abs(xx) / 24.0 + np.abs(yy - 18.0) / 10.0),
+                       0.0, 1.0)
+        img[..., 0] = 0.10 * 255.0 * foot
+        img[..., 1] = 0.11 * 255.0 * foot
+        img[..., 2] = 0.14 * 255.0 * foot
+        img[..., 3] = np.clip(foot * 0.9, 0.0, 1.0) * 255.0
+        # spikes — one per integrity point plus one, fanning upward;
+        # each a small bright diamond with its own lean. Presence pass:
+        # the vein is the room's one place worth a small creature's
+        # while — it must catch the eye from across the den.
+        n_spike = min(5, int(integrity) + 1)
+        acc = np.zeros((s, s), np.float32)
+        halo = np.zeros((s, s), np.float32)
+        for i in range(n_spike):
+            frac = i / max(1, n_spike - 1) - 0.5     # -0.5..0.5 fan
+            cx0 = frac * 26.0 * float(size)
+            lean = frac * 0.5
+            hh = (22.0 - abs(frac) * 9.0) * float(size)
+            xr = (xx - cx0) * np.cos(lean) + (yy - 4.0) * np.sin(lean)
+            yr = -(xx - cx0) * np.sin(lean) + (yy - 4.0) * np.cos(lean)
+            d = np.abs(xr) / 4.8 + np.abs(yr + hh * 0.42) / hh
+            spike = np.clip(1.0 - d, 0.0, 1.0) ** 1.4
+            acc = np.maximum(acc, spike)
+        # the seam of light a vein throws on its own stone
+        hd = np.hypot(xx * 1.4, (yy - 10.0) * 1.1) / 30.0
+        halo = np.clip(1.0 - hd, 0.0, 1.0) ** 2.2 * 0.5
+        glow = np.clip(acc + halo * 0.7, 0.0, 1.0) * 0.95
+        img[..., 0] += rgb[2] * 255.0 * glow
+        img[..., 1] += rgb[1] * 255.0 * glow
+        img[..., 2] += rgb[0] * 255.0 * glow
+        img[..., 3] = np.clip(img[..., 3] / 255.0 + glow, 0.0, 1.0) * 255.0
+        spr = img.astype(np.uint8)
+        self._piece_sprites[key] = spr
+        return spr
+
+    def _tool_sprite(self, kind, rot):
+        """A little pickaxe: short haft, curved head — the silhouette
+        every small miner deserves. Physical, not glowy: the world's
+        made-things glow because of what they're for; a tool is only
+        for the hand, so it reads as wood and iron."""
+        bucket = int(round(rot * 4.0)) % 16
+        key = ("tool", kind, bucket)
+        spr = self._piece_sprites.get(key)
+        if spr is not None:
+            return spr
+        s = 40
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        a0 = bucket / 16.0 * 2 * np.pi
+        xr = xx * np.cos(a0) + yy * np.sin(a0)
+        yr = -xx * np.sin(a0) + yy * np.cos(a0)
+        img = np.zeros((s, s, 4), np.float32)
+        # haft: a warm wood bar along the diagonal
+        haft = np.clip(1.0 - np.abs(xr) / 2.4, 0.0, 1.0) * \
+               np.clip(1.0 - np.abs(yr) / 13.0, 0.0, 1.0)
+        # head: a perpendicular iron bar at the top end, tapering
+        hy = yr + 9.0
+        taper = np.clip(1.0 - np.abs(hy) / 3.2, 0.0, 1.0)
+        spread = np.clip(1.0 - np.abs(xr) / (9.0 - np.abs(hy) * 1.8), 0.0, 1.0)
+        head = taper * spread * (yr < -4.0)
+        wood = (0.45, 0.30, 0.16)
+        iron = (0.62, 0.66, 0.72)
+        img[..., 0] = (wood[2] * haft + iron[2] * head) * 255.0
+        img[..., 1] = (wood[1] * haft + iron[1] * head) * 255.0
+        img[..., 2] = (wood[0] * haft + iron[0] * head) * 255.0
+        img[..., 3] = np.clip(haft + head, 0.0, 1.0) * 235.0
+        spr = img.astype(np.uint8)
+        self._piece_sprites[key] = spr
+        return spr
+
     def _piece_sprite(self, kind, rot):
         """A little glow-shard: a diamond silhouette inside a soft halo,
         rotated in quantized buckets so sprites cache. spark pieces are
@@ -630,7 +715,8 @@ class DenRenderer:
 
     def render_into(self, frame, dt, *, origin, pieces=(), spark=None,
                     actors=(), bursts=(), now=0.0, fx=None,
-                    inventions=(), keepsakes=(), ceremony=None):
+                    inventions=(), keepsakes=(), ceremony=None,
+                    tools=(), outcrops=()):
         """Compose one frame. `origin` is the den's desktop (x, y) so
         callers pass desktop-space positions for scene objects; pieces
         are already den-local. All inputs are plain data — the renderer
@@ -641,6 +727,14 @@ class DenRenderer:
         ox, oy = float(origin[0]), float(origin[1])
         frame[:] = 0
         frame[:] = self._backdrop
+        # ---- outcrops first: they are the wall itself, everything
+        # else in the room stands before them
+        for o in outcrops:
+            spr = self._outcrop_sprite(o.yield_kind, o.integrity,
+                                       getattr(o, "size", 1.0))
+            s = spr.shape[0]
+            _composite(frame, spr, int(o.x - s / 2), int(o.y - s / 2),
+                       alpha=1.0)
         # ---- toy pieces (den-local already)
         for p in pieces:
             spr = self._piece_sprite(p.kind, p.rot)
@@ -695,6 +789,12 @@ class DenRenderer:
                 ring = self._mote_sprite(30, (1.0, 0.95, 0.7))
                 _composite(frame, ring, int(fxp - 15 + 6),
                            int(fya - 44 - 15), alpha=flash_a * 0.55)
+        # ---- tools lie where they lie — small, physical, honest
+        for tl in tools:
+            spr = self._tool_sprite(tl.kind, tl.rot)
+            s = spr.shape[0]
+            _composite(frame, spr, int(tl.x - s / 2), int(tl.y - s / 2),
+                       alpha=1.0)
         # ---- descending spark mote (desktop coords -> den-local)
         if spark is not None:
             sx, sy = int(spark[0] - ox), int(spark[1] - oy)

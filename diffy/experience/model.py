@@ -44,6 +44,10 @@ KINDS = {
     "invention":    ("milestone", 0.90, (), "conceived and made something new"),
     "keepsake":     ("milestone", 0.80, (), "a shared moment became a keepsake"),
     "evolution":    ("milestone", 1.00, (), "became something more"),
+    "apprentice_arrived": ("milestone", 0.75, (),
+                           "a little one came to live in the den"),
+    "build_assisted": ("episode", 0.60, (),
+                       "built something together with the little one"),
     # --- permission-inherited observations of the shared world -------
     "discovery":    ("episode", 0.45, ("curiosity.enabled",),
                      "investigated something worth noticing"),

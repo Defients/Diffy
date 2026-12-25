@@ -50,6 +50,12 @@ class Bridge:
                          "Mostly crystal, soft-edged, carrying a line "
                          "your hand once drew.",
                 "age": "4 days old"}],
+            "apprentice": {
+                "key": "zi", "name": "Zi", "here": True, "stage": 2,
+                "stage_phrase": "lending small hands",
+                "watched": ["making", "line-work"],
+                "harvests": 2, "assists": 1, "fumbles": 3,
+                "arrived": 0.0},
             "keepsakes": [
                 {"kid": "keep_1", "kind": "duet",
                  "phrase": "a keepsake of the lines you traded back "
@@ -87,7 +93,7 @@ def main():
     win.update()
     # scroll the den page low enough to show the keepsake section
     try:
-        nest._canvas.yview_moveto(0.42)
+        nest._canvas.yview_moveto(0.55)
         win.update()
     except Exception:
         pass

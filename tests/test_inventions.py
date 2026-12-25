@@ -139,7 +139,12 @@ class TestMigrationBitForBit(unittest.TestCase):
         self.assertEqual(inv["params"], {"warmth": 0.35, "pale": 0.4,
                                          "temper": 1.0})
         self.assertEqual(world["toy"]["pieces"], [])
-        self.assertEqual(world["schema"], 2)
+        # the chain runs to current: 1→2 converts the machine exactly,
+        # 2→3 is purely additive (empty tool/outcrop lists — nothing
+        # the legacy world had is touched)
+        self.assertEqual(world["schema"], 3)
+        self.assertEqual(world["toy"]["tools"], [])
+        self.assertEqual(world["toy"]["outcrops"], [])
 
     def test_loose_pieces_survive_migration_untouched(self):
         d = tempfile.mkdtemp()

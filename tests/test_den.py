@@ -238,7 +238,29 @@ class TestDenStore(unittest.TestCase):
         self.assertLessEqual(a["monitor"], 15)
         # and shallow key whitelist — no exotic fields survive
         self.assertEqual(set(data), {"schema", "meet_done", "anchor",
-                                     "size", "toy", "keepsake_released"})
+                                     "size", "toy", "keepsake_released",
+                                     "apprentice"})
+        # apprentice — reviewed for privacy when the key was added
+        # (Phase 5): the record is creature-own data only. `x`/`y` are
+        # fractions of the den's own rect (never screen coordinates),
+        # `key` is a registry enum, `arrived` is a timestamp, and
+        # development is bounded numeric mass keyed by short enum
+        # strings — no text, no content, nothing keyed to the desktop.
+        ap = data["apprentice"]
+        if ap is not None:
+            self.assertLessEqual(set(ap), {"key", "x", "y", "arrived",
+                                           "development"})
+            if "x" in ap:
+                self.assertTrue(0.0 <= ap["x"] <= 1.0, ap["x"])
+                self.assertTrue(0.0 <= ap["y"] <= 1.0, ap["y"])
+            dev = ap.get("development") or {}
+            self.assertLessEqual(set(dev), {"observations", "skills",
+                                            "assists", "harvests",
+                                            "imitations", "fumbles"})
+            for k, v in (dev.get("observations") or {}).items():
+                self.assertIsInstance(k, str)
+                self.assertLessEqual(len(k), 24)
+                self.assertIsInstance(v, (int, float))
         # keepsake_released — reviewed for privacy when the key was
         # added: experience entry ids only. Integers, never coordinates,
         # never text, never content of any kind.

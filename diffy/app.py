@@ -2125,6 +2125,17 @@ class DiffyApp:
                     # object it produced carries the why in its own
                     # creation record; the memory marks that it happened
                     self.experience.note("invention")
+                if e == "apprentice_arrived" and self.experience is not None:
+                    # the den attracted a little one — a relational
+                    # milestone: the companion's home became someone's
+                    # whole world
+                    self.experience.note("apprentice_arrived")
+                if e.startswith("build_assisted:") and \
+                        self.experience is not None:
+                    # the collaborative construction — small hands
+                    # truly carried part of it. First one is a milestone
+                    # by the store's own firstness rule.
+                    self.experience.note("build_assisted")
             rt.events.clear()
             if rt.chooser_requested:
                 self._open_den_chooser()
@@ -2320,6 +2331,40 @@ class DiffyApp:
                     })
             except Exception:
                 pass
+        apprentice = None
+        if rt is not None:
+            try:
+                rec = (rt.world or {}).get("apprentice")
+                if isinstance(rec, dict) and rec.get("key"):
+                    from .den.actors import APPRENTICES
+                    spec = APPRENTICES.get(str(rec["key"])) or {}
+                    dev = (rt.apprentice.development
+                           if rt.apprentice is not None
+                           else rec.get("development") or {})
+                    obs = dev.get("observations") or {}
+                    # what he is learning, in the owner's language —
+                    # the same vocabulary the mentorship director uses
+                    watched = sorted(
+                        (k for k, v in obs.items() if float(v) >= 1.0),
+                        key=lambda k: -float(obs[k]))
+                    stage_names = ("watching everything", "trying little "
+                                   "imitations", "lending small hands")
+                    from .den.actors.actor import stage_for
+                    stage = stage_for(spec, dev)
+                    apprentice = {
+                        "key": str(rec["key"]),
+                        "name": spec.get("name", str(rec["key"])),
+                        "here": rt.apprentice is not None,
+                        "stage": stage,
+                        "stage_phrase": stage_names[min(stage, 2)],
+                        "watched": watched[:4],
+                        "harvests": int(dev.get("harvests", 0) or 0),
+                        "assists": int(dev.get("assists", 0) or 0),
+                        "fumbles": int(dev.get("fumbles", 0) or 0),
+                        "arrived": float(rec.get("arrived") or 0.0),
+                    }
+            except Exception:
+                apprentice = None
         return {
             "enabled": bool(self.cfg.get("den.enabled", False)),
             "open": bool(self.cfg.get("den.open", False)),
@@ -2331,6 +2376,7 @@ class DiffyApp:
                 if rt is not None and rt.toy is not None else 0,
             "inventions": inventions,
             "keepsakes": keepsakes,
+            "apprentice": apprentice,
             "expeditions": bool(self.cfg.get("den.expeditions", True)),
         }
 

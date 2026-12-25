@@ -60,4 +60,13 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   `perf_counter`, the memory is wall-clock — stamp notes with
   `time.time()`. Trust Ledger: Nest "Trust" page (System hub).
   Regression anchors: `tests/test_fingerprints.py` — rng states must
-  not drift; evidence in `docs/VITATRIX_PHASE0.md`.
+  not drift; evidence in `docs/VITATRIX_PHASE0.md` / `_PHASE1.md`.
+  Species: `diffy/creature/species.py` — multiplicative temperament
+  composition (neutral 1.0), silhouette channel n_outer/ring_ratio/
+  size_bias tuned at the render gate; adoption only through
+  `adopt_species` (the two-step den ceremony), costume path is
+  `set_den_form` and never adopts. Drift: experience schema 2, counts
+  above resettable baseline → bounded tanh leans in `_build_params`;
+  `reset_drift` re-zeros without erasing. Behavioral probes:
+  `tests/test_divergence.py` — seed-pooled occupancy, never per-seed
+  directional asserts (chaotic sensitivity makes them noise).

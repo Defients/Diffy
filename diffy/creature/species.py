@@ -12,18 +12,19 @@ Channels:
                  stimulus: decisive, curious or theatrical timing
   theme        — palette affinity (the owner can always override;
                  lock_colors stays sovereign)
-  baseline     — behavior-parameter seeds applied UNDER the owner's
-                 configuration. The precedence contract is load-bearing:
+  baseline     — behavior temperament as multipliers around neutral
+                 1.0, composed ON TOP of the owner's configuration.
+                 The precedence contract is load-bearing:
 
-      species baseline  →  personality preset / user knobs
+      personality / user knobs  →  species temperament
                         →  quick-mode overlay  →  den form overlay
 
-                 The owner is always sovereign: a knob the user set
-                 wins over a species seed. Species differences live
-                 most strongly in the channels the knobs do not own —
-                 timing, silhouette, voice, curiosity taste, maneuver
-                 mix — so a playful Piv and a playful Glim remain
-                 visibly different animals.
+                 The owner is always sovereign in the sense that
+                 matters: multiplicative scaling preserves the owner's
+                 ordering and extremes exactly (zero stays zero), while
+                 species temperament stays visible in every channel —
+                 so a playful Piv and a playful Glim remain visibly
+                 different animals.
   curiosity    — per-signal taste weights for the curiosity engine
   motion       — anticipation-style seeds (read as motion overrides,
                  never written into the user's motion config)
@@ -43,12 +44,12 @@ SPECIES = {
     "que": {
         "name": "Que",
         "blurb": "decisive — the first to move, and means to finish",
-        "silhouette": {"n_outer": 10, "size_bias": 1.05},
+        "silhouette": {"n_outer": 8, "size_bias": 1.05, "ring_ratio": 1.35},
         "reaction_s": 0.35,
         "theme": "crimson",
         "baseline": {
-            "activity": 0.85, "expressiveness": 0.82,
-            "maneuver_cooldown": 3.2,
+            "activity": 1.25, "expressiveness": 1.1,
+            "maneuver_cooldown": 0.55,
         },
         "curiosity": {"motion": 1.2, "cursor": 1.1, "window": 0.9,
                       "novel": 1.0, "pattern": 0.8, "numbers": 0.7},
@@ -62,12 +63,12 @@ SPECIES = {
     "piv": {
         "name": "Piv",
         "blurb": "curious — follows the odd detail wherever it goes",
-        "silhouette": {"n_outer": 14, "size_bias": 0.9},
+        "silhouette": {"n_outer": 15, "size_bias": 0.85, "ring_ratio": 1.06},
         "reaction_s": 1.1,
         "theme": "arctic",
         "baseline": {
-            "curiosity": 0.95, "activity": 0.5,
-            "maneuver_cooldown": 8.5, "preferred_distance": 200.0,
+            "curiosity": 1.3, "activity": 0.85,
+            "maneuver_cooldown": 1.3, "preferred_distance": 1.25,
         },
         "curiosity": {"motion": 0.9, "cursor": 1.0, "window": 1.1,
                       "novel": 1.3, "pattern": 1.2, "numbers": 1.2},
@@ -80,12 +81,12 @@ SPECIES = {
     "glim": {
         "name": "Glim",
         "blurb": "theatrical — holds the beat, then the flourish",
-        "silhouette": {"n_outer": 12, "size_bias": 1.0},
+        "silhouette": {"n_outer": 13, "size_bias": 1.14, "ring_ratio": 1.22},
         "reaction_s": 2.0,
         "theme": "verdant",
         "baseline": {
-            "expressiveness": 0.95, "anticipation": 1.0,
-            "activity": 0.6, "maneuver_cooldown": 11.0,
+            "expressiveness": 1.2, "anticipation": 1.2,
+            "activity": 0.95, "maneuver_cooldown": 1.5,
         },
         "curiosity": {"motion": 1.0, "cursor": 1.1, "window": 1.0,
                       "novel": 1.0, "pattern": 1.1, "numbers": 0.8},
@@ -131,17 +132,26 @@ def clamp_params(p):
 
 
 def apply_species_baseline(p, species_key):
-    """Apply a species' baseline seeds onto a Params-like object, in
-    place. This is the BOTTOM layer of the precedence stack: call it
-    before the owner's personality/config values are applied, so the
-    owner always wins. Unknown keys are a no-op; a None species is the
-    pre-adoption creature and changes nothing."""
+    """Apply a species' temperament onto a Params-like object, in place.
+
+    Multiplicative composition, neutral 1.0: the species layer scales
+    what the owner configured rather than replacing it, so a playful Piv
+    and a playful Glim remain visibly different animals while the
+    owner's ordering survives intact — low stays low, zero stays zero,
+    and the shared clamp envelope can never be exceeded. Both the
+    `baseline` and `motion` channels apply here; voice, curiosity taste
+    and crafting wire to their own subsystems. Unknown keys and a None
+    species are a no-op — the pre-adoption creature is exactly the
+    neutral animal it always was."""
     spec = species_spec(species_key)
     if spec is None:
         return p
-    for k, v in spec.get("baseline", {}).items():
-        try:
-            setattr(p, k, float(v))
-        except (TypeError, ValueError, AttributeError):
-            pass
+    for channel in ("baseline", "motion"):
+        for k, m in spec.get(channel, {}).items():
+            if k == "style":
+                continue        # style is a label, not a scalar
+            try:
+                setattr(p, k, float(getattr(p, k)) * float(m))
+            except (TypeError, ValueError, AttributeError):
+                pass
     return clamp_params(p)

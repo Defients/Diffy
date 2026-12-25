@@ -1326,9 +1326,10 @@ class ControlNest:
             parent, "", pady=(self._u(2), self._u(4)))
 
         self._section(parent, "Her form")
-        self._muted(parent, "a form is a coat, not a cage — presentation "
-                            "and temperament only; your personality "
-                            "settings are never rewritten")
+        self._w["den_form_copy"] = self._muted(
+            parent, "try a temperament on — a form is a coat, not a cage. "
+                    "The real choosing happens in the meeting, once, "
+                    "and it keeps")
         grid = tk.Frame(parent, bg=T.C_BG)
         grid.pack(fill="x", padx=self._u(14), pady=(self._u(2), 0))
         grid.columnconfigure((0, 1), weight=1, uniform="forms")
@@ -1397,6 +1398,15 @@ class ControlNest:
         form = st.get("form")
         for k, t in self._w.get("forms", {}).items():
             t.set((k == "__none__" and form is None) or k == form)
+        copy_lbl = self._w.get("den_form_copy")
+        if copy_lbl is not None:
+            c = (self._last_snap or {}).get("creature") or {}
+            if c.get("adopted"):
+                copy_lbl.configure(text=(
+                    "%s is %s now — the coats are put away; "
+                    "identity is not a costume" % (
+                        c.get("name", "Dïffy"),
+                        (c.get("species") or "").capitalize())))
 
     def _view_playground(self, parent):
         from .movement_playground import MovementPlayground
@@ -2605,6 +2615,14 @@ class ControlNest:
         xrow.pack(fill="x", padx=self._u(14), pady=(self._u(2), 0))
         self._mini_btn(xrow, "Forget its whole life",
                        self._forget_experience, fg=T.C_WARN).pack(side="left")
+        self._mini_btn(xrow, "Restart its development",
+                       self._reset_drift).pack(side="left",
+                                               padx=(self._u(6), 0))
+        self._section(parent, "Who it is becoming")
+        self._muted(parent, "the life it has lived leans its behavior — "
+                            "a little, never much, and never backwards")
+        self._drift_wrap = tk.Frame(parent, bg=T.C_BG)
+        self._drift_wrap.pack(fill="x", padx=self._u(14))
 
         # --- what it may notice --------------------------------------
         self._section(parent, "What it may notice")
@@ -2699,6 +2717,7 @@ class ControlNest:
                     "%s — not yet anyone in particular. "
                     "The audition is coming." % c.get("name", "Dïffy")))
         self._sync_trust_moments()
+        self._sync_trust_drift()
         mind = self._w.get("trust_mind")
         if mind is not None:
             screen_on = bool(self.bridge.get("mind.screen_awareness", False))
@@ -2752,6 +2771,77 @@ class ControlNest:
                      anchor="w").pack(side="left", fill="x", expand=True)
             tk.Label(line, text=when, bg=T.C_BG, fg=T.C_MUTED,
                      font=self._f(7), anchor="e").pack(side="right")
+
+    # param -> plain-words channel description for the ledger
+    _DRIFT_WORDS = {
+        "expressiveness": ("more expressive", "shared play — duets and echoes"),
+        "curiosity": ("more curious", "things worth noticing"),
+        "shyness": ("less shy", "gentle contact and homecomings"),
+        "maneuver_cooldown": ("quicker to answer play", "a life of being played with"),
+        "activity": ("a warmer ember", "shared time in games"),
+    }
+
+    def _sync_trust_drift(self):
+        wrap = getattr(self, "_drift_wrap", None)
+        if wrap is None:
+            return
+        try:
+            if not wrap.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for ch in wrap.winfo_children():
+            ch.destroy()
+        try:
+            data = self.bridge.drift_data()
+        except Exception:
+            data = {}
+        rows = (data or {}).get("rows") or {}
+        if not rows:
+            tk.Label(wrap, text="nothing yet — its life is just beginning",
+                     bg=T.C_BG, fg=T.C_MUTED, font=self._f(7),
+                     anchor="w").pack(fill="x", pady=(0, self._u(2)))
+            return
+        any_lean = False
+        for param, row in rows.items():
+            mult = float(row.get("mult", 1.0))
+            count = int(row.get("count", 0))
+            words = self._DRIFT_WORDS.get(param, (param, ""))
+            line = tk.Frame(wrap, bg=T.C_BG)
+            line.pack(fill="x", pady=(0, self._u(2)))
+            if abs(mult - 1.0) < 0.005:
+                txt = "%s — not yet" % words[0]
+                fg = T.C_MUTED
+            else:
+                any_lean = True
+                pct = int(round(abs(mult - 1.0) * 100))
+                txt = "%s — %d%% (%d %s)" % (
+                    words[0], pct, count,
+                    "moment" if count == 1 else "moments")
+                fg = T.C_TEXT
+            tk.Label(line, text=txt, bg=T.C_BG, fg=fg,
+                     font=self._f(7), anchor="w").pack(side="left")
+            if count and abs(mult - 1.0) >= 0.005:
+                tk.Label(line, text="from " + words[1], bg=T.C_BG,
+                         fg=T.C_MUTED, font=self._f(7),
+                         anchor="e").pack(side="right")
+        if not any_lean:
+            tk.Label(wrap, text="developing evenly, so far",
+                     bg=T.C_BG, fg=T.C_MUTED, font=self._f(7),
+                     anchor="w").pack(fill="x")
+
+    def _reset_drift(self):
+        try:
+            ok = messagebox.askyesno(
+                "Restart its development",
+                "Re-zero who it is becoming? Every memory stays — the "
+                "creature keeps its whole life — but the leans it grew "
+                "return to neutral and development starts from here.",
+                parent=self.win)
+        except tk.TclError:
+            ok = False
+        if ok:
+            self.bridge.reset_drift()
 
     def _sync_trust_files(self):
         wrap = getattr(self, "_files_wrap", None)

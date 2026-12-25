@@ -53,6 +53,35 @@ KINDS = {
                      "shared time in a game"),
 }
 
+# ----------------------------------------------------------- drift
+# The continuous individuality layer: how a life lived so far shades
+# the embodied behavior of the one who lived it. Data-driven and
+# compositional — every channel is a bounded multiplier around neutral
+# 1.0, computed from experience counts above a resettable baseline.
+#
+#   param -> (source kinds, pivot, strength, sign)
+#
+# tanh(count / pivot) saturates smoothly: early experiences shape the
+# most, nothing ever runs away, and the maximum lean is ±strength.
+# Directions are growth, never punishment — a creature can become more
+# itself, never worse.
+DRIFT = {
+    # shared play makes a creature more expressive
+    "expressiveness": (("duet", "echo"), 10.0, 0.15, 1.0),
+    # a world full of things worth noticing makes a creature more curious
+    "curiosity": (("discovery",), 8.0, 0.15, 1.0),
+    # gentle contact and homecomings teach it the hand is safe —
+    # shyness drains (sign negative: the multiplier shrinks the knob)
+    "shyness": (("pet", "homecoming"), 12.0, 0.25, -1.0),
+    # a creature often played with answers play more readily — its
+    # maneuver cooldown shortens toward the expressive end
+    "maneuver_cooldown": (("duet", "echo"), 14.0, 0.15, -1.0),
+    # shared time in games keeps the ember warm — activity rises a touch
+    "activity": (("game_session",), 6.0, 0.10, 1.0),
+}
+DRIFT_MAX_LEAN = 1.0         # tanh's own ceiling — strength bounds it
+
+
 EPISODE_CAP = 500
 EPISODE_MAX_AGE = 90.0 * 86400.0
 MILESTONE_CAP = 256       # safety valve only — years of life to fill
@@ -66,6 +95,35 @@ _REF_KEY = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 
 def kind_spec(kind):
     return KINDS.get(kind)
+
+
+def drift_multipliers(counts, baseline):
+    """The individuality lean, computed. `counts` is the book's
+    ever-lived totals, `baseline` the snapshot at last reset — drift
+    counts only the life lived SINCE. Returns {param: multiplier}.
+    Deterministic, rng-free, wall-clock-free."""
+    out = {}
+    for param, (kinds, pivot, strength, sign) in DRIFT.items():
+        n = 0
+        for kind in kinds:
+            n += max(0, int(counts.get(kind, 0)) -
+                     int((baseline or {}).get(kind, 0)))
+        lean = math.tanh(n / float(pivot)) if n > 0 else 0.0
+        out[param] = 1.0 + sign * strength * lean
+    return out
+
+
+def drift_evidence(counts, baseline):
+    """Inspectable evidence per channel — for the Trust rows: how much
+    lived experience feeds each lean right now."""
+    out = {}
+    for param, (kinds, pivot, strength, sign) in DRIFT.items():
+        n = 0
+        for kind in kinds:
+            n += max(0, int(counts.get(kind, 0)) -
+                     int((baseline or {}).get(kind, 0)))
+        out[param] = {"count": n, "kinds": list(kinds)}
+    return out
 
 
 def clean_refs(refs):

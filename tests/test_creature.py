@@ -83,20 +83,42 @@ class TestBaselinePrecedence(unittest.TestCase):
         self.assertEqual(vars(p), before)
 
     def test_baseline_applies_species_seeds(self):
+        # multiplicative composition around neutral 1.0: que scales
+        # activity up 1.25x and cooldowns down 0.55x, whatever the base
         p = _params()
+        base_activity = p.activity
+        base_cool = p.maneuver_cooldown
         apply_species_baseline(p, "que")
-        self.assertAlmostEqual(p.activity, 0.85)
-        self.assertAlmostEqual(p.maneuver_cooldown, 3.2)
+        self.assertAlmostEqual(p.activity, base_activity * 1.25)
+        self.assertAlmostEqual(p.maneuver_cooldown, base_cool * 0.55)
 
-    def test_owner_overrides_win_after_baseline(self):
-        # the contract: species first, then the owner's values. Simulate
-        # the owner setting activity back down — the species seed must
-        # not fight it.
-        p = _params()
+    def test_owner_ordering_and_extremes_survive(self):
+        # sovereignty in the sense that matters: a zeroed knob stays
+        # zeroed (a species can never resurrect what the owner killed),
+        # and the owner's relative ordering is preserved
+        p = _params(activity=0.0)
         apply_species_baseline(p, "que")
-        p.activity = 0.3   # the owner's hand
-        apply_species_baseline(p, None)   # re-applying a null layer
-        self.assertAlmostEqual(p.activity, 0.3)
+        self.assertEqual(p.activity, 0.0)
+        lo, hi = _params(activity=0.2), _params(activity=0.6)
+        apply_species_baseline(lo, "piv")
+        apply_species_baseline(hi, "piv")
+        self.assertLess(lo.activity, hi.activity)
+
+    def test_motion_channel_composes_too(self):
+        # both behavior channels apply as multipliers — glim's theatrics
+        # stretch anticipation timing whatever the configured style
+        p = _params()
+        base = p.anticipation_time
+        apply_species_baseline(p, "glim")
+        self.assertAlmostEqual(p.anticipation_time, base * 1.35, places=5)
+
+    def test_clamped_envelope_never_exceeded(self):
+        # a stacked hot personality x species can never leave the
+        # documented envelope
+        p = _params(activity=0.95, anticipation=0.95)
+        apply_species_baseline(p, "glim")
+        self.assertLessEqual(p.activity, 1.0)
+        self.assertLessEqual(p.anticipation, 1.0)
 
     def test_clamps_hold(self):
         p = _params(activity=99.0, maneuver_cooldown=-5.0)

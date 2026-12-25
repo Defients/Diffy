@@ -234,17 +234,50 @@ class DiffyApp:
             motion_style=str(mo.get("style", "expressive")),
             motion_per_maneuver=dict(mo.get("per_maneuver", {})),
         )
+        # VITATRIX species temperament — multiplicative composition over
+        # the configured personality, UNDER the quick-mode and form
+        # layers (the documented precedence). An unadopted creature is
+        # the neutral animal: this layer is a strict no-op and the
+        # behavioral fingerprints are untouched.
+        try:
+            species = getattr(getattr(self, "creature", None), "species", None)
+        except Exception:
+            species = None
+        if species:
+            from .creature.species import apply_species_baseline
+            apply_species_baseline(p, species)
+        # VITATRIX individuality drift — the life lived since the last
+        # reset, as bounded multipliers over species temperament. Below
+        # the quick-mode layer for the same reason species is: the
+        # owner's temporary intent rides on top of development. Neutral
+        # by construction when nothing has been lived — and after every
+        # drift reset, the configured personality shows exactly.
+        try:
+            xp = getattr(self, "experience", None)
+            if xp is not None:
+                for k, m in xp.drift().items():
+                    if abs(m - 1.0) < 1e-9:
+                        continue
+                    try:
+                        setattr(p, k, float(getattr(p, k)) * float(m))
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                from .creature.species import clamp_params
+                clamp_params(p)
+        except Exception:
+            pass
         # V1.6 quick modes ride on top of the configured personality as
         # a live overlay — config never sees them, so leaving the mode
         # restores the user's real personality verbatim.
         apply_quick_mode_overlay(
             p, self.cfg.get("nest.quick_mode", "roam"))
-        # A chosen Den form rides last: the cast member's temperament
-        # over personality x quick-mode, still config-invisible — clear
-        # the form and every configured value returns verbatim.
+        # A chosen Den form rides last — but only for the unadopted
+        # creature. Once a species lives in the temperament layer the
+        # costume would either duplicate it (same key) or contradict it
+        # (different key): identity supersedes presentation, always.
         if self.cfg.get("den.enabled", False):
             form = self.cfg.get("den.form")
-            if form:
+            if form and not species:
                 apply_form_overlay(p, form)
         return p
 
@@ -259,12 +292,44 @@ class DiffyApp:
         set_dpi_awareness()
         set_app_user_model_id(APP_ID)
         self._build_region()
+        # IDENTITY — who this one is, loaded before anything that wears
+        # it: the species shapes the body silhouette and the temperament
+        # layer below. Continuity matters even before any adoption: the
+        # individual exists from first run, so the record is written at
+        # shutdown whether or not a species was ever chosen.
+        try:
+            from .creature.identity import CreatureIdentity
+            self.creature = CreatureIdentity(
+                os.path.join(os.path.dirname(os.path.abspath(
+                    self.cfg.path)), "creature.json"))
+        except Exception:
+            log.exception("CREATURE identity failed to start — without it")
+            self.creature = None
         p = self._build_params()
+        n_outer = max(6, int(self.cfg.get("creature.particle_count", 13)) - 1)
+        size_bias = 1.0
+        ring_ratio = 1.13
+        try:
+            _sp = getattr(getattr(self, "creature", None), "species", None)
+        except Exception:
+            _sp = None
+        if _sp:
+            # the species silhouette: ring geometry is identity, but the
+            # owner's hand on the particle count stays sovereign — only
+            # an untouched default yields to the species
+            from .creature.species import species_spec
+            _spec = species_spec(_sp)
+            if _spec is not None:
+                if int(self.cfg.get("creature.particle_count", 13)) == 13:
+                    n_outer = max(6, int(_spec["silhouette"]["n_outer"]))
+                    ring_ratio = float(_spec["silhouette"].get(
+                        "ring_ratio", 1.13))
+                size_bias = float(_spec["silhouette"].get("size_bias", 1.0))
         bp = BodyParams(
-            n_outer=max(6, int(self.cfg.get("creature.particle_count", 13)) - 1),
-            ring_radius=self.cfg.get("creature.base_radius", 31.0) * 1.13,
-            core_radius=self.cfg.get("creature.base_radius", 31.0) * 0.65,
-            outer_radius=self.cfg.get("creature.base_radius", 31.0) * 0.48)
+            n_outer=n_outer,
+            ring_radius=self.cfg.get("creature.base_radius", 31.0) * ring_ratio * size_bias,
+            core_radius=self.cfg.get("creature.base_radius", 31.0) * 0.65 * size_bias,
+            outer_radius=self.cfg.get("creature.base_radius", 31.0) * 0.48 * size_bias)
         self.sim = Sim(self.region, p, body_params=bp)
         self.sim.glass.enabled = bool(self.cfg.get("diffy.glass", True))
         # HOME — the creature's own map of familiar places. Own-body
@@ -312,18 +377,6 @@ class DiffyApp:
         except Exception:
             log.exception("EXPERIENCE subsystem failed to start — without it")
             self.experience = None
-        # IDENTITY — who this one is. Continuity matters even before
-        # any adoption: the individual exists from first run, so the
-        # record is written at shutdown whether or not a species was
-        # ever chosen. Pre-adoption creatures lose nothing.
-        try:
-            from .creature.identity import CreatureIdentity
-            self.creature = CreatureIdentity(
-                os.path.join(os.path.dirname(os.path.abspath(
-                    self.cfg.path)), "creature.json"))
-        except Exception:
-            log.exception("CREATURE identity failed to start — without it")
-            self.creature = None
         # The Voice: synthesized calls on a guarded playback seam. Its rng
         # is the voice's own — nothing audible consumes simulation rng.
         self.voice = Voice(
@@ -1454,7 +1507,19 @@ class DiffyApp:
         except Exception:
             log.exception("form params rebuild failed")
         try:
-            if form in DEN_FORMS:
+            species = getattr(getattr(self, "creature", None), "species", None)
+        except Exception:
+            species = None
+        try:
+            if species:
+                # the species' palette affinity — same live channel the
+                # forms used; the owner's explicit pick afterwards still
+                # wins, last action rules
+                from .creature.species import species_spec
+                spec = species_spec(species)
+                if spec is not None:
+                    self.raster.set_theme(spec.get("theme", "cosmos"))
+            elif form in DEN_FORMS:
                 self.raster.set_theme(DEN_FORMS[form]["theme"])
             else:
                 self.raster.set_theme(self.cfg.get("render.theme", "cosmos"))
@@ -1494,8 +1559,12 @@ class DiffyApp:
 
     def _open_den_chooser(self):
         """The meet scene's choice moment — a small Tk panel on the
-        shared UI host. Built lazily; never modal."""
+        shared UI host. Built lazily; never modal. Post-adoption there
+        is nothing left to choose: the scene may replay for joy, but
+        the choosing is done."""
         if self.den_chooser is not None and self.den_chooser.is_open:
+            return
+        if getattr(getattr(self, "creature", None), "adopted", False):
             return
         try:
             from .ui.den_chooser import DenChooser
@@ -1552,10 +1621,16 @@ class DiffyApp:
         return new_on
 
     def set_den_form(self, key) -> bool:
-        """Choose/switch/clear the companion's form. Presentation and
-        temperament only — config personality values are never written
-        by this path, so clearing restores them verbatim."""
+        """The costume path — presentation and temperament preview,
+        reversible, never identity. Pre-adoption this is how the owner
+        tries a temperament on; the actual choosing happens in the
+        meeting. Post-adoption the rack is finished: the creature is
+        who it is, and this method is an honest no-op."""
         if key is not None and key not in DEN_FORMS:
+            return False
+        if getattr(getattr(self, "creature", None), "adopted", False):
+            log.info("den form ignored — the creature is already %s",
+                     getattr(self.creature, "species", "?"))
             return False
         self.cfg.set("den.form", key)
         self.cfg.save()
@@ -1566,6 +1641,44 @@ class DiffyApp:
                 log.exception("den choose failed")
         self._apply_form_visuals()
         log.info("den form=%s", key)
+        self._bump()
+        return True
+
+    def adopt_species(self, key) -> bool:
+        """The ceremony path — the meeting's two-step choice, and the
+        ONLY way a species is ever chosen. One-way by identity design:
+        persists immediately, retires the costume, records the first
+        milestone of the creature's life as someone in particular."""
+        creature = getattr(self, "creature", None)
+        if creature is None or key not in DEN_FORMS:
+            return False
+        try:
+            if not creature.adopt(key):
+                return False        # already someone — identity is permanent
+            creature.save()             # the moment must never be lost
+        except Exception:
+            log.exception("adoption failed")
+            return False
+        xp = getattr(self, "experience", None)
+        if xp is not None:
+            try:
+                xp.note("adopted", refs={"species": key})
+                xp.flush()
+            except Exception:
+                pass
+        # the costume retires — subsumed, not contradicted: same animal
+        try:
+            self.cfg.set("den.form", None)
+            self.cfg.save()
+        except Exception:
+            pass
+        if self.den is not None:
+            try:
+                self.den.choose(key)
+            except Exception:
+                log.exception("den choose failed")
+        self._apply_form_visuals()
+        log.info("ADOPTION: this creature is now %s", key)
         self._bump()
         return True
 
@@ -3238,6 +3351,13 @@ class DiffyApp:
                 if getattr(self, "_xp_seen_id", 0) and \
                         xp._next_id != self._xp_seen_id:
                     self._bump()
+                    # development is live: the drift layer reads counts,
+                    # so a landed moment reshapes temperament at once.
+                    # Moments are rare by design — this rebuild costs
+                    # what a settings change costs, a few times a day.
+                    if self.sim is not None:
+                        p_new = self._build_params()
+                        self.sim.p = self.sim.brain.p = p_new
                 self._xp_seen_id = xp._next_id
             except Exception:
                 pass
@@ -3777,6 +3897,36 @@ class DiffyApp:
             except Exception:
                 pass
         return data
+
+    def reset_drift(self):
+        """Re-zero individuality without erasing memory — the creature
+        keeps its whole life and starts developing from here. Params
+        rebuild immediately so the configured personality shows."""
+        xp = self.experience
+        if xp is not None:
+            try:
+                xp.reset_drift()
+                xp.flush()
+            except Exception:
+                pass
+        try:
+            if self.sim is not None:
+                p_new = self._build_params()
+                self.sim.p = self.sim.brain.p = p_new
+        except Exception:
+            pass
+        self._bump()
+        return True
+
+    def drift_data(self):
+        """Inspectable individuality rows for the Trust ledger."""
+        xp = self.experience
+        if xp is None:
+            return {"available": False, "rows": {}}
+        try:
+            return {"available": True, "rows": xp.drift_rows()}
+        except Exception:
+            return {"available": False, "rows": {}}
 
     def creature_data(self):
         """Inspectable identity state for the Nest — who this one is."""

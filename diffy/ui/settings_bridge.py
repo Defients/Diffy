@@ -565,6 +565,18 @@ class SettingsBridge:
                          "blurb": "Your custom trail presets."})
         return rows
 
+    def reset_drift(self) -> bool:
+        try:
+            return bool(self.app.reset_drift())
+        except Exception:
+            return False
+
+    def drift_data(self) -> dict:
+        try:
+            return self.app.drift_data()
+        except Exception:
+            return {"available": False, "rows": {}}
+
     # ---------------------------------------------------- experience
     def set_experience(self, key, value):
         try:
@@ -601,6 +613,12 @@ class SettingsBridge:
     def set_den_open(self, on=None) -> bool:
         try:
             return bool(self.app.set_den_open(on))
+        except Exception:
+            return False
+
+    def adopt_species(self, key) -> bool:
+        try:
+            return bool(self.app.adopt_species(key))
         except Exception:
             return False
 

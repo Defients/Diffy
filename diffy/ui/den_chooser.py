@@ -1,10 +1,12 @@
-"""The Den chooser — the meeting's choice moment, in words.
+"""The adoption ceremony — the meeting's choice moment, in words.
 
 Three small cards — Que, Piv, Glim — each with its name, its hue and
-one honest line about who it is. Choosing applies the form (a live,
-reversible overlay — never a rewrite of the companion's configured
-personality). "Not yet" dismisses without choosing: the actors bow
-out and the meeting plays again the next time the Den opens.
+one honest line about who it is. Choosing is identity, not costume:
+the creature becomes that species, permanently, and the panel says so
+before anyone clicks anything. A choice takes two deliberate clicks —
+the first arms, the second means it — because no accidental tap should
+ever write a life. "Not yet" dismisses without choosing: the actors
+bow out and the meeting plays again the next time the Den opens.
 
 One Tk Toplevel on the shared UIHost — the click-through den surface
 itself never takes input, so the choice lives here.
@@ -29,6 +31,7 @@ class DenChooser:
         self.window = None
         self.is_open = False
         self._scale = 1.0
+        self._armed = None
 
     # ----------------------------------------------------- ui contract
     def hwnd(self) -> int:
@@ -69,9 +72,13 @@ class DenChooser:
         wrap = tk.Frame(body, bg=T.C_BG)
         wrap.pack(fill="both", expand=True, padx=10, pady=(4, 10))
 
-        intro = tk.Label(wrap, text="One of them means to stay.",
-                         bg=T.C_BG, fg=T.C_MUTED,
-                         font=(T.FONT_MAIN, -11))
+        intro = tk.Label(
+            wrap,
+            text="One of them means to stay — for good. Whoever you "
+                 "choose, your Dïffy becomes: its shape, its temper, "
+                 "its voice. The choice is made once, and it keeps.",
+            bg=T.C_BG, fg=T.C_MUTED, wraplength=350, justify="left",
+            font=(T.FONT_MAIN, -11))
         intro.pack(anchor="w", pady=(2, 8))
 
         forms = self.bridge.den_forms()
@@ -87,8 +94,8 @@ class DenChooser:
                           font=(T.FONT_MAIN, -10, "underline"))
         notyet.pack(side="right")
         notyet.bind("<Button-1>", lambda _e: self._not_yet())
-        hint = tk.Label(foot, text="a form is a coat, not a cage — "
-                                   "switch or clear it any time",
+        hint = tk.Label(foot, text="chosen once, kept always — "
+                                   "there is no wrong answer",
                         bg=T.C_BG, fg=T.C_MUTED, font=(T.FONT_MAIN, -9))
         hint.pack(side="left")
 
@@ -142,18 +149,44 @@ class DenChooser:
         pick.pack()
         key = spec["id"]
 
-        def _choose(_e=None, k=key):
-            self._choose(k)
+        def _choose(_e=None, k=key, b=pick, c=card, s=spec):
+            self._arm_or_choose(k, b, c, s)
         for wgt in (card, orb, name, blurb, pick):
             wgt.bind("<Button-1>", _choose)
         return card
 
+    def _arm_or_choose(self, key, btn, card, spec):
+        """Two deliberate clicks: the first arms the card in the
+        species' own hue — 'will stay — once more to mean it' — the
+        second adopts. Anything else disarms quietly."""
+        if self._armed == key:
+            self._armed = None
+            self._choose(key)
+            return
+        self._armed = key
+        btn.configure(text="once more — it keeps",
+                      bg=spec["hex"], fg="#101018")
+        def _disarm():
+            self._armed = None
+            try:
+                btn.configure(text="choose", bg=T.C_RAISED, fg=T.C_TEXT)
+            except Exception:
+                pass
+        # arming fades on its own — a held breath, not a trap
+        try:
+            self.window.after(6000, lambda: (
+                self._armed == key and _disarm()))
+        except Exception:
+            pass
+
     # ---------------------------------------------------------- choice
     def _choose(self, key):
+        """The second click of the ceremony — the one that means it.
+        This is the only caller of the adoption path anywhere."""
         try:
-            self.bridge.set_den_form(key)
+            self.bridge.adopt_species(key)
         except Exception:
-            log.exception("den choose failed")
+            log.exception("adoption failed")
         self.close_window()
 
     def _not_yet(self):
@@ -171,6 +204,7 @@ class DenChooser:
         if not self.is_open:
             return
         self.is_open = False
+        self._armed = None
         try:
             self.window.destroy()
         except Exception:

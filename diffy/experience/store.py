@@ -22,11 +22,24 @@ import os
 import time
 
 from ..difference.store import _load, atomic_json
+from ..migrations import load_migrated
 from .model import (EPISODE_CAP, EPISODE_MAX_AGE, MILESTONE_CAP,
                     MAX_MOTIFS, clean_motif, clean_refs, kind_spec,
-                    motif_key)
+                    motif_key, drift_multipliers, drift_evidence)
 
-SCHEMA = 1
+SCHEMA = 2
+
+
+def _migrate_1_to_2(data):
+    """Schema 1 -> 2: the drift baseline arrives. Nothing needed to be
+    fabricated — a missing baseline simply means no reset has ever
+    happened, which is already the truth of every schema-1 file."""
+    out = dict(data)
+    out["baseline"] = {}
+    return out
+
+
+MIGRATIONS = {1: _migrate_1_to_2}
 
 
 class ExperienceBook:
@@ -37,6 +50,7 @@ class ExperienceBook:
         self.persist = True
         self.entries = []          # list of row dicts, oldest first
         self.counts = {}           # kind -> total ever recorded
+        self.baseline = {}         # drift zero-point snapshot (schema 2)
         self.motifs = {}           # key -> {"t", "pts", "uses"}
         self.permissions = {}      # dotted key -> bool (backstop gate)
         self._next_id = 1
@@ -59,6 +73,31 @@ class ExperienceBook:
             if not self.permissions.get(key, False):
                 return False
         return True
+
+    # -------------------------------------------------------- drift
+    def drift(self):
+        """The individuality multipliers — how the life lived since the
+        last reset shades behavior. All-neutral when nothing has been
+        lived or right after a reset."""
+        return drift_multipliers(self.counts, self.baseline)
+
+    def drift_rows(self):
+        """Inspectable evidence for the Trust ledger — per channel: the
+        multiplier, the count feeding it, the kinds that count."""
+        mults = self.drift()
+        ev = drift_evidence(self.counts, self.baseline)
+        return {param: {"mult": mults[param],
+                        "count": ev[param]["count"],
+                        "kinds": ev[param]["kinds"]}
+                for param in mults}
+
+    def reset_drift(self):
+        """Re-zero the individuality layer WITHOUT erasing a single
+        memory: the life lived so far becomes the new neutral. The
+        configured personality shows exactly, and development continues
+        from here — not a forgetting, a fresh starting line."""
+        self.baseline = dict(self.counts)
+        self.dirty = True
 
     # -------------------------------------------------------- writes
     def note(self, kind, t=None, refs=None):
@@ -220,6 +259,9 @@ class ExperienceBook:
                      "refs": dict(r["refs"])}
                     for r in self.entries],
                 "counts": dict(self.counts),
+                "baseline": {str(k)[:24]: max(0, min(1000000, int(v)))
+                             for k, v in list(self.baseline.items())[:32]
+                             if isinstance(k, str)},
                 "motifs": {k: {"t": v["t"], "pts": [list(p) for p in v["pts"]],
                                "uses": v["uses"]}
                            for k, v in self.motifs.items()}}
@@ -237,6 +279,7 @@ class ExperienceBook:
         """Total erasure in one call — entries, counts, motifs, file."""
         self.entries.clear()
         self.counts.clear()
+        self.baseline.clear()
         self.motifs.clear()
         self._next_id = 1
         self.dirty = False
@@ -247,7 +290,7 @@ class ExperienceBook:
                 pass
 
     def _load(self):
-        data = _load(self.path)
+        data, _info = load_migrated(self.path, SCHEMA, MIGRATIONS)
         if not isinstance(data, dict):
             return
         try:
@@ -280,6 +323,15 @@ class ExperienceBook:
                      "sig": max(0.0, min(1.0, sig)),
                      "refs": clean_refs(row.get("refs"))})
                 self._next_id = max(self._next_id, rid + 1)
+        baseline = data.get("baseline")
+        if isinstance(baseline, dict):
+            for kind, n in baseline.items():
+                if kind_spec(kind) is None:
+                    continue
+                try:
+                    self.baseline[kind] = max(0, min(1000000, int(n)))
+                except (TypeError, ValueError):
+                    continue
         counts = data.get("counts")
         if isinstance(counts, dict):
             for kind, n in counts.items():

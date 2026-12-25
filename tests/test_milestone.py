@@ -151,6 +151,10 @@ class TestMilestone(unittest.TestCase):
         rt.set_species_provider(lambda: creature.species)
         rt.set_restock_provider(app._restock_kinds)
         rt.set_motif_resolver(app._motif_points_for)
+        app._keepsake_candidate = lambda: DiffyApp._keepsake_candidate(app)
+        rt.set_keepsake_provider(app._keepsake_candidate)
+        app._owner_present = lambda: DiffyApp._owner_present(app)
+        rt.set_presence_provider(app._owner_present)
 
         # ---- the audition completes: adoption is the first milestone
         xp.note("adopted", time.time())

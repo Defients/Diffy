@@ -23,6 +23,7 @@ from ..sim import steering as st
 from ..sim.brain import State
 from ..sim.region import Rect, Region
 from .builder import BuildDirector
+from .pressing import PressingDirector
 from .objects import WEATHER_KIND, ToyWorld
 from .render import DenRenderer
 from .scene import SceneDirector
@@ -62,6 +63,14 @@ class DenRuntime:
                                           # making is choreographed
         self._build_at = -1.0             # earliest trigger time
         self._build_done_this_session = False
+        self.pressing = None              # PressingDirector while a
+                                          # memory crystallizes
+        self._pressing_candidate = None   # (entry, texture, born)
+        self._pressing_eval_next = 0.0
+        self._keepsake_provider = None
+        self._keepsake_fade = {}          # kid -> den-time of the press
+        self._presence_provider = None
+        self._show_next = 0.0
         self._weather_at_open = False     # the toy predates this session
         self._weather_acked = False       # one acknowledgment per visit
         self._ack_at = -1.0
@@ -169,6 +178,9 @@ class DenRuntime:
         self.renderer = None
         self.director = None
         self.builder = None
+        self.pressing = None
+        self._pressing_candidate = None
+        self._keepsake_fade = {}
         self._build_at = -1.0
         self._build_done_this_session = False
         self._weather_at_open = False
@@ -204,6 +216,19 @@ class DenRuntime:
 
     _creation_provider = None           # None -> legacy inline policy
     _restock_provider = staticmethod(lambda n: ["shard"] * n)
+
+    def set_presence_provider(self, fn):
+        """() -> bool — the owner is near enough to show things to.
+        The show-off is a discovery surface, and a discovery surface
+        with no audience is just a cost."""
+        self._presence_provider = fn
+
+    def set_keepsake_provider(self, fn):
+        """() -> (entry, texture, born) | None — all selection logic
+        (eligibility, cooldown, cap, painting) lives in the app, which
+        owns the experience book. The room choreographs and commits;
+        it never decides what is worth keeping."""
+        self._keepsake_provider = fn
 
     def set_creation_provider(self, fn):
         """toy -> build plan | None — the creative mind lives in the
@@ -523,6 +548,29 @@ class DenRuntime:
             if self.builder.finished:
                 self.builder = None
                 self._build_done_this_session = True
+        # the pressing: quieter than the making and never concurrent
+        if self.pressing is not None and sim is not None:
+            self.pressing.step(dt, now, sim.brain,
+                               body_center=sim.body.center)
+            if "pressed" in self.pressing.events and \
+                    self._pressing_candidate is not None and \
+                    self.toy is not None:
+                entry, texture, born = self._pressing_candidate
+                k = self.toy.press_keepsake(
+                    entry, texture, born,
+                    prefer=self.pressing.press_at_local)
+                self._keepsake_fade[k.kid] = now
+                self.events.append("keepsake:%d" % k.origin["entry_id"])
+                self._pressing_candidate = None
+                # continuity-critical exactly like the snap: flush now,
+                # not at cadence — an exit after this tick reopens with
+                # the keepsake standing
+                self._dirty = True
+                self._persist()
+            if self.pressing.events:
+                self.pressing.events.clear()
+            if self.pressing.finished:
+                self.pressing = None
         # actors first — their bodies feed this frame's toy physics
         if self.director is not None:
             self.director.step(dt)
@@ -562,12 +610,41 @@ class DenRuntime:
 
     def _tick_home(self, now, dt, sim):
         brain = sim.brain
+        # ---- the pressing. Rarer than the making and always yielding
+        # to one: never while a build is pending, running, or still
+        # possible this session. The candidate arrives fully selected —
+        # the room's only judgment is whether the moment is calm.
+        build_pending = self.builder is not None or (
+            not self._build_done_this_session and self._build_at > 0 and
+            self.toy is not None and len(self.toy.pieces) >= 2)
+        if self.pressing is None and not build_pending and \
+                self._keepsake_provider is not None and \
+                self._play_until < 0 and \
+                self.toy is not None and \
+                now >= self._pressing_eval_next:
+            self._pressing_eval_next = now + 4.0     # 0.25 Hz is plenty
+            try:
+                cand = self._keepsake_provider()
+            except Exception:
+                cand = None
+            if cand:
+                try:
+                    entry, texture, born = cand
+                    spot = self.toy.keepsake_spot()
+                    self._pressing_candidate = (entry, texture, born)
+                    self.pressing = PressingDirector(
+                        self.rect, self._rng, spot,
+                        entry_kind=entry.get("kind"))
+                except Exception:
+                    self._pressing_candidate = None
+                    self.pressing = None
         # ---- the making. Once per homecoming, never replayed within a
         # session: what gets built is the creative mind's plan, or — for
         # pre-adoption dens — the legacy weather machine exactly as it
         # always was. The finished invention in the save IS the latch:
         # a restart never rebuilds what already stands.
-        if self.builder is None and not self._build_done_this_session and \
+        if self.builder is None and self.pressing is None and \
+                not self._build_done_this_session and \
                 self._build_at > 0 and now >= self._build_at and \
                 self._play_until < 0 and \
                 self.toy is not None and \
@@ -603,6 +680,38 @@ class DenRuntime:
                         self._ack_at = -1.0
                         self.events.append("toy_acked")
                 except Exception:
+                    pass
+        # ---- the show-off: a keepsake never yet pointed out earns one
+        # brief regard while the creature is home — the discovery
+        # surface for memory objects, using the same attention
+        # machinery as every other honest notice. The flag persists:
+        # shown once is shown forever, however many sessions pass.
+        if self.builder is None and self.pressing is None and \
+                self.toy is not None and self.state == "home" and \
+                self._play_until < 0:
+            unshown = [k for k in self.toy.keepsakes if not k.shown]
+            # never into an empty room: the presence provider is the
+            # app's knowledge of the owner's nearness — no provider
+            # means legacy runtimes show whenever, which is what their
+            # tests always saw (nothing, since they have no keepsakes)
+            present = True
+            if self._presence_provider is not None:
+                try:
+                    present = bool(self._presence_provider())
+                except Exception:
+                    present = False
+            if unshown and present and now >= getattr(self, "_show_next", 0.0):
+                self._show_next = now + 30.0     # one regard per half-minute
+                k = unshown[0]
+                at = (self.rect.left + k.x, self.rect.top + k.y)
+                try:
+                    if brain.attend(at, 0.65, "study",
+                                    kind="keepsake", cid=k.kid):
+                        k.shown = True
+                        self._dirty = True
+                        self.events.append("keepsake_shown:%s" % k.kid)
+                except Exception:
+                    pass
                     pass
         # play beats: occasionally the odd detail is the toy itself —
         # the same investigate pathway curiosity uses, pointed at a
@@ -711,10 +820,24 @@ class DenRuntime:
                     "params": inv.params, "motif": inv.motif,
                     "motif_pts": motif_pts,
                     "fx": inv.fx(self._last_now)})
+        keep_descs = []
+        if self.toy is not None:
+            for k in self.toy.keepsakes:
+                fxk = k.fx(self._last_now)
+                # the arrival fade: a keepsake pressed this session
+                # breathes in over its first moments; one that predates
+                # the session simply is there, as memory should be
+                t0 = self._keepsake_fade.get(k.kid)
+                if t0 is not None:
+                    age = max(0.0, self._last_now - t0)
+                    fxk["arrive"] = min(1.0, age / 1.6)
+                else:
+                    fxk["arrive"] = 1.0
+                keep_descs.append({"x": k.x, "y": k.y, "fx": fxk})
         self.renderer.render_into(
             frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
             actors=actors, bursts=bursts, now=now, fx=fx,
-            inventions=inv_descs)
+            inventions=inv_descs, keepsakes=keep_descs)
 
     # ------------------------------------------------------- persistence
     def _persist(self):

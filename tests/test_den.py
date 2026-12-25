@@ -238,7 +238,14 @@ class TestDenStore(unittest.TestCase):
         self.assertLessEqual(a["monitor"], 15)
         # and shallow key whitelist — no exotic fields survive
         self.assertEqual(set(data), {"schema", "meet_done", "anchor",
-                                     "size", "toy"})
+                                     "size", "toy", "keepsake_released"})
+        # keepsake_released — reviewed for privacy when the key was
+        # added: experience entry ids only. Integers, never coordinates,
+        # never text, never content of any kind.
+        self.assertIsInstance(data["keepsake_released"], list)
+        for x in data["keepsake_released"]:
+            self.assertIsInstance(x, int)
+        self.assertLessEqual(len(data["keepsake_released"]), 24)
 
 
 class TestScene(unittest.TestCase):

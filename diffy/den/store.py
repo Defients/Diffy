@@ -97,6 +97,8 @@ def normalize_world(data):
         except (TypeError, ValueError):
             pass
     out["toy"]["inventions"] = []
+    out["toy"]["keepsakes"] = []
+    out["keepsake_released"] = []
     toy = (data or {}).get("toy")
     if isinstance(toy, dict):
         pieces = toy.get("pieces")
@@ -111,6 +113,19 @@ def normalize_world(data):
         if isinstance(invs, list):
             out["toy"]["inventions"] = [
                 i for i in invs[:8] if isinstance(i, dict)]
+        keeps = toy.get("keepsakes")
+        if isinstance(keeps, list):
+            out["toy"]["keepsakes"] = [
+                k for k in keeps[:12] if isinstance(k, dict)]
+    rel = (data or {}).get("keepsake_released")
+    if isinstance(rel, list):
+        clean_rel = []
+        for x in rel[:24]:
+            try:
+                clean_rel.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        out["keepsake_released"] = clean_rel
     return out
 
 

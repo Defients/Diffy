@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 
 from .craft import EFFECTS, blueprint, clean_invention
+from .keepsake import Keepsake
 
 PIECE_RADIUS = 11.0          # px, glow-shard core
 CONTACT_PAD = 30.0           # body radius margin that scoots a piece
@@ -223,6 +224,8 @@ class ToyWorld:
         self.weather_cooldown_until = -1.0
         self._legacy_tap_count = 0      # legacy loose-piece taps only
         self.inventions = []            # assembled wholes (objects v2)
+        self.keepsakes = []             # crystallized moments — small,
+                                        # heavy, still; never built
 
     # ------------------------------------------------------- the making
     def weather_piece(self):
@@ -343,6 +346,56 @@ class ToyWorld:
         return {"flash": min(1.0, flash), "cloud": min(1.0, cloud)}
 
     # --------------------------------------------------------- pieces
+    def keepsake_spot(self, prefer=None):
+        """Where a pressing would land — deterministic: the preferred
+        spot when clear, else the first lattice candidate with
+        clearance. Keepsakes rest away from the workbench traffic,
+        along the room's quieter edges. Exposed so choreography can
+        walk to the spot before the object exists."""
+        m = 34.0
+        candidates = []
+        if prefer is not None:
+            candidates.append((float(prefer[0]), float(prefer[1])))
+        # quiet-edge lattice, scan order fixed: corners first
+        for fx, fy in ((0.82, 0.24), (0.18, 0.24), (0.86, 0.62),
+                       (0.14, 0.62), (0.50, 0.20), (0.50, 0.70),
+                       (0.30, 0.45), (0.70, 0.45)):
+            candidates.append((self.w * fx, self.h * fy))
+
+        def clear(x, y):
+            for inv in self.inventions:
+                if abs(inv.x - x) < 64.0 and abs(inv.y - y) < 64.0:
+                    return False
+            for k in self.keepsakes:
+                if abs(k.x - x) < 52.0 and abs(k.y - y) < 52.0:
+                    return False
+            return True
+
+        for cx, cy in candidates:
+            cx = min(max(cx, m), max(m, self.w - m))
+            cy = min(max(cy, m), max(m, self.h - m))
+            if clear(cx, cy):
+                return (cx, cy)
+        cx, cy = candidates[0]           # a crowded room: overlap is
+        return (min(max(cx, m), max(m, self.w - m)),   # honest — the
+                min(max(cy, m), max(m, self.h - m)))   # press still lands
+
+    def press_keepsake(self, entry, texture, born, *, prefer=None):
+        """One moment crystallized, at the spot the lattice chooses
+        (or the preferred one when clear). Returns the keepsake."""
+        x, y = self.keepsake_spot(prefer)
+        existing = {k.kid for k in self.keepsakes}
+        n = 1
+        while "keep_%d" % n in existing:
+            n += 1
+        k = Keepsake("keep_%d" % n,
+                     {"kind": entry.get("kind"),
+                      "entry_id": int(entry.get("id")),
+                      "t": float(entry.get("t") or 0.0)},
+                     texture, x, y, born)
+        self.keepsakes.append(k)
+        return k
+
     def add_piece(self, piece):
         if all(p.pid != piece.pid for p in self.pieces):
             self.pieces.append(piece)
@@ -397,6 +450,20 @@ class ToyWorld:
                 d = math.hypot(inv.x - bx, inv.y - by)
                 nearest_d = min(nearest_d, d)
             self._feed_ambient(inv, dt, nearest_d)
+        # keepsakes: no contact physics — they rest where they were
+        # pressed. But presence warms them exactly like the ambient
+        # lamps: company is what a memory object is for.
+        for k in self.keepsakes:
+            nearest_k = 1e9
+            for bx, by, bspeed, bradius in all_bodies:
+                nearest_k = min(nearest_k,
+                                math.hypot(k.x - bx, k.y - by) - bradius)
+            near = 80.0
+            if nearest_k < near:
+                k.glow = min(1.0, k.glow + dt * 0.45 *
+                             (1.0 - max(0.0, nearest_k) / near + 0.3))
+            else:
+                k.glow = max(0.12, k.glow - dt * 0.06)
         movable = self.pieces + self.inventions
         for p in movable:
             damp = math.exp(-dt * FRICTION)
@@ -554,7 +621,8 @@ class ToyWorld:
     def to_dict(self):
         return {"pieces": [p.to_dict() for p in self.pieces],
                 "next_group": self._next_group,
-                "inventions": [inv.to_dict() for inv in self.inventions]}
+                "inventions": [inv.to_dict() for inv in self.inventions],
+                "keepsakes": [k.to_dict() for k in self.keepsakes]}
 
     @classmethod
     def from_dict(cls, w, h, data):
@@ -585,4 +653,15 @@ class ToyWorld:
                     all(i.iid != inv.iid for i in world.inventions):
                 if len(world.inventions) < 8:    # bounded bench
                     world.inventions.append(inv)
+        seen_keep = set()
+        for row in (data or {}).get("keepsakes") or ():
+            k = Keepsake.from_row(row)
+            if k is None or k.kid in seen_keep:
+                continue
+            m = 30.0
+            k.x = min(max(k.x, m), max(m, float(w) - m))
+            k.y = min(max(k.y, m), max(m, float(h) - m))
+            if len(world.keepsakes) < 12:        # the shelf is finite
+                world.keepsakes.append(k)
+                seen_keep.add(k.kid)
         return world

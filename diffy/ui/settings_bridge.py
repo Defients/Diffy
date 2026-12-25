@@ -634,6 +634,10 @@ class SettingsBridge:
         except Exception:
             return {}
 
+    def discard_keepsake(self, kid) -> bool:
+        with self._mut:
+            return bool(self.app.discard_keepsake(kid))
+
     def set_den_expeditions(self, on=None) -> bool:
         try:
             return bool(self.app.set_den_expeditions(on))

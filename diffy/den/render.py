@@ -10,6 +10,8 @@ bursts. No text, no chrome — words live in the chooser's Tk window.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ..render.rasterizer import Rasterizer
@@ -349,6 +351,113 @@ class DenRenderer:
         img[..., :3] = img[..., :3] * (img[..., 3:4] / 255.0)
         return img.astype(np.uint8)
 
+    def _keepsake_sprite(self, desc):
+        """A memory object: a small smooth stone of light-dense glass,
+        rounder than anything built — nothing about it is machined.
+        The hue is the moment's own. Cached per texture — the painted
+        composition is part of identity, so the key must carry it."""
+        hue = list(desc.get("fx", {}).get("hue") or (0.65, 0.6, 1.0))
+        warmth = float(desc.get("fx", {}).get("warmth", 0.45))
+        key = ("keep", tuple(round(c, 2) for c in hue),
+               int(round(warmth * 8)))
+        spr = self._piece_sprites.get(key)
+        if spr is not None:
+            return spr
+        s = 48
+        g = np.arange(s, dtype=np.float32) + 0.5 - s / 2
+        yy, xx = np.meshgrid(g, g, indexing="ij")
+        # slightly egg-soft silhouette — a held thing, not a ball
+        d = np.hypot(xx / 19.5, (yy + 1.0) / 17.5)
+        body = np.clip(1.0 - d, 0.0, 1.0) ** 0.75
+        rim = np.clip(1.0 - np.abs(d - 0.82) / 0.22, 0.0, 1.0) ** 1.3
+        core = np.clip(1.0 - d * 1.3, 0.0, 1.0) ** 1.1
+        img = np.zeros((s, s, 4), np.float32)
+        hr, hg, hb = hue[0], hue[1], hue[2]
+        # body: light-dense tinted glass — luminous toward the heart,
+        # a memory object glows rather than merely reflecting
+        for mask, mul in ((body, 0.85), (core, 1.35)):
+            img[..., 0] = np.maximum(img[..., 0], hb * 255.0 * mask * mul)
+            img[..., 1] = np.maximum(img[..., 1], hg * 255.0 * mask * mul)
+            img[..., 2] = np.maximum(img[..., 2], hr * 255.0 * mask * mul)
+        # rim catches a warm edge — the object reads as lit from within
+        wt = min(1.0, max(0.0, warmth))
+        edge = (1.0, 0.9 - 0.2 * wt, 0.7 - 0.2 * wt)
+        img[..., 0] = np.maximum(img[..., 0], edge[2] * 255.0 * rim * 0.8)
+        img[..., 1] = np.maximum(img[..., 1], edge[1] * 255.0 * rim * 0.8)
+        img[..., 2] = np.maximum(img[..., 2], edge[0] * 255.0 * rim * 0.8)
+        # a soft halo grounds it in the dark room — presence, small
+        halo = np.clip(1.0 - np.hypot(xx, yy) / (s / 2), 0.0, 1.0) ** 2.2
+        img[..., 0] = np.maximum(img[..., 0], hb * 255.0 * halo * 0.30)
+        img[..., 1] = np.maximum(img[..., 1], hg * 255.0 * halo * 0.30)
+        img[..., 2] = np.maximum(img[..., 2], hr * 255.0 * halo * 0.30)
+        a = np.clip(body * 0.95 + rim * 0.7 + halo * 0.5, 0.0, 1.0)
+        img[..., 3] = a * 255.0
+        img[..., :3] = img[..., :3] * (img[..., 3:4] / 255.0)
+        spr = img.astype(np.uint8)
+        self._piece_sprites[key] = spr
+        return spr
+
+    def _keepsake_lights(self, frame, kx, ky, desc, now):
+        """The painting, alive: the texture's points as tiny lights
+        hovering in the object's heart. Glow scales presence — dark
+        when the room is empty, warm when company is near. The drift
+        is a slow breathing of position, never a rotation — memory
+        objects do not spin."""
+        fx = desc.get("fx") or {}
+        pts = fx.get("points") or ()
+        if not pts:
+            return
+        glow = float(fx.get("glow", 0.0))
+        base_a = (0.55 + 0.45 * min(1.0, glow)) * float(fx.get("arrive", 1.0))
+        if base_a < 0.05:
+            return
+        hue = list(fx.get("hue") or (0.65, 0.6, 1.0))
+        # the lights burn brighter than the moment's hue — white-hot
+        # hearts in the memory's color, like the constellation vessel's
+        bright = (min(1.0, hue[0] * 0.6 + 0.4),
+                  min(1.0, hue[1] * 0.6 + 0.4),
+                  min(1.0, hue[2] * 0.6 + 0.4))
+        drift = float(fx.get("drift", 0.0))
+        scale = 30.0                      # local-frame unit -> px —
+                                          # the painting rests inside
+                                          # the stone's face
+        form = fx.get("form", "rings")
+        # the underlight — the object's own warmth pooling beneath it.
+        # This is where glow reads: stone and painting are constant,
+        # but the pool of light breathes with company.
+        if glow > 0.03:
+            wash = self._mote_sprite(34, (hue[0], hue[1], hue[2]))
+            _composite(frame, wash, int(kx - 17), int(ky - 13),
+                       alpha=0.42 * min(1.0, glow) *
+                       float(fx.get("arrive", 1.0)))
+        positions = []
+        for i, pt in enumerate(pts[:14]):
+            ph = drift * 0.5 + i * 1.7
+            ox = math.sin(ph) * 1.1
+            oy = math.cos(ph * 0.8) * 0.9
+            px = kx + float(pt[0]) * scale + ox
+            py = ky + float(pt[1]) * scale + oy - 2.0
+            positions.append((px, py))
+        # the thread: a contour's consecutive points are one gesture —
+        # faint links of light let the eye read the line, not the dots
+        if form == "contour":
+            for i in range(len(positions) - 1):
+                x0, y0 = positions[i]
+                x1, y1 = positions[i + 1]
+                steps = max(1, int(math.hypot(x1 - x0, y1 - y0) / 3.0))
+                for s in range(1, steps):
+                    t = s / steps
+                    lx = x0 + (x1 - x0) * t
+                    ly = y0 + (y1 - y0) * t
+                    link = self._mote_sprite(3, hue)
+                    _composite(frame, link, int(lx - 1), int(ly - 1),
+                               alpha=base_a * 0.7)
+        for i, (px, py) in enumerate(positions):
+            pulse = 0.75 + 0.25 * math.sin(drift * 0.9 + i * 2.3)
+            mote = self._mote_sprite(8, bright)
+            _composite(frame, mote, int(px - 3), int(py - 3),
+                       alpha=base_a * pulse)
+
     def _vessel_sprite(self, bucket, warmth):
         """The constellation vessel: a still hoop of four material
         motes with a hollow, glimmering heart. Where the weather
@@ -521,7 +630,7 @@ class DenRenderer:
 
     def render_into(self, frame, dt, *, origin, pieces=(), spark=None,
                     actors=(), bursts=(), now=0.0, fx=None,
-                    inventions=()):
+                    inventions=(), keepsakes=()):
         """Compose one frame. `origin` is the den's desktop (x, y) so
         callers pass desktop-space positions for scene objects; pieces
         are already den-local. All inputs are plain data — the renderer
@@ -552,6 +661,19 @@ class DenRenderer:
             _composite(frame, spr, int(ix - s / 2), int(iy - s / 2))
             ifx = desc.get("fx") or {}
             self._invention_fx(frame, ix, iy, desc, ifx, now)
+
+        # ---- keepsakes: small memory objects resting where they were
+        # pressed, their painted points drifting faintly inside
+        for desc in keepsakes:
+            spr = self._keepsake_sprite(desc)
+            s = spr.shape[0]
+            kx, ky = float(desc.get("x", 0.0)), float(desc.get("y", 0.0))
+            arrive = float((desc.get("fx") or {}).get("arrive", 1.0))
+            if arrive <= 0.01:
+                continue
+            _composite(frame, spr, int(kx - s / 2), int(ky - s / 2),
+                       alpha=arrive)
+            self._keepsake_lights(frame, kx, ky, desc, now)
 
         # ---- the weather toy's answer: one flash, one little cloud
         if fx:

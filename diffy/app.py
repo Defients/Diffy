@@ -1481,6 +1481,8 @@ class DiffyApp:
                                 "species", None))
             rt.set_restock_provider(self._restock_kinds)
             rt.set_motif_resolver(self._motif_points_for)
+            rt.set_keepsake_provider(self._keepsake_candidate)
+            rt.set_presence_provider(self._owner_present)
             self.den = rt
             try:
                 from .platform_win.den_window import DenWindow
@@ -1498,6 +1500,66 @@ class DiffyApp:
             self.den = None
             self.den_window = None
         return self.den
+
+    def _owner_present(self):
+        """The discovery surface's audience test: input in the last
+        minute means someone is there to be shown. Never observed
+        beyond the idle seconds the platform already exposes; a fault
+        reads as absent — showing nobody costs nothing but honesty."""
+        try:
+            return float(idle_seconds()) < 60.0
+        except Exception:
+            return False
+
+    # ------------------------------------------------- crystallization
+    def _keepsake_candidate(self):
+        """() -> (entry, texture, born) | None — the selection half of
+        crystallization, composed where the experience book lives.
+
+        Everything is derived: eligibility from the entry itself,
+        uniqueness from crystallized entry ids, the cooldown from the
+        youngest keepsake's born, the painting from the moment plus
+        the treasury. Nothing here observes anything new — a moment
+        that was permitted into the book may become an object; one
+        that wasn't never existed."""
+        try:
+            xp = getattr(self, "experience", None)
+            if xp is None or not getattr(xp, "enabled", False):
+                return None
+            rt = getattr(self, "den", None)
+            toy = getattr(rt, "toy", None) if rt is not None else None
+            if toy is None:
+                return None
+            import time as _time
+            from .den.keepsake import next_candidate
+            from .den.painting import paint
+            last_born = None
+            for k in toy.keepsakes:
+                last_born = max(last_born or 0.0, float(k.born or 0.0))
+            now = _time.time()
+            released = []
+            try:
+                released = (rt.world or {}).get("keepsake_released") or []
+            except Exception:
+                released = []
+            pick = next_candidate(xp.entries, toy.keepsakes,
+                                  now=now, last_born=last_born,
+                                  released=released)
+            if pick is None:
+                return None
+            pts = None
+            try:
+                key = (pick.get("refs") or {}).get("motif")
+                if key:
+                    pts = xp.motif(key)
+            except Exception:
+                pts = None
+            texture = paint(pick, treasury_pts=pts)
+            if not texture:
+                return None
+            return (pick, texture, now)
+        except Exception:
+            return None
 
     # ------------------------------------------------- the creative mind
     def _creation_species(self):
@@ -1752,6 +1814,18 @@ class DiffyApp:
                     # the first making — the weather toy whole. A
                     # milestone wherever it happens in a creature's life.
                     self.experience.note("den_build")
+                if e.startswith("keepsake:") and \
+                        self.experience is not None:
+                    # a moment became an object — the milestone closes
+                    # the loop: the life remembers that remembering
+                    # became physical. The ref is the origin entry id.
+                    try:
+                        eid = int(e.split(":", 1)[1])
+                        self.experience.note(
+                            "keepsake", time.time(),
+                            refs={"entry": eid})
+                    except Exception:
+                        pass
                 if e.startswith("made:") and self.experience is not None:
                     # every making is a milestone in the life — the
                     # object it produced carries the why in its own
@@ -1932,6 +2006,26 @@ class DiffyApp:
                     })
             except Exception:
                 pass
+        keepsakes = []
+        if rt is not None and rt.toy is not None:
+            import time as _time
+            try:
+                from .creature.story import _KIND_PHRASES, age_phrase
+                for k in rt.toy.keepsakes:
+                    kind = (k.origin or {}).get("kind")
+                    basis = _KIND_PHRASES.get(kind)
+                    phrase = ("a keepsake of %s" % basis) if basis \
+                        else "a keepsake"
+                    keepsakes.append({
+                        "kid": k.kid,
+                        "kind": kind,
+                        "phrase": phrase,
+                        "age": age_phrase(float(k.born or 0.0),
+                                          _time.time()),
+                        "shown": bool(k.shown),
+                    })
+            except Exception:
+                pass
         return {
             "enabled": bool(self.cfg.get("den.enabled", False)),
             "open": bool(self.cfg.get("den.open", False)),
@@ -1942,8 +2036,45 @@ class DiffyApp:
             "pieces": len(rt.toy.pieces)
                 if rt is not None and rt.toy is not None else 0,
             "inventions": inventions,
+            "keepsakes": keepsakes,
             "expeditions": bool(self.cfg.get("den.expeditions", True)),
         }
+
+    def discard_keepsake(self, kid) -> bool:
+        """The owner lets a memory object go. The object leaves the
+        room and the entry id joins the released list, so the moment
+        never crystallizes again — but the memory ITSELF stays in the
+        book: letting go of the object is not forgetting the moment.
+        Owner-sovereign, immediate, persisted atomically."""
+        rt = self.den
+        if rt is None or rt.toy is None or not kid:
+            return False
+        try:
+            target = None
+            for k in rt.toy.keepsakes:
+                if k.kid == kid:
+                    target = k
+                    break
+            if target is None:
+                return False
+            rt.toy.keepsakes.remove(target)
+            eid = (target.origin or {}).get("entry_id")
+            if eid is not None and rt.world is not None:
+                rel = rt.world.setdefault("keepsake_released", [])
+                if int(eid) not in rel:
+                    rel.append(int(eid))
+                    del rel[:-24]         # bounded — a small honest list
+            rt._dirty = True
+            rt._persist()
+            log.info("keepsake %s released (entry %s)", kid, eid)
+            try:
+                self._bump()
+            except Exception:
+                pass          # a refresh hiccup never un-releases
+            return True
+        except Exception:
+            log.exception("discard keepsake failed")
+            return False
 
     def set_den_expeditions(self, on=None) -> bool:
         """The creature's license to go home and make things on its

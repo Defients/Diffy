@@ -54,6 +54,15 @@ launched via `diffy/__main__.py` / `run_diffy.pyw`.
   in `creature/story.py` surface in the Nest Den page.
   The milestone vertical slice is `tests/test_milestone.py` — the
   product-defining integration gate.
+  Keepsakes (Phase 3): moments crystallize into small persistent
+  objects — `den/keepsake.py` (eligibility pure, entry-id unique,
+  20h cooldown, cap 12), `den/painting.py` (memory painting v1:
+  traded contour or sigil-form arrangement, deterministic per
+  entry), `den/pressing.py` (the quiet crystallization beat —
+  body_center must come from the runtime, the Brain has no body).
+  Discovery: presence-gated show-off regard + Nest listing with
+  let-go affordance; discarded entry ids join `keepsake_released`
+  and never re-crystallize. Acceptance: `tests/test_keepsake_flow.py`.
 - Shell gotchas (Git Bash on Windows): `2>nul` creates a literal file
   named `nul` — use `2>/dev/null`. Heredocs mangle backslash line-
   continuations in injected Python — write edit scripts to a file first.

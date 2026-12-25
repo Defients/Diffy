@@ -1366,12 +1366,27 @@ class ControlNest:
                     "listed here, with the story each one tells")
         self._w["den_stories"] = []
 
+        self._section(parent, "What the moments became")
+        self._w["den_keepsakes"] = self._muted(
+            parent, "no keepsakes yet — when a moment between you is "
+                    "strong enough, it may crystallize into a small "
+                    "object here at home")
+        self._keepsake_rows = []
+
         self._section(parent, "The meeting")
         self._link_row(parent, "Watch the meeting again",
                        self.bridge.den_replay_meet)
         self._section(parent, "Start over")
         self._link_row(parent, "Reset the Den (toy, meeting, placement)",
                        self._den_reset_confirm)
+
+    def _let_go_keepsake(self, kid):
+        """One click lets the object go — reversible-in-spirit like the
+        reset: the moment itself is never erased, only the object."""
+        try:
+            self.bridge.discard_keepsake(kid)
+        except Exception:
+            pass
 
     def _den_reset_confirm(self):
         # destructive-ish but reversible-in-spirit: the world forgets,
@@ -1430,6 +1445,43 @@ class ControlNest:
                     story = inv.get("story")
                     lines.append(head + ("\n   " + story if story else ""))
                 made.configure(text="\n".join(lines))
+        kline = self._w.get("den_keepsakes")
+        if kline is not None:
+            ks = st.get("keepsakes") or []
+            # clear last sync's rows
+            for row in self._keepsake_rows:
+                try:
+                    row.destroy()
+                except Exception:
+                    pass
+            self._keepsake_rows = []
+            if not ks:
+                kline.configure(
+                    text="no keepsakes yet — when a moment between you "
+                         "is strong enough, it may crystallize into a "
+                         "small object here at home")
+            else:
+                lines = []
+                for k in ks[:8]:
+                    head = "\u25c8 " + (k.get("phrase") or "a keepsake")
+                    if k.get("age"):
+                        head += " — " + k["age"]
+                    lines.append(head)
+                kline.configure(text="\n".join(lines))
+                # the let-go affordance: one small honest button per
+                # object. Owner-sovereign, immediate, no dialog — the
+                # same inline-confirm spirit as the den reset.
+                parent = kline.master
+                for k in ks[:8]:
+                    row = tk.Frame(parent, bg=T.C_BG)
+                    row.pack(fill="x", pady=(self._u(1), 0),
+                             after=kline)
+                    kid = k.get("kid")
+                    self._mini_btn(
+                        row, "let go",
+                        lambda kid=kid: self._let_go_keepsake(kid),
+                        fg=T.C_MUTED).pack(side="right")
+                    self._keepsake_rows.append(row)
         form = st.get("form")
         for k, t in self._w.get("forms", {}).items():
             t.set((k == "__none__" and form is None) or k == form)

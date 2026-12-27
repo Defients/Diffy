@@ -7,23 +7,23 @@ import os
 import sys
 
 from . import APP_NAME, __version__
-from .config import Config, default_config_path
+from .config import Config
+from .difference.migrate import data_root
 
 
-def _setup_logging(debug=False, quiet=False):
+def _setup_logging(folder, debug=False):
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if debug else logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
-    if not quiet:
+    if sys.stderr is not None:
         h = logging.StreamHandler()
         h.setFormatter(fmt)
         h.setLevel(logging.DEBUG if debug else logging.INFO)
         root.addHandler(h)
     try:
-        logdir = os.path.dirname(default_config_path())
-        os.makedirs(logdir, exist_ok=True)
+        os.makedirs(folder, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(
-            os.path.join(logdir, "diffy.log"), maxBytes=1 << 20, backupCount=3,
+            os.path.join(folder, "diffy.log"), maxBytes=1 << 20, backupCount=3,
             encoding="utf-8")
         fh.setFormatter(fmt)
         fh.setLevel(logging.DEBUG)
@@ -57,10 +57,26 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.version:
-        print(f"{APP_NAME} v{__version__}")
+        if sys.stdout is not None:
+            print(f"{APP_NAME} v{__version__}")
         return 0
 
-    _setup_logging(debug=args.debug)
+    from .platform_win.instance import exclusive_profile
+    folder = os.path.dirname(os.path.abspath(args.config)) if args.config else data_root()
+    with exclusive_profile(folder) as acquired:
+        if not acquired:
+            message = "Dïffy is already running. Check the notification area for its tray icon."
+            if sys.stderr is not None:
+                print(message, file=sys.stderr)
+            else:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(0, message, APP_NAME, 0x40)
+            return 0
+        _setup_logging(folder, debug=args.debug)
+        return _run(args)
+
+
+def _run(args):
     overrides = {}
     if args.personality:
         overrides["personality"] = args.personality

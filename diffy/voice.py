@@ -1,7 +1,7 @@
 """The voice — Dïffy's calls are synthesized, soft, and entirely optional.
 
 A call is a short, bounded tone phrase rendered to an in-memory WAV and
-played through winsound when it is available. Nothing is recorded,
+played through Windows multimedia when it is available. Nothing is recorded,
 nothing is downloaded, and the vocabulary is a small fixed set of
 utterance shapes parameterized by felt state. A traded line can
 literally be heard: a flown contour maps to a little melody, so a
@@ -326,7 +326,7 @@ def melody_syllables(phrase, rng, *, tempo=1.0, feel=0.6, motif_age=0.0):
 
 
 def build_call(kind, *, feel=0.6, rng=None, tempo=1.0, phrase=None,
-               motif_age=0.0, mark_kind=None):
+               motif_age=0.0, mark_kind=None, timbre=None):
     """Resolve an utterance into a syllable list; None means unspeakable.
 
     `mark_kind` colors the call with the remembered mark's mood — a
@@ -348,6 +348,20 @@ def build_call(kind, *, feel=0.6, rng=None, tempo=1.0, phrase=None,
         # Only the trill reads a contour — a faithful echo sings the
         # hand's drawing back. Every other call ignores phrase.
         sylls = fn(*args, phrase=phrase) if kind == "trill" else fn(*args)
+    if sylls and timbre:
+        # Scale the entire utterance including rests and ramps. The same
+        # contour and original random draws survive a change of voice.
+        pitch = float(np.clip(timbre.get("pitch", 1.), .4, 2.))
+        brightness = float(np.clip(timbre.get("brightness", 1.), .4, 2.))
+        stretch = 1. / float(np.clip(timbre.get("tempo", 1.), .4, 2.))
+        end = max(s["t"] + s["dur"] for s in sylls)
+        stretch = min(stretch, (MAX_CALL_S - .06) / max(.001, end))
+        for s in sylls:
+            for field in ("t", "dur", "attack", "release"):
+                s[field] *= stretch
+            s["f0"] *= pitch
+            s["f1"] *= pitch
+            s["bright"] = min(1., s["bright"] * brightness)
     if sylls is None or mark_kind is None:
         return sylls
     semi, dbright = _MARK_TINT.get(str(mark_kind), (0.0, 0.0))
@@ -361,45 +375,52 @@ def build_call(kind, *, feel=0.6, rng=None, tempo=1.0, phrase=None,
 
 # ------------------------------------------------------------------ output
 class SoundOut:
-    """The playback seam. winsound when present; silence when not.
+    """Nonblocking in-memory WAV playback on Windows.
 
-    SND_MEMORY hands the driver our buffer, so the last call's bytes are
-    pinned for the length of playback. A failed call flips `alive` off —
-    the creature simply stays quiet rather than raising through the loop.
+    Python winsound rejects SND_ASYNC with SND_MEMORY. Use the native
+    function and own the buffer until the sound stops or is replaced.
+    PlaySound has one channel per process, so pin at process scope too.
     """
 
+    _playing = None
+
     def __init__(self):
-        try:
-            import winsound
-            self._ws = winsound
-            self.alive = True
-        except Exception:
-            self._ws = None
-            self.alive = False
-        self._buf = None
         self.played = 0
+        self._play = None
+        try:
+            import ctypes
+            import winsound
+            fn = ctypes.WinDLL("winmm").PlaySoundW
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            self._flags = winsound.SND_ASYNC | winsound.SND_MEMORY | winsound.SND_NODEFAULT
+            self._play = fn
+        except (ImportError, AttributeError, OSError):
+            pass
+        self.alive = self._play is not None
 
     def play(self, wav: bytes) -> bool:
-        if self._ws is None or not self.alive or not wav:
+        if not self.alive or not wav:
             return False
+        import ctypes
+        buf = ctypes.create_string_buffer(wav)
         try:
-            self._buf = wav
-            self._ws.PlaySound(
-                wav, self._ws.SND_MEMORY | self._ws.SND_ASYNC
-                | self._ws.SND_NODEFAULT)
-            self.played += 1
-            return True
-        except Exception:
+            if not self._play(buf, None, self._flags):
+                return False
+        except OSError:
             self.alive = False
             return False
+        SoundOut._playing = (self, buf)
+        self.played += 1
+        return True
 
     def stop(self) -> None:
-        if self._ws is None:
+        if SoundOut._playing is None or SoundOut._playing[0] is not self:
             return
         try:
-            purge = getattr(self._ws, "SND_PURGE", 0)
-            self._ws.PlaySound(None, purge | self._ws.SND_NODEFAULT)
-        except Exception:
+            if self._play(None, None, 0):
+                SoundOut._playing = None
+        except OSError:
             pass
 
 
@@ -428,6 +449,8 @@ class Voice:
 
     def __init__(self, *, enabled=False, volume=0.45, out=None,
                  rng=None, clock=None):
+        self.timbre = {}
+        self._sample_until = -1e9
         self.enabled = bool(enabled)
         self.volume = float(np.clip(volume, 0.0, 1.0))
         self.out = out if out is not None else SoundOut()
@@ -445,6 +468,24 @@ class Voice:
         self._last_bright = 0.5
 
     # ------------------------------------------------------------- gates
+    def sample(self, kind, timbre, *, blocked):
+        """Play a requested comparison. Independent of the resident's RNG,
+        ambient call budget, voice shimmer and autobiographical events."""
+        if (blocked or not self.enabled or self.volume <= .002 or not self.available()
+                or kind not in ("chirp", "coo", "warble", "trill") or self.is_playing()):
+            return False
+        call = build_call(kind, timbre=timbre, rng=np.random.default_rng(1701))
+        wav = render(call, volume=self.volume)
+        if not self.out.play(wav):
+            return False
+        self._sample_until = self.clock() + (len(wav) - 44) / (2 * SR)
+        return True
+
+    def stop_sample(self):
+        if self.clock() < self._sample_until:
+            self.out.stop()
+        self._sample_until = -1e9
+
     def _allowed(self, kind, ambient):
         if not self.enabled or self.volume <= 0.002:
             return False
@@ -453,7 +494,7 @@ class Voice:
         if kind not in CALL_KINDS:
             return False
         now = float(self.clock())
-        if now - self._last_at < self.GAP_S:
+        if now < self._sample_until or now - self._last_at < self.GAP_S:
             return False
         if now - self._kind_at.get(kind, -1e9) < self.KIND_CD.get(kind, 5.0):
             return False
@@ -481,7 +522,7 @@ class Voice:
             return False
         sylls = build_call(kind, feel=feel, rng=self.rng, tempo=tempo,
                            phrase=phrase, motif_age=motif_age,
-                           mark_kind=mark_kind)
+                           mark_kind=mark_kind, timbre=self.timbre)
         if not sylls:
             return False
         wav = render(sylls, volume=self.volume)
@@ -550,6 +591,7 @@ class Voice:
         except Exception:
             pass
         self._last_at = float(self.clock())
+        self._sample_until = -1e9
         self._playing_until = -1e9
         self._started_at = -1e9
         self._last_kind = ""

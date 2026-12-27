@@ -11,6 +11,45 @@ from ..platform_win import nest_window as nw
 from ..mind.personality import PROFILE
 
 
+def _wrap_label(event):
+    # Reflow the actual label width after the switch and margins have
+    # taken their space. Permission text must stay readable on resize.
+    wrap = max(1, event.width - 8)
+    if int(event.widget["wraplength"]) != wrap:
+        event.widget.configure(wraplength=wrap)
+
+
+def _bind_page(canvas, inner):
+    def wheel(event):
+        if isinstance(event.widget, (tk.Text, ttk.Treeview)):
+            top, bottom = event.widget.yview()
+            if (event.delta > 0 and top > 0) or (event.delta < 0 and bottom < 1):
+                return  # let the editor or table scroll its own contents
+        steps = max(1, round(abs(event.delta) / 120))
+        canvas.yview_scroll(-steps if event.delta > 0 else steps, "units")
+        return "break"
+
+    def reveal(event):
+        widget = event.widget
+        top = widget.winfo_rooty() - canvas.winfo_rooty()
+        below = top + widget.winfo_height() - canvas.winfo_height()
+        if top < 0 or below > 0:
+            offset = top - 4 if top < 0 else below + 4
+            canvas.yview_moveto((canvas.canvasy(0) + offset) / inner.winfo_height())
+
+    # Windows routes the wheel to the child under the cursor. Bind before
+    # class defaults so scrolling past a closed selector never changes it.
+    canvas.bind("<MouseWheel>", wheel)
+    widgets = [inner]
+    while widgets:
+        widget = widgets.pop()
+        widgets.extend(widget.winfo_children())
+        widget.bind("<MouseWheel>", wheel)
+        widget.bind("<FocusIn>", reveal, add="+")
+        if isinstance(widget, tk.Label):
+            widget.bind("<Configure>", _wrap_label)
+
+
 class MindSettings:
     def __init__(self, mind, host, open_chat, anchor):
         self.mind, self.host = mind, host
@@ -39,7 +78,8 @@ class MindSettings:
     def _row(self, parent, label):
         row = tk.Frame(parent, bg=T.C_BG)
         row.pack(fill="x", pady=4)
-        tk.Label(row, text=label, bg=T.C_BG, fg=T.C_TEXT, font=(T.FONT_MAIN, 9), width=20, anchor="w").pack(side="left")
+        tk.Label(row, text=label, bg=T.C_BG, fg=T.C_TEXT, font=(T.FONT_MAIN, 9),
+                 width=20, anchor="w", justify="left").pack(side="left")
         return row
 
     def _check(self, parent, text, key):
@@ -84,14 +124,17 @@ class MindSettings:
         _mon, work = nw.monitor_work_area(*center)
         width, height = min(int(590*scale), work[2]-work[0]), min(int(680*scale), work[3]-work[1])
         x, y = nw.clamp_inside(work, int(center[0]-width/2), int(center[1]-height/2), width, height)
-        w.geometry(f"{width}x{height}{x:+d}{y:+d}")
-        w.minsize(min(width, 420), min(height, 360))
+        w.geometry(f"{width}x{height}+{x}+{y}")
+        min_w, min_h = min(width, round(420*scale)), min(height, round(360*scale))
+        w.minsize(min_w, min_h)
         titlebar(w, inner, title="INTELLIGENCE",
                  on_close=self.close_window, maximizable=True)
-        size_grip(w, inner, min_w=420, min_h=360)
+        size_grip(w, inner, min_w=min_w, min_h=min_h)
         self.status = tk.StringVar()
-        tk.Label(inner, textvariable=self.status, bg=T.C_BG, fg=T.C_CYAN, font=(T.FONT_MAIN, 9),
-                 wraplength=540, anchor="w", justify="left").pack(fill="x", padx=15, pady=8)
+        status = tk.Label(inner, textvariable=self.status, bg=T.C_BG, fg=T.C_CYAN,
+                          font=(T.FONT_MAIN, 9), wraplength=540, anchor="w", justify="left")
+        status.pack(fill="x", padx=15, pady=8)
+        status.bind("<Configure>", _wrap_label)
         self.notebook = ttk.Notebook(inner)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=(0,10))
         self.pages = {}
@@ -111,8 +154,8 @@ class MindSettings:
             item = canvas.create_window((0,0), window=inner, anchor="nw")
             inner.bind("<Configure>", lambda e, c=canvas: c.configure(scrollregion=c.bbox("all")))
             canvas.bind("<Configure>", lambda e, c=canvas, i=item: c.itemconfigure(i, width=e.width))
-            canvas.bind("<MouseWheel>", lambda e, c=canvas: c.yview_scroll(-int(e.delta/120), "units"))
             builder(inner)
+            _bind_page(canvas, inner)
         self._seen = -1
         self.refresh()
         self.notebook.select(self.pages.get(tab, self.pages["connection"]))
@@ -120,33 +163,34 @@ class MindSettings:
         w.deiconify()
 
     def _connection(self, parent):
-        self._label(parent, "Local language. Dïffy owns the character. The model does not.")
+        self._label(parent, "Choose the model Dïffy uses for conversation.")
         self._check(parent, "Enable local intelligence (optional)", "enabled")
         self._combo(parent, "Provider", "provider", ("ollama", "openai"))
-        self._check(parent, "Allow a remote HTTPS endpoint (conversation text can leave this computer)", "allow_remote")
-        self._label(parent, "1  Install Ollama for Windows from ollama.com/download/windows.\n"
-                    "2  Start Ollama; refresh to discover installed models.\n"
-                    "3  Select a model and run a real test. No model loads at launch.", True)
-        row = self._row(parent, "Local endpoint")
+        self._check(parent, "Allow remote HTTPS chat. Messages can leave this computer. Your local profile and saved memories stay here.", "allow_remote")
+        self._label(parent, "1  Install Ollama from ollama.com/download/windows.\n"
+                    "2  Start Ollama and refresh the model list.\n"
+                    "3  Choose a model and test it. No model loads at launch.", True)
+        row = self._row(parent, "Model endpoint")
         self.endpoint = tk.StringVar(value=self.mind.cfg.get("mind.endpoint"))
-        mk_entry(row, self.endpoint, 20).pack(side="left", fill="x", expand=True)
         button(row, "Apply", lambda: self._safe(lambda: self.mind.configure(endpoint=self.endpoint.get()))).pack(side="right", padx=5)
+        mk_entry(row, self.endpoint, 20).pack(side="left", fill="x", expand=True)
         row = tk.Frame(parent, bg=T.C_BG)
         row.pack(fill="x", pady=5)
         button(row, "Refresh models", lambda: self._safe(self.mind.discover), True).pack(side="left")
         button(row, "Test model", lambda: self._safe(self.mind.test_model)).pack(side="left", padx=6)
         button(row, "Stop", self.mind.cancel).pack(side="right")
         self.models = self._combo(parent, "Installed model", "model", self.mind.status.models)
-        self._label(parent, "Optional download · requires internet and disk space.\n"
-                    "qwen3.5:2b is lighter; qwen3.5:4b targets better replies.\n"
-                    "Alternates: gemma4:e2b, gemma4:e4b. Any installed chat model can be selected.", True)
+        self._label(parent, "Downloads need an internet connection and disk space. "
+                    "Try qwen3.5:2b, qwen3.5:4b, gemma4:e2b or gemma4:e4b. "
+                    "You can also choose an installed chat model.", True)
         row = self._row(parent, "Model to download")
         self.download_name = tk.StringVar(value="qwen3.5:2b")
-        mk_entry(row, self.download_name, 16).pack(side="left", fill="x", expand=True)
         button(row, "Download…", self._download).pack(side="right", padx=5)
+        mk_entry(row, self.download_name, 16).pack(side="left", fill="x", expand=True)
         self._check(parent, "Save conversations, memories and developed personality locally", "persist")
-        self._label(parent, "Off by default. Enabling starts/opens the saved profile; earlier private session data is not copied.\n"
-                    "Long-term facts still require a separate Save memory approval. No desktop content is sent to the model.", True)
+        self._label(parent, "Turning this on opens a saved profile without copying earlier "
+                    "private sessions. You still approve each long-term memory. "
+                    "Screen awareness has its own permission below.", True)
         self._combo(parent, "Response length", "response_length", ("short", "balanced", "long"))
         self._combo(parent, "Performance", "performance", ("balanced", "eco"))
         self._combo(parent, "Chat shortcut", "shortcut", ("Ctrl+Alt+Z", "Ctrl+Shift+Space", "None"))
@@ -165,9 +209,9 @@ class MindSettings:
             button(row, "Apply", lambda k=key,v=var: self._safe(lambda: self.mind.configure(**{k: int(v.get())}))).pack(side="left", padx=5)
         self._check(parent, "Structured expression (disable if the model cannot follow JSON)", "structured")
         self._check(parent, "Initiative · let Dïffy decide when to message me", "proactive")
-        self._check(parent, "Read visible foreground-window text for initiative", "screen_awareness")
+        self._check(parent, "Read foreground text for initiative with a local model only", "screen_awareness")
         self._check(parent, "Auto pace · wait longer while the mouse or the screen is busy, come sooner in a pause", "proactive_auto")
-        row = self._row(parent, "Minutes between messages")
+        row = self._row(parent, "Message interval (min)")
         interval = tk.StringVar(value=str(self.mind.cfg.get("mind.proactive_minutes", 5)))
         ttk.Spinbox(row, from_=1, to=1440, textvariable=interval, width=8).pack(side="left")
         button(row, "Apply", lambda: self._safe(lambda: self.mind.configure(proactive_minutes=int(interval.get())))).pack(side="left", padx=5)
@@ -297,7 +341,7 @@ class MindSettings:
     def _edit_memory(self):
         selection = self.memory_list.selection()
         if selection:
-            self._safe(lambda: self.mind.store.edit_memory(int(selection[0]), self.memory_editor.get("1.0", "end-1c")))
+            self._safe(lambda: self.mind.edit_memory(int(selection[0]), self.memory_editor.get("1.0", "end-1c")))
 
     def _forget_memory(self):
         selection = self.memory_list.selection()
@@ -307,13 +351,13 @@ class MindSettings:
 
     def _clear_history(self):
         if messagebox.askyesno("Clear chat?", "Delete saved conversation history and its recap? Approved memories remain.", parent=self.win):
-            self.mind.cancel(announce=False)
+            self.mind.forget_context()
             self._safe(self.mind.store.clear_history)
             self.mind._touch()
 
     def _reset_memory(self):
         if messagebox.askyesno("Reset all memory?", "Delete all approved memories, chat, recap and quoted change evidence?", parent=self.win):
-            self.mind.cancel(announce=False)
+            self.mind.forget_context()
             self._safe(self.mind.store.reset_memories)
             self.mind.pending_memory = None
             self.mind.forget_candidates = []

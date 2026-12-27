@@ -38,6 +38,32 @@ def meaningful_moments(counts):
     return sum(int((counts or {}).get(k, 0)) for k in MEANINGFUL_KINDS)
 
 
+def making_context(book, cfg, inventions):
+    """A common census for the closed bench and the physical build.
+
+    Counts are cumulative. Only the positive change *per permitted kind*
+    since the latest design can be a new influence. An unavailable source
+    must neither cancel another kind nor reappear in the creation story.
+    """
+    from .profile import permitted_kind
+    from ..experience.model import KINDS
+    counts = {}
+    if book is not None and book.enabled:
+        counts = {k: book.count(k) for k in KINDS if book.count(k) and permitted_kind(k, cfg)}
+    records = [i.get("created", {}) if isinstance(i, dict) else i.created
+               for i in inventions]
+    previous = max(reversed(records), key=lambda r: r.get("t", 0.), default={})
+    # A temporarily disabled source can be absent from the latest design.
+    # Re-enabling it must not recycle moments already used on an older one.
+    baseline = {}
+    for record in records:
+        for kind, total in (record.get("inspiration") or {}).items():
+            baseline[kind] = max(total, baseline.get(kind, 0))
+    changes = {k: counts[k] - baseline.get(k, 0) for k in MEANINGFUL_KINDS
+               if counts.get(k, 0) > baseline.get(k, 0)}
+    return counts, changes, previous.get("t", 0.)
+
+
 def making_readiness(*, adopted, counts, materials, history,
                      moments_at_last_make=None):
     """Whether the urge to make is live, and the why as data.

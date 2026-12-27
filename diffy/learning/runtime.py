@@ -17,6 +17,11 @@ from .model import LearningObservation
 from .settings import normalize_learning
 
 
+def _withdrawal(operation, data):
+    return operation in ("clear", "forget") or (
+        operation in ("feedback", "question_response") and data.get("action") in ("correct", "reject"))
+
+
 class LearningRuntime:
     def __init__(self, cfg, clock=time.time):
         self.cfg, self.clock = cfg, clock
@@ -31,6 +36,11 @@ class LearningRuntime:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._pending_events = deque(maxlen=16)
+        # The animation mailbox is lossy by design. Successful weaves have
+        # a separate, single-consumer path, including during graceful exit.
+        self._dreams = queue.SimpleQueue()
+        self._book_epoch = 0
+        self.on_recall_changed = None
         self._snapshot = dict(records=[], weights={}, question=None, report={}, warning="Starting learning storage…")
         self.version, self.dropped = 0, 0
         self.notice = ""
@@ -48,12 +58,35 @@ class LearningRuntime:
     def sync_policy(self):
         policy = self._read_policy()
         if policy != self._policy:
+            changed = any(policy[k] != self._policy[k] for k in
+                          ("enabled", "paused", "persist", "dreams", "sources", "suppressed"))
             self._policy = policy
-            self._epoch += 1
+            if changed:
+                self._epoch += 1
             self._pending_events.clear()
             self._refresh_weights()
             self._wake.set()
             self.version += 1
+            if changed and self.on_recall_changed:
+                self.on_recall_changed()
+
+    def separate_book(self):
+        """A disabled or erased experience book cannot inherit queued work."""
+        self._book_epoch += 1
+
+    def take_dreams(self):
+        """Only wall times cross into the experience book. Never replay a
+        stored row or derive a memory from a view of the journal."""
+        self.poll()
+        stamps = []
+        while True:
+            try:
+                epoch, book_epoch, stamp = self._dreams.get_nowait()
+            except queue.Empty:
+                break
+            if epoch == self._epoch and book_epoch == self._book_epoch:
+                stamps.append(stamp)
+        return stamps
 
     def settings(self):
         return copy.deepcopy(self._policy)
@@ -76,17 +109,24 @@ class LearningRuntime:
                     or not self._policy["sources"].get(obs.scope)
                     or obs.subject in self._policy["suppressed"]):
                 return False
+        if operation == "dream":
+            data["_book_epoch"] = (self._book_epoch if self.cfg.get("experience.enabled", True)
+                                   else None)
         try:
             self._serial += 1
-            self._jobs.put_nowait((self._epoch, self._serial, operation, copy.deepcopy(data)))
-            if operation == "forget" or (operation == "feedback" and data.get("action") in ("correct", "reject")):
-                self._hidden_ids[data["ident"]] = self._serial
-                self._pending_events.clear()
-            elif operation == "clear":
-                self._hidden_ids.update({r["id"]: self._serial for r in self._snapshot["records"]})
+            self._jobs.put_nowait((self._epoch, self._policy["persist"], self._serial,
+                                   operation, copy.deepcopy(data)))
+            withdrawal = _withdrawal(operation, data)
+            if withdrawal:
+                if operation == "clear":
+                    self._hidden_ids.update({r["id"]: self._serial for r in self._snapshot["records"]})
+                elif "ident" in data:
+                    self._hidden_ids[data["ident"]] = self._serial
                 self._pending_events.clear()
             self._refresh_weights()
             self._wake.set()
+            if withdrawal and self.on_recall_changed:
+                self.on_recall_changed()
             return True
         except queue.Full:
             self.dropped += 1
@@ -136,7 +176,7 @@ class LearningRuntime:
         store = None
         persistent = None
         core = None
-        last_epoch = -1
+        last_policy = None
         next_maintenance = 0.0
         acknowledged = 0
         try:
@@ -145,7 +185,7 @@ class LearningRuntime:
                 self._wake.clear()
                 epoch = self._epoch
                 settings = self.settings()
-                changed = epoch != last_epoch
+                changed = (epoch, settings) != last_policy
                 if persistent != settings["persist"]:
                     if store is not None:
                         core.save()
@@ -162,13 +202,16 @@ class LearningRuntime:
                             core.forget(row["id"])
                 for _ in range(32):
                     try:
-                        job_epoch, serial, operation, data = self._jobs.get_nowait()
+                        job_epoch, durable, serial, operation, data = self._jobs.get_nowait()
                     except queue.Empty:
                         break
-                    if job_epoch != self._epoch:
+                    # A pause must never cancel a queued correction or deletion.
+                    # Never replay a mutation against a different store.
+                    if durable != persistent or (job_epoch != self._epoch and not _withdrawal(operation, data)):
                         acknowledged = max(acknowledged, serial)
                         continue  # obsolete consent epoch: fail closed
                     try:
+                        notice = None
                         if operation == "clear":
                             core.records.clear()
                             core.events.clear()
@@ -185,8 +228,17 @@ class LearningRuntime:
                             allowed = {"observe", "teach", "feedback", "forget", "relate", "question_response", "dream", "undo_feedback"}
                             if operation not in allowed:
                                 raise ValueError("Unknown learning operation")
-                            getattr(core, operation)(**data)
-                        self.notice = "Changes applied locally." if operation != "export" else "Exported learning-export.json to the data folder."
+                            if operation == "dream":
+                                book_epoch = data.pop("_book_epoch")
+                                ident = core.dream()
+                                notice = ("I wove a new constellation. Choose it to see the two sources." if ident
+                                          else "No new dream. Teach me two distinct memories or try a new pair.")
+                                if ident and book_epoch is not None and ident in core.records:
+                                    self._dreams.put((job_epoch, book_epoch, core.records[ident]["created"]))
+                            else:
+                                getattr(core, operation)(**data)
+                        self.notice = notice or ("Changes applied locally." if operation != "export" else
+                                                 "Exported learning-export.json to the data folder.")
                         changed = True
                     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
                         self.notice = str(exc)
@@ -204,7 +256,7 @@ class LearningRuntime:
                     events = list(core.events)
                     core.events.clear()
                     self._publish((epoch, acknowledged, core.snapshot(), events))
-                last_epoch = epoch
+                last_policy = (epoch, settings)
                 if not self._jobs.empty():
                     self._wake.set()
         except Exception as exc:
@@ -237,7 +289,16 @@ class LearningRuntime:
         result = copy.deepcopy(self._snapshot)
         # Inspection keeps disabled retained records available for deletion, but
         # revoked environmental scope data is hidden immediately.
+        records = {r["id"]: r for r in result["records"]}
+        # A dream inherits all source restrictions, even when the worker
+        # has not yet acknowledged a correction or deletion.
         result["records"] = [r for r in result["records"] if r["id"] not in self._hidden_ids
+                             and (r["category"] != "dream" or (
+                                 self._policy["dreams"] and self._policy["enabled"]
+                                 and not self._policy["paused"] and len(r["related"]) >= 2
+                                 and all(k in records and self._visible(records[k])
+                                         and records[k]["status"] != "rejected"
+                                         for k in r["related"])))
                              and r["subject"] not in self._policy["suppressed"]
                              and r["scope"] not in self._policy["suppressed"]
                              and (r["scope"] in ("teaching", "interaction") or self._visible(r))]
@@ -250,6 +311,17 @@ class LearningRuntime:
         result["notice"] = self.notice
         result["dropped"] = self.dropped
         return result
+
+    def lessons(self):
+        """Deliberate lessons only. No hypotheses, observations or dream text."""
+        self.poll()
+        if not self._policy["enabled"] or self._policy["paused"]:
+            return []
+        rows = [r for r in self._snapshot["records"]
+                if r["origin"] == "user" and r["scope"] == "teaching"
+                and r["category"] in ("semantic", "behavioral")
+                and r["status"] in ("confirmed", "corrected") and self._visible(r)]
+        return [r["content"][:300] for r in sorted(rows, key=lambda r: -r["updated"])[:4]]
 
     def prompt_block(self, query=""):
         self.poll()

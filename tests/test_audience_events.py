@@ -18,6 +18,7 @@ The acceptance gates, as tests:
 import http.client
 import ipaddress
 import json
+from pathlib import Path
 import time
 import unittest
 
@@ -132,7 +133,7 @@ class ServerTests(unittest.TestCase):
     def test_bind_is_loopback_by_construction(self):
         self.assertTrue(ipaddress.ip_address(BIND_HOST).is_loopback)
         # and it is a module constant, not config — no path to remote
-        src = open('diffy/events/server.py', encoding='utf-8').read()
+        src = Path('diffy/events/server.py').read_text(encoding='utf-8')
         self.assertIn('BIND_HOST = "127.0.0.1"', src)
 
     def test_valid_event_accepted_and_bounded(self):
@@ -146,6 +147,22 @@ class ServerTests(unittest.TestCase):
     def test_no_token_rejected(self):
         self.assertEqual(self.post({'event': 'cheer'}, token=''), 401)
         self.assertEqual(self.post({'event': 'cheer'}, token='wrong'), 401)
+
+    def test_rejects_before_body_and_closes_cleanly(self):
+        # A bot may send its headers and body separately. The server should
+        # answer immediately even when the client has yet to send the body.
+        conn = http.client.HTTPConnection(BIND_HOST, self.port, timeout=2)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/event")
+        conn.putheader("Content-Length", "16")
+        conn.endheaders()
+        response = conn.getresponse()
+        self.assertEqual(response.status, 401)
+        self.assertEqual(json.loads(response.read()), {"status": "unauthorized"})
+        for _ in range(20):
+            self.assertEqual(self.post({"event": "wave"}, token="wrong"), 401)
+        self.assertEqual(self.iface.drain(), [])
+        self.assertEqual(self.post({"event": "wave"}), 202)
 
     def test_malformed_rejected(self):
         self.assertEqual(self.post({'event': 'fly-to-moon'}), 400)
@@ -164,7 +181,7 @@ class ServerTests(unittest.TestCase):
         self.assertLessEqual(codes.count(202), 4)
 
     def test_queue_is_bounded(self):
-        src = open('diffy/events/server.py', encoding='utf-8').read()
+        src = Path('diffy/events/server.py').read_text(encoding='utf-8')
         self.assertIn('maxsize=MAX_QUEUE', src)
 
     def test_no_token_no_service(self):

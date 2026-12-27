@@ -138,6 +138,19 @@ class DiffyMemoryStore:
                 self.warning = "Some malformed saved records were skipped. Export/review the data folder if needed."
         return result
 
+    def separate_context(self):
+        """Keep the visible transcript, stop quoting it after a correction."""
+        with self.db:
+            latest = self.db.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
+            self.db.execute("INSERT OR REPLACE INTO state(key, value) VALUES('context_after', ?)",
+                            (str(latest),))
+            self.db.execute("DELETE FROM state WHERE key='summary'")
+
+    def context_history(self, limit):
+        cutoff = self.get_state("context_after", 0)
+        return [row for row in self.history(limit, complete_only=True)
+                if isinstance(cutoff, int) and row["id"] > cutoff]
+
     def finish_turn(self, user_id, content, model):
         with self.db:
             self.db.execute("UPDATE messages SET status='complete' WHERE id=? AND role='user'", (user_id,))
@@ -156,11 +169,12 @@ class DiffyMemoryStore:
             self.db.execute("DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT 10000)")
             if deleted:
                 self.db.execute("DELETE FROM state WHERE key='summary'")
+                self.db.execute("DELETE FROM state WHERE key='context_after' AND NOT EXISTS (SELECT 1 FROM messages)")
 
     def clear_history(self):
         with self.db:
             self.db.execute("DELETE FROM messages")
-            self.db.execute("DELETE FROM state WHERE key='summary'")
+            self.db.execute("DELETE FROM state WHERE key IN ('summary','context_after')")
 
     def remember(self, content, category="user_fact", evidence="", source="user-approved"):
         content = safe_memory(content)
@@ -215,7 +229,7 @@ class DiffyMemoryStore:
             removed = self.db.execute("DELETE FROM memories WHERE id=?", (int(ident),)).rowcount
             if removed:
                 self.db.execute("DELETE FROM messages")
-                self.db.execute("DELETE FROM state WHERE key='summary'")
+                self.db.execute("DELETE FROM state WHERE key IN ('summary','context_after')")
                 self.db.execute("DELETE FROM trait_changes")
         return bool(removed)
 
@@ -223,7 +237,7 @@ class DiffyMemoryStore:
         with self.db:
             self.db.execute("DELETE FROM memories")
             self.db.execute("DELETE FROM messages")
-            self.db.execute("DELETE FROM state WHERE key='summary'")
+            self.db.execute("DELETE FROM state WHERE key IN ('summary','context_after')")
             self.db.execute("DELETE FROM trait_changes")
 
     def get_state(self, key, default=None):

@@ -19,7 +19,9 @@ class _LegacyAlias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         self._canonical_specs = {}
 
     def find_spec(self, fullname, path=None, target=None):
-        if not fullname.startswith("zwoop."):
+        # runpy needs a source loader for "python -m zwoop". Our search
+        # path already points at the canonical entry point.
+        if not fullname.startswith("zwoop.") or fullname == "zwoop.__main__":
             return None
         canonical = "diffy." + fullname[len("zwoop."):]
         spec = importlib.util.find_spec(canonical)

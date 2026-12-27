@@ -20,9 +20,10 @@ scene, and leaves OBS exactly as it found it.
 
     python tools/obs_capture_matrix.py --password WS_PASSWORD
 
-Requires: OBS running with obs-websocket enabled (port 4455), and a
-Diffy instance running with capture.enabled — the tool checks both and
-says so honestly when they're absent.
+For offline qualification only. Use an isolated OBS profile with
+obs-websocket enabled (port 4455). In Dïffy open the public stage and
+choose Green. This legacy matrix also tries to capture the private
+desktop pet overlay as a control. Never run it during a broadcast.
 """
 
 from __future__ import annotations

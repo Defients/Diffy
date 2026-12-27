@@ -18,9 +18,8 @@ Hard rules, structural not conventional:
   * every validated event is rate-limited
   * any failure at any layer is a closed rejection — 4xx, no detail
     beyond a status word, never an exception into the app
-  * the effect of an accepted event is one gesture request on the
-    behavior bridge at priority 1 — the same gate a model's reply
-    uses. The creature can always lose to itself.
+  * each accepted packet contains a finite gesture only. The public
+    stage interprets it without contacting the private companion.
 
 What this interface never does: serve state, accept text, write
 memory, touch config, name the user, or answer anything but a status
@@ -33,11 +32,12 @@ import hmac
 import json
 import logging
 import queue
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .schema import MAX_BODY_BYTES, RateLimiter, validate_event
+from .schema import MAX_BODY_BYTES, VOTES, RateLimiter, validate_event
 
 log = logging.getLogger("diffy.events")
 
@@ -46,10 +46,16 @@ MAX_QUEUE = 64
 
 
 def generate_token() -> str:
-    """Per-install bearer token — the streamer copies it into their
-    bot. Lives in config beside everything else the install owns."""
+    """Fresh bearer credential for one period of viewer access."""
     import secrets
     return secrets.token_hex(16)
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate field")
+    return result
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -73,44 +79,54 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         iface = self.server.event_interface  # type: ignore[attr-defined]
         if self.path != "/event":
-            self._answer(404, "no-route")
+            self._reject_post(404, "no-route")
             return
         # authorization first — before the body is even read
         token = self.headers.get("X-Diffy-Token", "")
-        if not iface.token or not hmac.compare_digest(
-                token.encode("utf-8", "replace")[:256],
-                iface.token.encode("utf-8")):
-            self._answer(401, "unauthorized")
+        if (len(self.headers.get_all("X-Diffy-Token", [])) != 1 or not iface.token or
+                not hmac.compare_digest(token.encode("utf-8", "replace"), iface.token.encode("utf-8"))):
+            self._reject_post(401, "unauthorized")
+            return
+        if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1:
+            self._reject_post(400, "bad-length")
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            self._answer(400, "bad-length")
+            self._reject_post(400, "bad-length")
             return
         if length <= 0 or length > MAX_BODY_BYTES:
-            self._answer(413, "too-big")
+            self._reject_post(413, "too-big")
             return
         try:
             body = self.rfile.read(length)
-            obj = json.loads(body.decode("utf-8", "strict"))
+            if len(body) != length:
+                raise ValueError("Incomplete body")
+            obj = json.loads(body.decode("utf-8", "strict"), object_pairs_hook=_unique_fields)
         except Exception:
             self._answer(400, "bad-json")
             return
-        validated = validate_event(obj)
+        validated = validate_event(obj, stage=iface._stage)
         if validated is None:
             self._answer(400, "bad-event")
             return
-        name, gesture, priority, cooldown, tag = validated
-        now = time.perf_counter()
-        if not iface.limiter.allow(name, cooldown, now):
-            self._answer(429, "paced")
-            return
+        self._answer(*iface._enqueue(validated))
+
+    def _reject_post(self, code, word):
+        # Closing with a packet still in flight can reset the connection on
+        # Windows before the sender sees the rejection. Finish the response
+        # first, then discard at most one socket buffer without parsing it.
+        self._answer(code, word)
         try:
-            iface.outbox.put_nowait((name, gesture, priority, now))
-        except queue.Full:
-            self._answer(429, "busy")
-            return
-        self._answer(202, "accepted")
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(0.1)
+            self.connection.recv(8192)
+        except OSError:
+            pass
+
+    def send_error(self, code, message=None, explain=None):
+        # Never echo a method or malformed request line.
+        self._answer(code, "rejected")
 
     def do_GET(self):
         self._answer(404, "no-route")
@@ -123,8 +139,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _answer(self, code: int, word: str):
         try:
+            self.close_connection = True
             payload = json.dumps({"status": word}).encode("ascii")
             self.send_response(code)
+            self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -138,6 +156,27 @@ class _QuietServer(ThreadingHTTPServer):
     a script ending. On Windows that surfaces as a noisy aborted-
     connection traceback that means nothing. Real faults still log."""
     daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(8)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self, request, client_address):
         import sys
@@ -153,11 +192,16 @@ class EventInterface:
     the main loop. Constructed only when the gate opens; close() leaves
     nothing behind."""
 
-    def __init__(self, token: str, port: int, clock=None):
+    def __init__(self, token: str, port: int, clock=None, *, stage=False):
         self.token = token or ""
         self.port = int(port)
         self.outbox = queue.Queue(maxsize=MAX_QUEUE)
-        self.limiter = RateLimiter(clock=clock or time.perf_counter)
+        self._stage = stage
+        self._lock = threading.Lock()
+        self._accepting = False
+        self._clock = clock or time.perf_counter
+        self.limiter = RateLimiter(clock=self._clock)
+        self._ballots = RateLimiter(rate=4, burst=8, clock=self._clock)
         self._httpd = None
         self._thread = None
         self.reachable = None   # tri-state like the game feeds
@@ -182,16 +226,39 @@ class EventInterface:
         # the standard library's intended extension point
         self._httpd.event_interface = self  # type: ignore[attr-defined]
         self._httpd.timeout = 0.5
+        self._accepting = True
         self._thread = threading.Thread(
-            target=self._serve, daemon=True, name="DiffyEventFeed")
-        self._thread.start()
+            target=self._serve, args=(self._httpd,), daemon=True, name="DiffyEventFeed")
         self.reachable = True
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self.reachable = self._accepting = False
+            self._httpd.server_close()
+            self._httpd = self._thread = None
+            return False
         log.info("event interface listening on %s:%d", BIND_HOST, self.port)
         return True
 
-    def _serve(self):
+    def _enqueue(self, validated):
+        name, gesture, priority, cooldown, _ = validated
+        # The budget and queue must change together across handler threads.
+        with self._lock:
+            if not self._accepting:
+                return 403, "closed"
+            now = self._clock()
+            budget = self._ballots if name in VOTES else self.limiter
+            if not budget.allow(name, cooldown, now):
+                return 429, "paced"
+            try:
+                self.outbox.put_nowait((name, gesture, priority, now))
+            except queue.Full:
+                return 429, "busy"
+            return 202, "accepted"
+
+    def _serve(self, httpd):
         try:
-            self._httpd.serve_forever(poll_interval=0.25)
+            httpd.serve_forever(poll_interval=0.05)
         except Exception:
             log.exception("event interface server died")
             self.reachable = False
@@ -208,6 +275,10 @@ class EventInterface:
         return items
 
     def close(self):
+        with self._lock:
+            self._accepting = False
+            self.token = ""
+            self.drain()
         httpd, self._httpd = self._httpd, None
         if httpd is not None:
             try:

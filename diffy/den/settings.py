@@ -17,6 +17,8 @@ DEFAULT_DEN = {
     # during use. On by default: autonomous creation is the point of
     # the creature, and the Trust ledger shows the switch honestly.
     "expeditions": True,
+    "playdate_requests": True,  # private Nest only, requires remembered friends
+    "remember_friends": False,  # private playdates are ephemeral by default
 }
 
 FORM_KEYS = ("que", "piv", "glim")
@@ -27,7 +29,7 @@ def normalize_den(data):
     out = dict(DEFAULT_DEN)
     if not isinstance(data, dict):
         return out
-    for key in ("enabled", "open", "expeditions"):
+    for key in ("enabled", "open", "expeditions", "remember_friends", "playdate_requests"):
         if isinstance(data.get(key), bool):
             out[key] = data[key]
     form = data.get("form")

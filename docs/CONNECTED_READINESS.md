@@ -1,5 +1,14 @@
 # CONNECTED READINESS — the design spec, implementation-informed
 
+> **Historical design and v1 evidence.** For current P8 and P9 setup,
+> see [Streaming with Zi](COMPANION_STREAMING.md). The public window now
+> renders its own stage. The Nest no longer displays a token. Viewer
+> access expires with the session, and the stage handles anonymous
+> lights and timed votes. The original protocol and plans below describe
+> the earlier implementation. For P10 through P13, see
+> [Playdates in the Den](COMPANION_PLAYDATES.md) and
+> [Returning friends](COMPANION_FRIENDS.md).
+
 *VITATRIX I, Phase 6. Written after the v1 implementation, so every
 future design here is shaped by what the built system actually proved.
 Nothing in this document describes networking that exists. Everything
@@ -137,6 +146,13 @@ limitation to outgrow carelessly; it is the load-bearing wall.
 ## 3. Future design — informed by what the build proved
 
 ### 3.1 Playdates (creature ↔ creature)
+
+> **Implemented in P10 and P11.** The current [playdate protocol](COMPANION_PLAYDATES.md)
+> sends forms and a fixed set of turns. Positions stay local. Both owners
+> consent, private rooms pause and visits leave no journal record.
+> P12 and P13 add an optional mutual recognition exchange and an
+> owner-only [friend book](COMPANION_FRIENDS.md) outside the journal.
+> The following proposal is retained for the design history.
 
 The fantasy: two Dïffy installs on two machines, the creatures visit.
 The den is the natural venue — it already hosts multi-actor physics

@@ -16,6 +16,7 @@ venv/
 dist/
 build/
 *.spec
+!tools/windows_release.spec
 Zwoop_v1-4.zip
 
 # Generated source/site archives

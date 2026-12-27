@@ -1,17 +1,27 @@
-"""First-run choices. Closing this window grants nothing."""
+"""First-run welcome. Exploring the cast or dismissing grants nothing."""
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 
-from ..identity import APP_NAME, TAGLINE
-from . import nest_theme as T
-from .cosmotech import (button, toggle, toplevel, frame_hwnd,
-                        titlebar, appwindow)
+from ..identity import APP_NAME
+from . import cosmotech, nest_theme as T
+from .meeting_layout import MeetingLayout
+from .portraits import portrait
+
+log = logging.getLogger("diffy.ui.onboarding")
+
+_AWARENESS = (
+    ("app_activity", "Notice which app is in front"),
+    ("idle_state", "Notice how long input has been idle"),
+    ("journal", "Save these observations in a local journal"),
+    ("speech", "Allow an occasional remark"),
+)
 
 
 class Onboarding:
     def __init__(self, app):
-        self.app = app
+        self.bridge = app.bridge
         self.host = app.ui_host
         self.win = None
         self.flags = {}
@@ -21,80 +31,146 @@ class Onboarding:
         return self.win is not None
 
     def hwnd(self):
-        return frame_hwnd(self.win)
+        return cosmotech.frame_hwnd(self.win)
 
     def _ui_tick(self, now):
-        return None
+        pass
 
     def _tk_died(self):
-        self.win = None
+        self.close_window()
 
     def close_window(self):
-        if self.win is not None:
-            self.win.destroy()
-            self.win = None
+        w, self.win = self.win, None
+        self.flags.clear()
+        self._panel = self._layout = self._status = None
+        if w is not None:
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass
 
     def open_window(self):
-        if self.win is not None:
+        if self.is_open:
             return
         root = self.host.acquire_root()
-        self.flags = {
-            key: tk.BooleanVar(root, value=False)
-            for key in ("app_activity", "idle_state", "journal", "speech")
-        }
-        w, inner = toplevel(
-            root, title=APP_NAME, borderless=True, toolwindow=False,
+        self.win, body = cosmotech.toplevel(
+            root, title=APP_NAME, toolwindow=False,
             on_close=self._later, on_escape=self._later)
-        self.win = w
-        w.resizable(False, False)
-        titlebar(w, inner, title=APP_NAME,
-                 on_close=self._later, on_minimize=w.iconify)
-        tk.Label(inner, text=APP_NAME, bg=T.C_BG, fg=T.C_TEXT,
-                 font=(T.FONT_SEMI, 18)).pack(anchor="w", padx=22, pady=(14, 0))
-        tk.Label(inner, text=TAGLINE, bg=T.C_BG, fg=T.C_ACCENT_HI,
-                 font=(T.FONT_MAIN, 10)).pack(anchor="w", padx=22)
-        tk.Label(
-            inner, justify="left", wraplength=420, bg=T.C_BG, fg=T.C_MUTED,
-            font=(T.FONT_MAIN, 9),
-            text=("Dïffy keeps wandering even with every extra turned off.\n"
-                  "Conversation needs a local model you install yourself.\n"
-                  "Awareness stays off until you tick a permission. "
-                  "Nothing here reads window titles, the screen, the clipboard, or the keyboard."),
-        ).pack(anchor="w", padx=22, pady=12)
-        self._button(inner, "Creature only", lambda: self._finish("creature"))
-        self._button(inner, "Creature and local conversation", lambda: self._finish("conversation"))
-        box = tk.Frame(inner, bg=T.C_CARD, padx=12, pady=8)
-        box.pack(fill="x", padx=22, pady=(8, 4))
-        tk.Label(box, text="Optional awareness", bg=T.C_CARD, fg=T.C_TEXT,
-                 font=(T.FONT_SEMI, 10)).pack(anchor="w")
-        for key, label in (
-            ("app_activity", "Notice which application is in front"),
-            ("idle_state", "Notice when input has gone idle"),
-            ("journal", "Keep a local journal of those differences"),
-            ("speech", "Allow an occasional remark"),
-        ):
-            row, _sw = toggle(
-                box, label, False, bg=T.C_CARD, wrap=380,
-                command=lambda on, k=key: self.flags[k].set(on))
-            row.pack(anchor="w", pady=2)
-        self._button(inner, "Use the selected awareness", lambda: self._finish("awareness"))
-        self._button(inner, "Not now", self._later)
-        w.update_idletasks()
-        w.geometry("460x540+80+80")
-        w.deiconify()
-        appwindow(w)
+        try:
+            self._layout = layout = MeetingLayout(self.win, 736, 508)
+            px = layout.px
+            cosmotech.titlebar(self.win, body, title=APP_NAME,
+                               on_close=self._later, on_minimize=self.win.iconify)
+            image = portrait(body, None, px(284), px(398), bg=T.C_BG)
+            sky = tk.Label(body, image=image, bg=T.C_BG, bd=0)
+            sky.image = image
+            sky.pack(side="left", padx=px(24), pady=px(24))
+            self._panel = tk.Frame(body, bg=T.C_BG, width=px(364), height=px(398))
+            self._panel.pack(side="left", padx=(0, px(28)))
+            self._panel.pack_propagate(False)
+            self._show("welcome")
+            layout.reveal()
+        except Exception:
+            self.close_window()
+            raise
 
-    def _button(self, parent, text, command):
-        b = button(parent, text, command)
-        b.configure(font=(T.FONT_SEMI, 9), pady=6, padx=8)
-        b.pack(fill="x", padx=22, pady=3)
-        return b
+    def _show(self, page):
+        for widget in self._panel.winfo_children():
+            widget.destroy()
+        self.flags.clear()
+        layout, parent = self._layout, self._panel
+        self._status = layout.label(parent, "", 13, color=T.C_WARN, wrap=358)
+        self._status.pack(side="bottom", fill="x")
+        if page == "welcome":
+            self._welcome(parent, layout)
+        else:
+            self._options(parent, layout, page)
+        self.win.focus_set()
+
+    def _welcome(self, parent, layout):
+        px = layout.px
+        layout.label(parent, f"Hello, {APP_NAME}.", 32, bold=True).pack(
+            anchor="w", pady=(px(8), px(8)))
+        layout.label(
+            parent, "Get to know Que, Piv and Glim. You can choose "
+                    "a companion in the Den whenever you’re ready.",
+            15, color=T.C_MUTED, wrap=352,
+        ).pack(anchor="w")
+        actions = tk.Frame(parent, bg=T.C_BG)
+        actions.pack(fill="x", pady=(px(20), px(24)))
+        layout.button(actions, "Meet the three", self._meet, 168,
+                      kind="primary", icon="companions").pack(side="left")
+        layout.button(actions, "Just wander", self._later, 124).pack(
+            side="left", padx=(px(10), 0))
+        tk.Frame(parent, bg=T.C_BORDER, height=1).pack(fill="x")
+        layout.label(parent, "Optional extras", 14, bold=True,
+                     color=T.C_ACCENT_HI).pack(anchor="w", pady=(px(15), px(7)))
+        for page, title, icon in (("conversation", "Local conversation", "chat"),
+                                  ("awareness", "Awareness & journal", "journal")):
+            layout.button(parent, title + "    ›", lambda p=page: self._show(p), 216,
+                          icon=icon, height=35, kind="quiet", align="left").pack(anchor="w")
+        layout.label(
+            parent, f"Click {APP_NAME} in the system tray to open the Nest "
+                    "and change settings anytime.",
+            13, color=T.C_MUTED, wrap=340,
+        ).pack(anchor="w", pady=(px(14), 0))
+
+    def _options(self, parent, layout, page):
+        px = layout.px
+        chat = page == "conversation"
+        back = layout.button(parent, "‹  Back", lambda: self._show("welcome"),
+                             72, height=34)
+        back.pack(anchor="w", pady=(0, px(12)))
+        layout.label(parent, "Local conversation" if chat else "Awareness & journal",
+                     26, bold=True).pack(anchor="w")
+        if chat:
+            description = (
+                f"Chat with {APP_NAME} using a model on this computer. "
+                "The default setup uses Ollama. Once you’ve installed it, "
+                "choose a model in the Nest.\n\n"
+                "Enabling chat doesn’t grant awareness or permission "
+                "to save memories.")
+        else:
+            description = (
+                "These options don’t read window titles, screen text, "
+                "the clipboard or what you type.")
+        layout.label(parent, description, 14, color=T.C_MUTED, wrap=352).pack(
+            anchor="w", pady=(px(8), px(14)))
+        if not chat:
+            for key, text in _AWARENESS:
+                row, switch = cosmotech.toggle(
+                    parent, text, False, command=lambda _on: None,
+                    scale=layout.scale, bg=T.C_BG, wrap=310)
+                row.winfo_children()[-1].configure(font=(T.FONT_MAIN, -px(14)))
+                row.pack(anchor="w", pady=px(5))
+                self.flags[key] = switch
+        action = "Enable local conversation" if chat else "Apply selected options"
+        layout.button(parent, action, lambda: self._finish(page), 216,
+                      kind="primary").pack(side="bottom", anchor="e", pady=(0, px(7)))
+
+    def _meet(self):
+        try:
+            if self.bridge.open_companions():
+                self._finish("creature")
+                return
+        except Exception:
+            log.exception("could not open the companion comparison")
+        self._status.configure(text="Couldn’t open the Nest. Try the tray icon later.")
 
     def _finish(self, choice):
-        perms = {key: bool(var.get()) for key, var in self.flags.items()} if choice == "awareness" else None
-        self.app.apply_onboarding(choice, perms)
+        permissions = None
+        if choice == "awareness":
+            permissions = {key: switch.get() for key, switch in self.flags.items()}
+        try:
+            self.bridge.apply_onboarding(choice, permissions)
+        except Exception:
+            log.exception("welcome settings unavailable")
+            self._status.configure(text="Couldn’t save settings. Try again in the Nest.")
+            return
         self.close_window()
 
     def _later(self):
-        self.app.apply_onboarding("creature")
-        self.close_window()
+        self._finish("creature")
+        # A failed save must never trap someone in the welcome screen.
+        if self.is_open:
+            self.close_window()

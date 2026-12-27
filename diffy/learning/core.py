@@ -165,6 +165,13 @@ class LearningCore:
             raise ValueError("Select a gesture preference for behavior feedback")
         if action == "correct":
             content = safe_memory(content)
+        if action in ("correct", "reject"):
+            # Older dreams include a copy of the old summary. Retire the derivative
+            # before publishing the correction, even if its sources still exist.
+            for dream in list(self.records.values()):
+                if dream["category"] == "dream" and ident in dream["related"]:
+                    self.forget(dream["id"])
+            self.questions.pop(ident, None)
         now = self.clock()
         if action == "confirm":
             row["status"], row["confidence"] = "confirmed", 1.0
@@ -189,6 +196,8 @@ class LearningCore:
     def relate(self, first, second):
         if first == second or first not in self.records or second not in self.records:
             raise ValueError("Select two different existing memories")
+        if any(self.records[k]["category"] == "dream" for k in (first, second)):
+            raise ValueError("A dream keeps its two original sources.")
         for a, b in ((first, second), (second, first)):
             row = self.records[a]
             row["related"] = sorted(set(row["related"] + [b]))[:24]
@@ -308,17 +317,19 @@ class LearningCore:
     def dream(self):
         if not self.settings()["enabled"] or not self.settings()["dreams"] or self.settings()["paused"]:
             return None
+        if not self.allowed("teaching", "dream constellation"):
+            return None
         sources = [r for r in self.retrieve(limit=8) if r["scope"] in ("teaching", "interaction")][:2]
         if len(sources) < 2:
             return None
         ids = sorted(r["id"] for r in sources)
         if any(r["category"] == "dream" and sorted(r["related"]) == ids for r in self.records.values()):
             return None
-        row = self._new("dream", "A little constellation of " + " and ".join(r["summary"][:80] for r in sources)
-                        + ". An imagined association, not an observation.", "dream constellation",
+        # Resolve the words only from permitted, current sources in the journal.
+        row = self._new("dream", "I imagined a constellation from two memories.", "dream constellation",
                         "teaching", "local motif weaving", "imagination", status="imagined")
         row["related"], row["confidence"] = ids, 0.0
-        row["effect"] = "An optional dream drift; never used as factual recall."
+        row["effect"] = "An imagined pattern can inspire a design in the Den."
         self._emit("dream_motif_ready", row)
         self.consolidate()
         return row["id"]

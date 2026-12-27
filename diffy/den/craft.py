@@ -41,6 +41,7 @@ MATERIAL_KEYS = tuple(MATERIALS)
 # experience treasury — the direct memory-to-creation channel. Motifs
 # shape both surface texture and effect behavior.
 MOTIF_PRIMITIVES = ("arc", "spiral", "lattice")
+MAX_INVENTIONS = 8  # shared limit for planning, assembly and persistence
 MOTIF_TRADED = "traded"
 
 # ---------------------------------------------------------- structures
@@ -266,18 +267,30 @@ def clean_invention(row, w, h):
     clean_created = {}
     try:
         ct = float(created.get("t", 0.0))
-        if ct > 0.0:
+        if 0.0 < ct < float("inf"):
             clean_created["t"] = ct
     except (TypeError, ValueError):
         pass
-    if isinstance(created.get("species"), str):
-        clean_created["species"] = str(created["species"])[:16]
-    insp = created.get("inspiration")
-    if isinstance(insp, dict):
-        clean_created["inspiration"] = {
-            str(k)[:24]: max(0, min(100000, int(v)))
-            for k, v in list(insp.items())[:12]
-            if isinstance(k, str)}
+    from ..creature.species import SPECIES_KEYS
+    from ..experience.model import KINDS
+    from .actors.registry import APPRENTICES
+    if created.get("species") in SPECIES_KEYS:
+        clean_created["species"] = created["species"]
+    helper = created.get("assisted_by")
+    if isinstance(helper, str) and helper in APPRENTICES:
+        clean_created["assisted_by"] = helper
+    for field in ("inspiration", "influences"):
+        insp = created.get(field)
+        if not isinstance(insp, dict):
+            continue
+        counts = {}
+        for key in KINDS:
+            if key in insp:
+                try:
+                    counts[key] = max(0, min(100000, int(insp[key])))
+                except (ValueError, TypeError, OverflowError):
+                    continue
+        clean_created[field] = counts
     try:
         clean_created["bond"] = max(0.0, min(1.0,
                                     float(created.get("bond", 0.0))))

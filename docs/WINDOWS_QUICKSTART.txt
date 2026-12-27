@@ -1,0 +1,53 @@
+Dïffy 4.0.0 for Windows 10 and 11 · 64-bit
+=========================================
+
+Getting started
+---------------
+1. Exit any earlier copy from the tray. Extract the entire ZIP to a
+   folder you plan to keep. Open Diffy.exe. No installer is needed.
+2. Pick Meet the three to try Que, Piv and Glim, or Just wander to get
+   moving. Click the tray icon to open the Nest. Double-click it for
+   Trail Studio. Chat opens from the Nest footer.
+3. In Companions, try each dot before choosing. The final confirmation
+   adopts a companion. Previews leave your existing identity intact.
+
+Life in the Den
+---------------
+Open The Den in the Nest. After your companion builds an invention,
+invite Zi from Companions > Lessons with Zi.
+
+In The Den > Playdates, choose a visitor on this PC to try an offline
+playdate. Try a wave, then Pass the star. Enable Remember friends before
+a visit if you want to keep a friendship. Both owners must agree for a
+network friendship. Keep invitation codes private.
+
+To meet again, use Our friends > See story > Pick a time. For a network
+friend, share the UTC time privately so the other owner can save it too.
+Check Home in the Nest for reminders. Plans never connect automatically.
+
+Private by default
+------------------
+Review permissions in Trust & privacy. Chat models and word recognition
+models are separate optional downloads. Dïffy runs without them.
+
+For a stream, use Trust & privacy > Streaming > Open public stage. In OBS
+use Window Capture for "Diffy Capture" with exact title matching. Disable
+cursor capture and desktop audio. Remove display capture sources. Make a
+private test recording before sharing. Capture only the public stage.
+
+Diffy-Chat.exe is an optional command helper for a local stream bot.
+With Viewer commands enabled, assign a fixed action such as
+Diffy-Chat.exe !wave to a bot command. Use Diffy-Chat.exe --help to see
+all supported actions. Never substitute raw chat lines or viewer names
+into a command. Viewer access ends when you close the stage.
+
+Upgrading or removing Dïffy
+---------------------------
+Your data stays under %APPDATA%\Diffy. Keep that folder private. To make
+a backup, exit Dïffy first and copy the entire folder to private storage.
+Friend records are protected by your Windows account.
+
+If you moved the app and use launch at login, switch that setting off
+and back on from the copy you intend to keep. To remove the portable app,
+turn off launch at login, exit from the tray and remove the extracted
+files. Your profile remains available if you return.

@@ -9,7 +9,9 @@ which monitor the Den calls home.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 
 from ..difference.store import _load, atomic_json
 from ..migrations import load_migrated
@@ -120,6 +122,18 @@ def normalize_world(data):
     out["apprentice"] = None
     toy = (data or {}).get("toy")
     if isinstance(toy, dict):
+        # Optional schema-3 fields. Older rooms have no pending greeting.
+        try:
+            last = float(toy.get("last_expedition", 0))
+            if math.isfinite(last) and last > 0:
+                out["toy"]["last_expedition"] = last
+        except (ValueError, TypeError, OverflowError):
+            pass
+        pending = toy.get("unseen")
+        if isinstance(pending, list):
+            out["toy"]["unseen"] = list(dict.fromkeys(
+                key for key in pending[:24] if isinstance(key, str)
+                and re.fullmatch(r"(?:inv|keep)_[0-9]{1,12}", key)))
         pieces = toy.get("pieces")
         if isinstance(pieces, list):
             out["toy"]["pieces"] = [
@@ -128,10 +142,11 @@ def normalize_world(data):
             out["toy"]["next_group"] = max(1, int(toy.get("next_group", 1)))
         except (TypeError, ValueError):
             pass
+        from .craft import MAX_INVENTIONS
         invs = toy.get("inventions")
         if isinstance(invs, list):
             out["toy"]["inventions"] = [
-                i for i in invs[:8] if isinstance(i, dict)]
+                i for i in invs[:MAX_INVENTIONS] if isinstance(i, dict)]
         keeps = toy.get("keepsakes")
         if isinstance(keeps, list):
             out["toy"]["keepsakes"] = [
@@ -160,16 +175,22 @@ def normalize_world(data):
             ay = min(1.0, max(0.0, float(ap.get("y", 0.7))))
         except (TypeError, ValueError):
             ax, ay = 0.5, 0.7
-        dev = ap.get("development")
-        dev = dev if isinstance(dev, dict) else {}
+        from .lessons import clean_development
+        dev = clean_development(ap.get("development"))
         try:
             arrived = float(ap.get("arrived", 0.0))
+            if not math.isfinite(arrived) or arrived < 0:
+                arrived = 0.0
         except (TypeError, ValueError):
             arrived = 0.0
         out["apprentice"] = {"key": ap["key"][:24],
                              "x": round(ax, 4), "y": round(ay, 4),
                              "arrived": arrived,
                              "development": dev}
+    if not out["apprentice"] and out["toy"]["inventions"]:
+        delay = data.get("arrival_remaining")
+        if type(delay) in (int, float) and 0 < delay <= 420:
+            out["arrival_remaining"] = float(delay)
     return out
 
 

@@ -21,7 +21,11 @@ that makes it honest when it arrives.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from copy import copy, deepcopy
+import logging
 import math
+import unicodedata
 import time
 import uuid
 
@@ -37,7 +41,9 @@ DEFAULT_NAME = "Dïffy"
 def _clean_name(value, fallback=DEFAULT_NAME):
     if not isinstance(value, str):
         return fallback
-    name = " ".join(value.split()).strip()
+    name = " ".join(value.split())
+    if any(unicodedata.category(ch) in {"Cc", "Cf", "Cs"} for ch in name):
+        return fallback
     if not name:
         return fallback
     return name[:MAX_NAME]
@@ -83,7 +89,7 @@ class CreatureIdentity:
         self.species = species
         if name is not None:
             self.name = _clean_name(name)
-        self.born = self.clock()
+        # Choosing a species does not start a second life.
         self.dirty = True
         return True
 
@@ -95,12 +101,44 @@ class CreatureIdentity:
             return True
         return False
 
+    def supports(self, branch: str, *, legacy: bool = False) -> bool:
+        """Only registry branches of this species can start a ceremony."""
+        if not self.adopted or not isinstance(branch, str) or len(branch) > 32:
+            return False
+        from ..evolution.forms import branch_spec
+        spec = branch_spec(branch)
+        if spec:
+            return spec["species"] == self.species
+        # Early records used species_concept keys. Keep previously earned
+        # ones readable, without accepting them as pending transformations.
+        return legacy and branch.startswith(self.species + "_") and branch.split("_", 1)[1].isalnum()
+
+    def set_pending(self, branch: str | None) -> bool:
+        if branch is None:
+            self.evolution.pop("pending", None)
+        elif self.supports(branch) and branch not in self.evolution["attained"]:
+            self.evolution["pending"] = branch
+        else:
+            return False
+        self.dirty = True
+        return True
+
+    def complete_evolution(self, branch: str) -> bool:
+        from ..evolution.forms import branch_spec
+        if (not self.supports(branch) or self.evolution.get("pending") != branch
+                or branch in self.evolution["attained"]):
+            return False
+        self.attain(branch)
+        self.express(branch)
+        self.evolution["stage"] = branch_spec(branch)["stage"]
+        return self.set_pending(None)
+
     def attain(self, branch):
         """Record an attained evolutionary form (Phase 4 machinery, here
         so the record shape never needs migration for it). Attainment is
         permanent history; which attained form is currently EXPRESSED is
         a separate, non-destructive choice (amendment 2)."""
-        if not isinstance(branch, str) or not branch or len(branch) > 32:
+        if not self.supports(branch, legacy=True):
             return False
         attained = self.evolution.setdefault("attained", [])
         if branch not in attained:
@@ -112,7 +150,8 @@ class CreatureIdentity:
         """Set the currently expressed form — must be null (the base
         species) or an attained one. Presentation follows development,
         never the reverse."""
-        if branch is not None and branch not in self.evolution.get("attained", []):
+        if branch is not None and (not self.supports(branch, legacy=True)
+                                   or branch not in self.evolution.get("attained", [])):
             return False
         if self.evolution.get("branch") != branch:
             self.evolution["branch"] = branch
@@ -129,28 +168,35 @@ class CreatureIdentity:
                               "attained": list(self.evolution.get("attained", [])),
                               "pending": self.evolution.get("pending")}}
 
-    def flush(self):
-        if not self.path or not self.dirty:
-            return
-        try:
-            atomic_json(self.path, self.to_dict())
-            self._persisted = True
-            self.dirty = False
-        except Exception:
-            pass
+    def commit(self, change: Callable[[CreatureIdentity], bool]) -> bool:
+        """Publish a decision only after the candidate record is durable.
 
-    def save(self):
-        """Unconditional write — used at adoption and shutdown, moments
-        where losing the record is not acceptable even if the dirty
-        flag was somehow consumed."""
+        Keep the live instance in place. The Den and other readers may
+        already hold it, and shutdown must never commit a failed attempt.
+        """
+        candidate = copy(self)
+        candidate.evolution = deepcopy(self.evolution)
+        if not change(candidate) or not candidate.save():
+            return False
+        self.name, self.species = candidate.name, candidate.species
+        self.born, self.evolution = candidate.born, candidate.evolution
+        self._persisted, self.dirty = candidate._persisted, candidate.dirty
+        return True
+
+    def flush(self) -> bool:
+        return not self.dirty or self.save()
+
+    def save(self) -> bool:
         if not self.path:
-            return
+            return False
         try:
             atomic_json(self.path, self.to_dict())
-            self._persisted = True
-            self.dirty = False
         except Exception:
-            pass
+            logging.getLogger(__name__).warning("Could not save companion identity")
+            return False
+        self._persisted = True
+        self.dirty = False
+        return True
 
     def describe(self):
         return {"id": self.cid, "name": self.name,
@@ -188,8 +234,7 @@ class CreatureIdentity:
             attained = evo.get("attained")
             if isinstance(attained, list):
                 self.evolution["attained"] = [
-                    str(b)[:32] for b in attained[:16]
-                    if isinstance(b, str) and b]
+                    b for b in attained[:16] if self.supports(b, legacy=True)]
             branch = evo.get("branch")
             if branch in self.evolution["attained"]:
                 self.evolution["branch"] = branch
@@ -198,12 +243,7 @@ class CreatureIdentity:
             except (TypeError, ValueError):
                 pass
             pending = evo.get("pending")
-            if isinstance(pending, str) and 3 <= len(pending) <= 40 and                     pending not in self.evolution["attained"]:
-                try:
-                    from ..evolution.forms import branch_spec
-                    if branch_spec(pending) is not None:
-                        self.evolution["pending"] = pending
-                except Exception:
-                    pass
+            if self.supports(pending) and pending not in self.evolution["attained"]:
+                self.evolution["pending"] = pending
         self._persisted = True
         self.dirty = False

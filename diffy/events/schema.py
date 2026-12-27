@@ -1,14 +1,8 @@
 """Audience event schema — finite validation, fail-closed.
 
-Everything an audience member can ask the creature to do is in
-EVENT_EFFECTS. There is no free text, no targeting, no intensity
-curve, no memory write, no config path — an event is a name, and the
-name maps to exactly one existing body gesture through the same
-AnimationIntent validation the conversational behavior bridge uses.
-The creature's own arbitration — cooldowns, priorities, whether it is
-asleep or mid-carry — decides what actually happens, exactly as it
-does for a model's gesture request. Audience input is a stimulus,
-never a command.
+EVENT_EFFECTS defines the original body gestures for local integrations.
+STAGE_EFFECTS adds the public stage's reactions. A stage request carries
+a finite name and can never select a private memory, setting or target.
 
 Design rules enforced here:
 
@@ -21,10 +15,9 @@ Design rules enforced here:
     the contract reserves for future fairness/aggregation — v1 validates
     it and then discards it; nothing consumes it, nothing persists it
 
-Vote aggregation is deliberately absent: a streaming bot tallies chat
-votes client-side and posts the winning event. The interface stays
-dumb, finite, and honest — there is no vote state inside the app to
-manipulate.
+The public stage also accepts an ember and three anonymous dance
+choices. Neither the private companion nor the generic event bridge
+receives those extensions.
 """
 
 from __future__ import annotations
@@ -43,11 +36,22 @@ EVENT_EFFECTS = {
     "startle": (AnimationIntent.STARTLED_REACT, 1, 8.0),
 }
 
+VOTES = {"hop": "hop", "orbit": "loop", "bow": "bow"}
+# The wire vocabulary remains finite even on stage. No user strings
+# survive validation. A stage request never goes to the private sim.
+STAGE_EFFECTS = {
+    **EVENT_EFFECTS,
+    "ember": (AnimationIntent.LOOK_AT_USER, 1, 2.),
+    "hop": (AnimationIntent.HAPPY_HOP, 1, .2),
+    "orbit": (AnimationIntent.WIGGLE, 1, .2),
+    "bow": (AnimationIntent.TILT, 1, .2),
+}
+
 MAX_BODY_BYTES = 1024
 MAX_TAG_LEN = 32
 
 
-def validate_event(obj):
+def validate_event(obj, *, stage=False):
     """One coercion, fail-closed: returns (event, gesture, priority,
     cooldown, tag) for a well-formed request, None for anything else.
     Never raises — malformed input is a routine rejection, not an
@@ -58,12 +62,13 @@ def validate_event(obj):
         if set(obj.keys()) - {"event", "tag"}:
             return None
         name = obj.get("event")
-        if not isinstance(name, str) or name not in EVENT_EFFECTS:
+        effects = STAGE_EFFECTS if stage else EVENT_EFFECTS
+        if not isinstance(name, str) or name not in effects:
             return None
         tag = obj.get("tag", "")
         if not isinstance(tag, str) or len(tag) > MAX_TAG_LEN:
             return None
-        gesture, priority, cooldown = EVENT_EFFECTS[name]
+        gesture, priority, cooldown = effects[name]
         return (name, gesture, priority, cooldown, tag)
     except Exception:
         return None

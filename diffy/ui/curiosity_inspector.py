@@ -276,6 +276,8 @@ class CuriosityInspector:
                 f"Looking at {target.get('category', '?')} — "
                 f"score {score:.2f}, confidence "
                 f"{_confidence_label(conf)}", weight="semi")
+            if target.get("preference", 1.) != 1.:
+                self._muted(f"Companion preference   {target['signal']} × {target['preference']:.2f}")
             if str(target.get("category")) == "prediction":
                 self._muted("It's a guess — it may be wrong.")
             comps = target.get("components") or {}

@@ -110,8 +110,18 @@ def effective_weights(weights: dict, balance: float) -> dict:
     return {k: v / total for k, v in out.items()}
 
 
+def signal_kind(c: Candidate) -> str:
+    """Translate only the permitted signal class, never the sensed content."""
+    if c.source == "ocr":
+        return "numbers"
+    if c.source in ("window", "focus"):
+        return "window"
+    return {"cursor": "cursor", "prediction": "pattern", "pattern": "pattern",
+            "motion": "motion", "novelty": "novel"}.get(c.category, "")
+
+
 def score(c: Candidate, w_eff: dict, *, affinity_mult: float,
-          habituation: float, repetition: float, intensity: float) -> float:
+          habituation: float, repetition: float, intensity: float, taste=None) -> float:
     base = sum(w_eff.get(k, 0.0) * clamp01(getattr(c, k)) for k in COMPONENTS)
     # Normalize by the strongest weight: a perfect signal of the top-
     # weighted type scores ~1.0 before confidence/intensity, so a
@@ -122,6 +132,8 @@ def score(c: Candidate, w_eff: dict, *, affinity_mult: float,
     w_peak = max(w_eff.values(), default=0.0)
     if w_peak > 0.0:
         base /= w_peak
+    if taste and c.eligible:
+        base *= taste.get(signal_kind(c), 1.0)
     return clamp01(base * affinity_mult * habituation
                    * (1.0 - clamp01(repetition))
                    * clamp01(c.confidence) ** 0.5

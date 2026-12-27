@@ -46,6 +46,8 @@ class DenRuntime:
         self.enabled = False
         self.state = "closed"             # closed|meet|recall|home
         self.world = store.load()
+        self.last_expedition = self.world["toy"].get("last_expedition", 0.)
+        self.unseen = list(self.world["toy"].get("unseen") or [])
         self.toy = None
         self.renderer = None
         self.director = None
@@ -89,11 +91,16 @@ class DenRuntime:
         # persists in den.json and the body is rebuilt each opening.
         self.apprentice = None
         self.mentorship = None
+        self.lesson = self.lesson_request = None
+        self.lesson_result = None
+        self.teacher_provider = None
+        self._lesson_wait = 0.
         self._actor_acc = 0.0             # fixed-step accumulator, H=1/60
         self._arrive_at = -1.0            # den-time of a pending arrival
         self._session_t = 0.0
         self._assist_started = False
         self._apprentice_form = {"theme": "lagoon"}   # render cache key
+        self.playroom = None  # transient visit, never part of world or toy
 
     # --------------------------------------------------------- geometry
     def _compute_rect(self, monitor_rects):
@@ -109,6 +116,18 @@ class DenRuntime:
         x = min(max(cx - w / 2, mon.left + 6), mon.right - w - 6)
         y = min(max(cy - h / 2, mon.top + 6), mon.bottom - h - 6)
         return Rect(x, y, x + w, y + h)
+
+    def begin_playdate(self, players, *, local=False):
+        """Borrow the Den surface, without opening or populating the private world."""
+        from .playroom import Playroom
+        self.playroom = Playroom(self.frame_size(), players, local=local)
+
+    def playdate_frame(self, frame, dt, monitors):
+        # Only the host window knows the desktop placement.
+        self.playroom.advance(dt)
+        self.playroom.render_into(frame, dt)
+        rect = self._compute_rect(monitors)
+        return int(rect.left), int(rect.top)
 
     def frame_size(self):
         return tuple(self.world["size"])
@@ -127,6 +146,13 @@ class DenRuntime:
         return self._owns_region
 
     # -------------------------------------------------------- lifecycle
+    def stored_toy(self):
+        """Inspect saved objects without opening, restocking or starting a scene."""
+        data = self.world.get("toy") or {}
+        if self.toy is None and (data.get("inventions") or data.get("keepsakes")):
+            self.toy = ToyWorld.from_dict(*self.world["size"], data)
+        return self.toy
+
     def open(self, sim, union_region, monitor_rects):
         """The user deliberately opens the Den. Idempotent."""
         if not self.enabled or self.state != "closed":
@@ -135,13 +161,13 @@ class DenRuntime:
         w, h = self.world["size"]
         if self.toy is None:
             self.toy = ToyWorld.from_dict(w, h, self.world.get("toy"))
-            if not self.toy.pieces and not self.toy.inventions:
-                # a truly empty bench is a fresh den — but a bench
-                # holding only inventions is a lived-in room, not a
-                # blank one (objects v2: the weather machine migrates
-                # out of the pieces list entirely)
-                self.toy = ToyWorld(w, h)
+        if not self.toy.pieces and not self.toy.inventions:
+            # Keep existing keepsakes and tools when replenishing an empty bench.
+            self.toy.pieces = ToyWorld(w, h).pieces
         self._restock_bench()
+        if self.builder is None:
+            self._build_done_this_session = False
+            self._build_at = -1.0
         self._weather_at_open = self.toy.weather_piece() is not None
         if self.renderer is None:
             self.renderer = DenRenderer(w, h)
@@ -149,11 +175,9 @@ class DenRuntime:
         self._union = union_region
         form = self._form()
         species = self._species()
-        # the meeting belongs to creatures with no identity at all:
-        # no species adopted AND no form chosen. A creature who IS
-        # someone — either way — simply comes home.
-        if not self.world.get("meet_done") or \
-                (form is None and species is None):
+        # An adopted resident always comes home, even if the Den file
+        # has been reset or predates the meeting latch.
+        if species is None and (form is None or not self.world.get("meet_done")):
             self.director = SceneDirector(self.rect, self.toy)
             self.chooser_requested = False
             self.state = "meet"
@@ -168,15 +192,28 @@ class DenRuntime:
         if self.state == "closed":
             return
         self._release(sim)
+        self._end_visit(sim)
+        if self.ceremony is not None:
+            self.ceremony = None
         self.director = None
         self.chooser_requested = False
         self.state = "closed"
         self._persist()
         self.events.append("closed")
 
+    def _end_visit(self, sim):
+        if self.lesson:
+            self.lesson.cancel(sim)
+        self.lesson = self.lesson_request = self.lesson_result = None
+        if self.toy:
+            for item in (*self.toy.pieces, *self.toy.tools):
+                item.carried = None
+        self._actor_acc = 0.
+
     def shutdown(self, sim):
         if self.state != "closed":
             self._release(sim)
+            self._end_visit(sim)
             self.state = "closed"
         self._persist()
 
@@ -188,6 +225,8 @@ class DenRuntime:
             self.close(sim)
         self.store.forget()
         self.world = self.store.load()
+        self.unseen.clear()
+        self.last_expedition = 0.
         self.toy = None
         self.renderer = None
         self.director = None
@@ -234,7 +273,7 @@ class DenRuntime:
         # says someone here builds things, and a little miner follows
         # that the way downstream follows water.
         if self.toy is not None and self.toy.inventions:
-            delay = float(self._rng.uniform(150.0, 420.0))
+            delay = self.world.get("arrival_remaining") or float(self._rng.uniform(150.0, 420.0))
             self._arrive_at = delay      # den-time seconds into session
             self._session_t = 0.0
 
@@ -255,11 +294,13 @@ class DenRuntime:
             ap.alpha = 1.0                  # he was already home
         self.apprentice = ap
         self.mentorship = Mentorship(self._rng)
+        self._lesson_wait = 12.
+        self.world.pop("arrival_remaining", None)
         # his pickaxe is part of him — if the world doesn't hold it yet,
         # it arrives with him, dropped nearby in the happy disorder of
         # a little creature moving in
         if self.toy is not None and \
-                not any(t.owner == key for t in self.toy.tools):
+                not any(t.owner == key and t.kind == "pickaxe" for t in self.toy.tools):
             from .objects import Tool
             self.toy.tools.append(Tool(
                 "tool_%s" % key, "pickaxe",
@@ -303,6 +344,82 @@ class DenRuntime:
         self.events.append("vein_opened")
         self._dirty = True
 
+    def invite_apprentice(self):
+        if (self.apprentice or not self.toy or not self.toy.inventions
+                or not self._species() or self.state not in ("recall", "home")):
+            return False
+        self._arrive_at = self._session_t + 1.5
+        self._dirty = True
+        self.flush()
+        return True
+
+    def request_lesson(self, key, solo=False):
+        from .lessons import GESTURES
+        ap = self.apprentice
+        if (not ap or self.state not in ("home", "recall") or key not in GESTURES
+                or self.lesson or self.lesson_request or self.ceremony
+                or (solo and key not in ap.development["lessons"])):
+            return False
+        self.lesson_result = None
+        self.lesson_request = (key, solo)
+        return True
+
+    def _teach(self, dt, sim):
+        """A quiet invitation or spontaneous lesson yields to care and making."""
+        from .lessons import Lesson, STYLES, GESTURES
+        ap = self.apprentice
+        if self.lesson is not None:
+            lesson = self.lesson
+            if not self.teacher_provider(lesson.requested):
+                lesson.cancel(sim)
+                self.lesson = None
+                self._lesson_wait = 25.
+                return
+            lesson.step(dt, sim, ap)
+            if lesson.done or lesson.failed:
+                if lesson.failed:
+                    lesson.cancel(sim)
+                self.lesson = None
+                self._lesson_wait = 90.
+                self.lesson_result = (lesson.key, "miss" if lesson.failed else
+                                      "practice" if lesson.solo else "learned")
+                if lesson.done:
+                    lesson.remember(ap)
+                    self._dirty = True
+                    self.flush()
+                    if not lesson.solo:
+                        self.events.append("taught_zi:" + lesson.key + ":" + lesson.style)
+            return
+        if (self.builder or self.pressing or self.ceremony or self.director
+                or ap.mind._carrying or ap.mind._assignment or self._play_until > 0):
+            return
+        self._lesson_wait -= dt
+        if not self.lesson_request and (self._lesson_wait > 0 or self._build_at > 0):
+            return
+        self._lesson_wait = 8.
+        requested = bool(self.lesson_request)
+        teacher = self.teacher_provider(requested)
+        if not teacher:
+            return
+        style, experience = teacher
+        known = ap.development["lessons"]
+        if self.lesson_request:
+            key, solo = self.lesson_request
+            self.lesson_request = None
+        else:
+            preferred = STYLES[style][0]
+            # Once Zi knows a gesture, he sometimes shows it from memory.
+            choices = (preferred,) + tuple(k for k in GESTURES if k != preferred)
+            key = next((k for k in choices if k not in known), preferred)
+            solo = bool(known and (key in known or sum(r["practice"] for r in known.values()) < len(known)))
+            if solo:
+                key = min(known, key=lambda k: known[k]["practice"])
+        if solo:
+            style = known[key]["style"]
+        self.lesson_result = None
+        self.lesson = Lesson(key, style, self.rect, solo=solo, experience=experience)
+        self.lesson.requested = requested
+
     def _tick_apprentice(self, now, dt, sim):
         """One frame of the little one's life: fixed-step the body and
         mind, execute his decided intents against the world, pin what he
@@ -312,8 +429,12 @@ class DenRuntime:
         if self.apprentice is None:
             # a pending arrival ripens on den-time, not wall-clock —
             # the room's own time is the honest one
-            if self._arrive_at > 0.0:
+            if (self._arrive_at < 0 and self.toy and self.toy.inventions and self._species()
+                    and not self.world.get("apprentice")):
+                self._arrive_at = float(self._rng.uniform(150., 420.))
+            if self._arrive_at > 0.0 and not self.ceremony:
                 self._session_t += dt
+                self._dirty = True
                 if self._session_t >= self._arrive_at:
                     self._arrive_at = -1.0
                     try:
@@ -324,6 +445,15 @@ class DenRuntime:
                     except Exception:
                         log.exception("apprentice arrival failed")
             return
+        if self.state == "home" and sim is not None and self.teacher_provider:
+            try:
+                self._teach(dt, sim)
+            except Exception:
+                if self.lesson:
+                    self.lesson.cancel(sim)
+                self.lesson = self.lesson_request = None
+                self._lesson_wait = 90.
+                log.exception("lesson interrupted")
         # half the companion's cadence: a small creature's motions are
         # slow enough that 60 Hz resolves them fully, and the fixed
         # step cost of a soft body is dominated by per-step overhead,
@@ -357,7 +487,15 @@ class DenRuntime:
                             float(sim.body.center[1])),
                     "speed": float(sim.body.speed)}
         teach = None
-        if self.mentorship is not None:
+        guidance = None
+        if self.ceremony and comp and not ap.mind._carrying:
+            # Watch the becoming from beside the light, never inside it.
+            guidance = ((ox + .82*w, oy + .68*h), comp["pos"])
+        elif self.lesson is not None and comp:
+            guidance = self.lesson.guidance(comp["pos"])
+            if guidance[1] is not None:
+                teach = {"kind": "gesture", "focus": comp["pos"]}
+        elif self.mentorship is not None and comp and not self.ceremony:
             try:
                 teach = self.mentorship.teachable_now(
                     sim, self.builder, self.pressing)
@@ -370,17 +508,27 @@ class DenRuntime:
         from ..sim.region import Region as _R
         view = {"rect": (ox, oy, w, h), "region": _R([self.rect]),
                 "pieces": pieces, "companion": comp, "teachable": teach,
-                "outcrop": out}
+                "outcrop": out, "lesson": guidance}
+        tool = self._pickaxe(ap)
+        if tool:
+            view["pickaxe"] = {"x": ox + tool.x, "y": oy + tool.y,
+                               "tid": tool.tid, "held": tool.carried == ap.key}
         try:
             intents = ap.step(H, view)
         except Exception:
             log.exception("apprentice step failed — he sits out a breath")
             return
+        if tool and tool.carried == ap.key and ap.mind.state != "harvest":
+            tool.carried = None
+            tool.rot = .7
+            self._dirty = True
         self._execute_intents(ap, intents, now)
         self._pin_carried(ap)
         if self.mentorship is not None:
             try:
                 self.mentorship.step(H, now, ap, view, self.toy)
+                if teach and ap.mind.state == "observe":
+                    self._dirty = True
                 if self.builder is not None and \
                         self.builder.phase == "gather":
                     if not self._assist_started:
@@ -403,8 +551,9 @@ class DenRuntime:
             # the imitate urge: when the room is quiet and he has
             # watched enough, the director sends him to try it himself
             try:
-                urge = self.mentorship.maybe_imitate(
-                    now, ap, self.toy, (ox, oy, w, h))
+                urge = None
+                if not (self.lesson or self.lesson_request or self.ceremony):
+                    urge = self.mentorship.maybe_imitate(now, ap, self.toy, (ox, oy, w, h))
                 if urge is not None:
                     ap.mind.assign(urge)
             except Exception:
@@ -450,6 +599,13 @@ class DenRuntime:
                         p.vy = 0.0
                         ap.mind.note_delivered()
                         self.events.append("apprentice_carried_one")
+                elif kind == "take_tool":
+                    tool = self._pickaxe(ap)
+                    if (tool and not tool.carried and tool.tid == ev.get("tid")
+                            and not ap.mind._carrying and math.dist(ap.body.center,
+                            (self.rect.left + tool.x, self.rect.top + tool.y)) <= 40.):
+                        tool.carried = ap.key
+                        self.events.append("apprentice_took_pickaxe")
                 elif kind == "strike":
                     self._strike_outcrop(ap, ev)
                 elif kind == "visit":
@@ -462,10 +618,19 @@ class DenRuntime:
             except Exception:
                 log.exception("apprentice intent %s failed", kind)
 
+    def _pickaxe(self, ap):
+        if self.toy:
+            return next((t for t in self.toy.tools if t.owner == ap.key and t.kind == "pickaxe"), None)
+
     def _strike_outcrop(self, ap, ev):
         if not self.toy.outcrops:
             return
         o = self.toy.outcrops[0]
+        tool = self._pickaxe(ap)
+        target = (self.rect.left + o.x, self.rect.top + o.y)
+        if not tool or tool.carried != ap.key or math.dist(ap.body.center, target) > 50.:
+            return
+        self._dirty = True
         still_stands = o.strike()
         self.events.append("apprentice_chips")
         if not still_stands:
@@ -481,6 +646,8 @@ class DenRuntime:
                 o.x + 14.0, o.y - 10.0,
                 rot=float(self._rng.uniform(0.0, 6.28))))
             self.toy.outcrops.remove(o)
+            tool.carried = None
+            tool.rot = .7
             self.events.append("outcrop_yielded")
             ap.development["harvests"] = \
                 int(ap.development.get("harvests", 0)) + 1
@@ -503,10 +670,11 @@ class DenRuntime:
                     try:
                         inv.tap(now)
                     except Exception:
-                        pass
-                    break
-        if self.mentorship is not None:
-            self.mentorship.note_imitation(ap)
+                        return
+                    if self.mentorship is not None:
+                        self.mentorship.note_imitation(ap)
+                        self._dirty = True
+                    return
 
     def _pin_carried(self, ap):
         """A carried piece is where its carrier is — the glide idiom's
@@ -521,13 +689,17 @@ class DenRuntime:
                 p.y = ay - oy
                 p.vx = 0.0
                 p.vy = 0.0
-        # his pickaxe rides too when he carries it
-        for t in self.toy.tools:
-            if t.carried == ap.key:
-                t.x = ax - ox + 8.0
-                t.y = ay - oy + 4.0
-                t.vx = 0.0
-                t.vy = 0.0
+        tool = self._pickaxe(ap)
+        if tool and tool.carried == ap.key and self.toy.outcrops:
+            o = self.toy.outcrops[0]
+            cx, cy = ap.body.center
+            angle = math.atan2(oy + o.y - cy, ox + o.x - cx)
+            side = 1 if ox + o.x > cx else -1
+            windup = min(1., max(0., ap.mind._strike_t/.4))
+            angle -= side * windup * 1.3
+            tool.x = cx - ox + 24.*math.cos(angle)
+            tool.y = cy - oy + 24.*math.sin(angle)
+            tool.rot = angle + math.pi/2
 
     # ------------------------------------------------------------ forms
     def _form(self):
@@ -607,13 +779,14 @@ class DenRuntime:
     def _restock_bench(self):
         """A lived-in room slowly re-arms the bench: the creature
         brings fragments home. Bounded honesty — never past five loose
-        pieces, never when the bench was never built on (the fresh-den
-        opening arrangement is the scene's own), never duplicates."""
-        if self.toy is None or not self.toy.inventions:
-            return                      # nothing made yet — no gathering
+        pieces, never during the first meeting, never duplicates."""
+        if self.toy is None or (not self.toy.inventions and not self._species()):
+            return  # The first meeting supplies its own spark.
+        # An adopted resident can come home to a reset or interrupted
+        # room with only two shards. Replenish that bench on opening too.
         have = len(self.toy.pieces)
         want = 3
-        if have >= want or have >= 5:
+        if have >= want:
             return
         try:
             kinds = list(self._restock_provider(want - have))
@@ -624,11 +797,14 @@ class DenRuntime:
         rng = _r.Random(int(self.world.get("toy", {}).get("next_group", 1))
                         + len(self.toy.inventions))
         n = 0
-        for kind in kinds[:max(0, 5 - have)]:
-            pid = "drift_%d" % (self.toy._next_group * 10 + n)
-            n += 1
-            if self.toy.piece(pid) is not None:
-                continue
+        for kind in kinds[:want - have]:
+            # A surviving loose piece can already own the first ID in this
+            # group. Find a free one so a partial bench really reaches three.
+            while True:
+                pid = "drift_%d" % (self.toy._next_group * 10 + n)
+                n += 1
+                if self.toy.piece(pid) is None:
+                    break
             x = self.toy.w * (0.25 + 0.5 * rng.random())
             y = self.toy.h * (0.55 + 0.3 * rng.random())
             self.toy.add_piece(Piece(pid, str(kind), x, y,
@@ -642,7 +818,7 @@ class DenRuntime:
         """Replay the meeting. Allowed whenever the Den is open — the
         actors share the room with the resident; choosing a form just
         re-applies presentation."""
-        if self.state not in ("meet", "home", "recall"):
+        if self.lesson or self.lesson_request or self.ceremony or self.state not in ("meet", "home", "recall"):
             return False
         self.director = SceneDirector(self.rect, self.toy)
         self.chooser_requested = False
@@ -669,8 +845,61 @@ class DenRuntime:
         if self.director is not None:
             self.director.skip()
         self.chooser_requested = False
+        # Let the resident come home without adopting or consuming the
+        # invitation. An explicit replay can always start a new meeting.
+        if self.state == "meet":
+            self._begin_recall()
 
     # -------------------------------------------------------- expedition
+    def forget_inspiration(self):
+        """Keep objects, but sever their ties to an erased experience book.
+
+        Entry numbers start over at one. Zero marks a detached painting and
+        cannot claim a newly recorded duet or block it from being pressed.
+        """
+        toy = self.stored_toy()
+        if toy:
+            for inv in toy.inventions:
+                inv.created.pop("inspiration", None)
+                inv.created.pop("influences", None)
+                inv.motif["key"] = None
+            for keepsake in toy.keepsakes:
+                keepsake.origin = {"entry_id": 0}
+        if self.builder is not None:
+            plan = self.builder.plan
+            created = plan.get("created") or {}
+            created.pop("inspiration", None)
+            created.pop("influences", None)
+            if plan.get("motif"):
+                plan["motif"]["key"] = None
+        self._pressing_candidate = None
+        self.unseen.clear()
+        self.world["keepsake_released"] = []
+        self._dirty = True
+        self.flush()
+
+    def remember_expedition(self, wall):
+        # Pace even a visit interrupted before the first snap.
+        self.last_expedition = wall
+        self._dirty = True
+        self.flush()
+
+    def _made_away(self, key):
+        """Latch only genuinely new objects created without an audience."""
+        if not self._presence_provider:
+            return
+        try:
+            if not self._presence_provider() and key not in self.unseen:
+                self.unseen.append(key)
+        except Exception:
+            pass
+
+    def seen(self, keys):
+        if self.unseen and any(k in keys for k in self.unseen):
+            self.unseen = [k for k in self.unseen if k not in keys]
+            self._dirty = True
+            self.flush()
+
     def expedition(self, sim, union_region, monitor_rects):
         """The creature's own trip home, self-initiated. Identical
         machinery to an owner-opened recall — the room opens if it
@@ -878,7 +1107,7 @@ class DenRuntime:
         the beat actually begins; anything else is an honest no."""
         if sim is None or self.state != "home":
             return False
-        if self.ceremony is not None or self.builder is not None or                 self.pressing is not None:
+        if self.ceremony or self.builder or self.pressing or self.lesson:
             return False
         if self.rect is None:
             return False
@@ -908,7 +1137,7 @@ class DenRuntime:
         return 1.0
 
     def tick(self, now, dt, sim):
-        if self.state == "closed" or self.rect is None:
+        if self.playroom or self.state == "closed" or self.rect is None:
             return
         self._last_now = now
         # the transformation — first, always: nothing in the room
@@ -982,6 +1211,8 @@ class DenRuntime:
                 # tick must reopen with the finished toy, and the atomic
                 # write can never hold a half-built mixture
                 self._snap_persisted = True
+                if self.toy.inventions and self.toy.inventions[-1].created.get("t"):
+                    self._made_away(self.toy.inventions[-1].iid)
                 self._dirty = True
                 self._persist()
             if self.builder.finished:
@@ -999,6 +1230,7 @@ class DenRuntime:
                     entry, texture, born,
                     prefer=self.pressing.press_at_local)
                 self._keepsake_fade[k.kid] = now
+                self._made_away(k.kid)
                 self.events.append("keepsake:%d" % k.origin["entry_id"])
                 self._pressing_candidate = None
                 # continuity-critical exactly like the snap: flush now,
@@ -1014,8 +1246,12 @@ class DenRuntime:
         if self.director is not None:
             self.director.step(dt)
             if self.director.chooser_ready and not self.chooser_requested:
-                self.chooser_requested = True
-                self.events.append("chooser_ready")
+                if self._species():
+                    # Replays end in a bow. A second adoption is impossible.
+                    self.skip_meet()
+                else:
+                    self.chooser_requested = True
+                    self.events.append("chooser_ready")
             if self.director.finished:
                 self.director = None
         # the little one — after the directors whose work he watches,
@@ -1058,6 +1294,8 @@ class DenRuntime:
 
     def _tick_home(self, now, dt, sim):
         brain = sim.brain
+        if self.lesson or self.ceremony:
+            return
         # ---- the pressing. Rarer than the making and always yielding
         # to one: never while a build is pending, running, or still
         # possible this session. The candidate arrives fully selected —
@@ -1111,6 +1349,10 @@ class DenRuntime:
                     species=plan.get("created", {}).get("species"))
                 self._build_at = -1.0
                 self.events.append("build_started")
+            else:
+                # No plan on this visit. Release the workbench so play
+                # and a keepsake can still happen while inspiration grows.
+                self._build_at = -1.0
         # ---- the later acknowledgment: coming home to a toy he made
         # before this session earns one brief look — once per visit,
         # never every pass, never a cutscene.
@@ -1205,7 +1447,7 @@ class DenRuntime:
         the app cages the cursor feed for exactly these moments. The
         first making is the longest such beat."""
         return self.state == "home" and \
-            (self._play_until > 0 or self.builder is not None)
+            (self._play_until > 0 or self.builder is not None or self.lesson is not None)
 
     def clicks_blocked(self):
         """Position-only policy: while home the companion never reads
@@ -1224,6 +1466,10 @@ class DenRuntime:
             self.events.append("monitor_lost")
             return
         self.rect = self._compute_rect(monitor_rects)
+        if self.lesson:
+            self.lesson.cancel(sim)
+            self.lesson = None
+            self._lesson_wait = 18.
         if self._owns_region and sim is not None:
             self._adopt_region(sim)
         if self.toy is not None:
@@ -1231,6 +1477,26 @@ class DenRuntime:
             self.toy.w, self.toy.h = float(w), float(h)
 
     # ----------------------------------------------------------- render
+    def portrait(self, key, *, allow_memories):
+        toy = self.stored_toy()
+        if not toy:
+            return None
+        if not hasattr(self, "_portrait_renderer"):
+            self._portrait_renderer = DenRenderer(90, 90)
+        for inv in toy.inventions:
+            if inv.iid == key:
+                desc = inv.to_dict()
+                desc["bp"] = inv.bp
+                desc["fx"] = dict(inv.fx(0.), glow=1.)
+                if allow_memories and inv.motif.get("type") == "traded":
+                    desc["motif_pts"] = self._motif_resolver(inv.motif.get("key"))
+                return self._portrait_renderer.portrait(desc)
+        for k in toy.keepsakes:
+            if k.kid == key:
+                fx = dict(k.fx(0.), glow=1.) if allow_memories else {}
+                return self._portrait_renderer.portrait({"fx": fx}, keepsake=True)
+        return None
+
     def render_into(self, frame, dt):
         if self.renderer is None or self.rect is None:
             return
@@ -1311,12 +1577,17 @@ class DenRuntime:
             frame, dt, origin=self.origin(), pieces=pieces, spark=spark,
             actors=actors, bursts=bursts, now=now, fx=fx,
             inventions=inv_descs, keepsakes=keep_descs,
-            ceremony=cer_desc, tools=tools, outcrops=outcrops)
+            ceremony=cer_desc, tools=tools, outcrops=outcrops, lesson=self.lesson)
 
     # ------------------------------------------------------- persistence
     def _persist(self):
         if self.toy is not None:
             self.world["toy"] = self.toy.to_dict()
+        if not self.apprentice and self._arrive_at > self._session_t:
+            self.world["arrival_remaining"] = self._arrive_at - self._session_t
+        if self.last_expedition:
+            self.world["toy"]["last_expedition"] = self.last_expedition
+        self.world["toy"]["unseen"] = list(self.unseen)
         if self.apprentice is not None and self.rect is not None:
             try:
                 self.world["apprentice"] = self.apprentice.to_dict(

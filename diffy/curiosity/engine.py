@@ -18,7 +18,7 @@ from . import events as ev
 from .attention import Director
 from .memory import (AffinityBook, Habituation, ImpressionLog, JournalGate)
 from .model import (Candidate, InterestMap, clamp01, effective_weights,
-                    gate_candidate, point_dist, score)
+                    gate_candidate, point_dist, score, signal_kind)
 from .numbers import NumberTracker, parse_numeric_tokens
 from .perception import FrameAnalyzer, window_events
 from .predict import NextGlancePredictor
@@ -38,6 +38,7 @@ _NUMBER_KIND_CATEGORY = {
 class CuriosityEngine:
     def __init__(self, settings_provider, *, data_dir=None,
                  clock=time.perf_counter, seed=None):
+        self.taste = {}
         self._provider = settings_provider
         self._clock = clock
         self.data_dir = data_dir
@@ -309,6 +310,8 @@ class CuriosityEngine:
                            foreground_app=str(foreground_app or ""),
                            excluded_apps=excluded_apps,
                            watch=watch, session_blocked=blocked)
+            if c.source == "ocr" and c.eligible and not s["screen"].get("numbers"):
+                c.eligible, c.reason = False, "numbers off"
         w_eff = effective_weights(s["weights"], s["balance"])
         for c in self.map.candidates.values():
             c.score = score(
@@ -317,7 +320,7 @@ class CuriosityEngine:
                     c.affinity_keys, now) if s["learning"] else 1.0,
                 habituation=self.habituation.factor(c.cid, now),
                 repetition=self.director.repetition(c.cid, now),
-                intensity=s["intensity"])
+                intensity=s["intensity"], taste=self.taste)
         ranked = sorted(self.map.candidates.values(),
                         key=lambda c: c.score, reverse=True)
         ctx = {"brain_state": brain_state, "brain_busy": brain_busy,
@@ -442,6 +445,8 @@ class CuriosityEngine:
             target = {
                 "cid": c.cid, "category": c.category,
                 "score": round(c.score, 3),
+                "signal": signal_kind(c),
+                "preference": self.taste.get(signal_kind(c), 1.0) if c.eligible else 1.0,
                 "confidence": round(c.confidence, 3),
                 "components": {k: round(getattr(c, k), 3)
                                for k in ("novelty", "magnitude",

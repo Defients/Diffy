@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diffy"
-version = "3.1.0"
-description = "Dïffy — a local desktop companion that spots differences and keeps moving."
+version = "4.0.0"
+description = "Dïffy — a Windows desktop companion that grows, creates and makes friends in the Den."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26"]

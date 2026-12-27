@@ -33,6 +33,15 @@ class FakeBridge:
         self.adopted = []
         self.costumed = []
 
+    def meeting_token(self):
+        return self
+
+    def den_meeting_pending(self):
+        return not self.adopted
+
+    def creature_data(self):
+        return {"name": "Defster"}
+
     def den_forms(self):
         return [
             {"id": "que", "name": "Que", "hex": "#E5484D",

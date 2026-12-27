@@ -13,12 +13,18 @@ LEGACY_VALUE_NAME = "Zw" + "oop"
 
 def _command() -> str:
     exe = sys.executable
+    if getattr(sys, "frozen", False):
+        # A one-file executable unpacks into a different temporary directory
+        # on every run. The executable itself is the permanent launcher.
+        return f'"{exe}"'
     if exe.lower().endswith("python.exe"):
         exe = os.path.join(os.path.dirname(exe), "pythonw.exe")
     # The Run key has no working directory, so the launcher finds the package itself.
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "..", "..", "run_diffy.pyw")
-    return f'"{exe}" "{os.path.normpath(script)}"'
+    if os.path.isfile(script):
+        return f'"{exe}" "{os.path.normpath(script)}"'
+    return f'"{exe}" -m diffy'
 
 
 def is_enabled() -> bool:

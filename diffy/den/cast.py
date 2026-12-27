@@ -12,31 +12,24 @@ Actors are never the companion and never persist.
 
 from __future__ import annotations
 
+from ..creature.species import SPECIES
+
+# The miniature actors have their own calibrated geometry and seeds.
+# Changing their particle counts also changes the simulated spark contact.
+# Palette and response timing follow the same registry as the comparison.
+def _form(key, count, scale, seed):
+    spec = SPECIES[key]
+    return {
+        "name": spec["name"], "theme": spec["theme"], "blurb": spec["blurb"],
+        "size": spec["silhouette"]["size_bias"], "reaction_s": spec["reaction_s"],
+        "actor": {"n_outer": count, "size": scale, "seed": seed},
+    }
+
+
 FORMS = {
-    "que": {
-        "name": "Que",
-        "theme": "crimson",
-        "blurb": "decisive — the first to move, and means to finish",
-        "size": 1.05,
-        "reaction_s": 0.35,
-        "actor": {"n_outer": 10, "size": 0.66, "seed": 71},
-    },
-    "piv": {
-        "name": "Piv",
-        "theme": "arctic",
-        "blurb": "curious — follows the odd detail wherever it goes",
-        "size": 0.9,
-        "reaction_s": 1.1,
-        "actor": {"n_outer": 14, "size": 0.58, "seed": 73},
-    },
-    "glim": {
-        "name": "Glim",
-        "theme": "verdant",
-        "blurb": "theatrical — holds the beat, then the flourish",
-        "size": 1.0,
-        "reaction_s": 2.0,
-        "actor": {"n_outer": 12, "size": 0.62, "seed": 79},
-    },
+    "que": _form("que", 10, .66, 71),
+    "piv": _form("piv", 14, .58, 73),
+    "glim": _form("glim", 12, .62, 79),
 }
 
 FORM_KEYS = tuple(FORMS)

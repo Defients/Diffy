@@ -56,6 +56,7 @@ DEFAULTS = {
     "render": {
         "fps": 60,                     # 30 | 60 | 120
         "effects_level": 2,            # 0 flat, 1 +gradient/rim, 2 +inner glow/trail
+        "theme_selected": False,       # explicitly chosen, including the default
         "theme": "cosmos",             # key into render.theme.THEMES
         "custom_theme": {              # used when theme == "custom"
             "deep": "#4C149E", "mid": "#9E2EF2", "core": "#ED8CFF",
@@ -167,24 +168,25 @@ DEFAULTS = {
     "presentation": {
         "enabled": False,
     },
-    # CAPTURE SURFACE — a plain opaque window mirroring the creature,
+    # CAPTURE SURFACE — a separate public performance,
     # sized and placed for streaming layouts, capturable by OBS window
     # capture and virtual cameras where the layered desktop overlay is
     # not. Off means zero cost — no window, no frame work.
     "capture": {
         "enabled": False,
-        "background": "chroma",        # chroma | opaque
+        "background": "opaque",        # chroma | opaque
+        "duo": True,                   # include Zi when resident
         "size": 480,                   # 320 | 480 | 640 px square
         "position": "bottom-right",    # corner presets + free
     },
     # AUDIENCE EVENTS — opt-in local event interface. Loopback-only,
     # token-authorized, schema-validated against a finite effect enum,
     # rate-limited, fail-closed. Off by default: no socket, no thread,
-    # zero cost. The token generates on first enable.
+    # zero cost. Enabled flags never restore a live session.
     "events": {
         "enabled": False,
         "port": 8471,                  # loopback bind only, always
-        "token": "",                   # generated per-install, never hardcoded
+        "token": "",                   # obsolete, no credentials saved here
     },
     "debug": False,
     "debug_marks": False,
@@ -334,6 +336,7 @@ class Config:
     """Dict-backed settings with dotted access, migration, and atomic JSON persistence."""
 
     def __init__(self, path: str | None = None, overrides: dict | None = None):
+        self.default_profile = not path
         self.path = path or default_config_path()
         raw_loaded: dict = {}
         if os.path.exists(self.path):
@@ -489,7 +492,8 @@ class Config:
         if not isinstance(ca, dict):
             ca = {}
             self.data["capture"] = ca
-        ca["enabled"] = bool(ca.get("enabled", False))
+        ca["enabled"] = False
+        ca["duo"] = ca.get("duo") is True
         if ca.get("background") not in ("chroma", "opaque"):
             ca["background"] = "chroma"
         try:
@@ -505,13 +509,12 @@ class Config:
         if not isinstance(ev, dict):
             ev = {}
             self.data["events"] = ev
-        ev["enabled"] = bool(ev.get("enabled", False))
+        ev["enabled"] = False
         try:
             ev["port"] = min(max(int(ev.get("port", 8471)), 1024), 65535)
         except (TypeError, ValueError):
             ev["port"] = 8471
-        tok = ev.get("token", "")
-        ev["token"] = tok if isinstance(tok, str) and len(tok) <= 128 else ""
+        ev["token"] = ""
         st = self.data.setdefault("studio", {})
         if not isinstance(st, dict):
             st = {}
@@ -531,6 +534,7 @@ class Config:
             r["custom_theme"] = normalize_hex_palette(r.get("custom_theme"))
             r["mood_coloring"] = bool(r.get("mood_coloring", False))
             r["lock_colors"] = bool(r.get("lock_colors", False))
+            r["theme_selected"] = r.get("theme_selected") is True
 
     def get(self, dotted: str, default=None):
         node = self.data

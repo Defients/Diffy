@@ -16,8 +16,8 @@ Channels:
                  1.0, composed ON TOP of the owner's configuration.
                  The precedence contract is load-bearing:
 
-      personality / user knobs  →  species temperament
-                        →  quick-mode overlay  →  den form overlay
+      owner settings → adopted species or preview → earned form
+                     → experience drift → quick mode
 
                  The owner is always sovereign in the sense that
                  matters: multiplicative scaling preserves the owner's
@@ -31,11 +31,8 @@ Channels:
   voice        — timbre seeds for the procedural voice
   crafting     — material/motif affinities that bias creation later
 
-The numbers deliberately echo the Den form temperaments — form Que and
-species Que must feel like the same animal, because they are. The Den
-forms remain non-destructive presentation overlays; species baselines
-are who the creature IS. (Phase 1 reconciles cast.py to derive from
-this registry instead of duplicating the temperament table.)
+The Den cast, Nest demonstration and reversible desktop preview all
+use these definitions. A trial never writes an adopted species.
 """
 
 from __future__ import annotations
@@ -104,6 +101,43 @@ SPECIES_KEYS = tuple(SPECIES)
 
 def species_spec(key):
     return SPECIES.get(str(key))
+
+
+def active_species(cfg, creature):
+    """The chosen resident wins over any surviving costume in an old save."""
+    chosen = getattr(creature, "species", None)
+    if chosen in SPECIES:
+        return chosen
+    if cfg.get("den.enabled", False):
+        preview = cfg.get("den.form")
+        if preview in SPECIES_KEYS:
+            return preview
+    return None
+
+
+def body_params(key, branch=None, *, count=13, radius=31.):
+    """Shared starter silhouette. Explicit particle counts retain precedence."""
+    from ..evolution.forms import compose_silhouette
+    from ..sim.body import BodyParams
+    spec = species_spec(key)
+    sil = compose_silhouette(spec["silhouette"], branch) if spec else {}
+    base = radius * float(sil.get("size_bias", 1.0))
+    return BodyParams(
+        n_outer=max(6, int(sil.get("n_outer", 12)) if count == 13 else count - 1),
+        ring_radius=base * (float(sil.get("ring_ratio", 1.13)) if count == 13 else 1.13),
+        core_radius=base * .65, outer_radius=base * .48)
+
+
+def channels(key, branch=None):
+    """Fresh sound and attention weights. Never mutate the registries."""
+    from ..evolution.forms import branch_spec, composed_taste, composed_voice
+    spec = species_spec(key)
+    if not spec:
+        return {}, {}
+    if (branch_spec(branch) or {}).get("species") != key:
+        branch = None
+    return (composed_voice(spec["voice"], branch),
+            composed_taste(spec["curiosity"], branch))
 
 
 # Bounds mirrored from config.apply_quick_mode_overlay — every overlay

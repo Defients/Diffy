@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 
-from .craft import EFFECTS, blueprint, clean_invention
+from .craft import EFFECTS, MAX_INVENTIONS, blueprint, clean_invention
 from .keepsake import Keepsake
 
 PIECE_RADIUS = 11.0          # px, glow-shard core
@@ -369,6 +369,8 @@ class ToyWorld:
         making: only pieces in the set join the transformation. A piece
         in small hands halfway across the room is NOT part of what was
         made — it survives the snap still carried."""
+        if len(self.inventions) >= MAX_INVENTIONS:
+            return None
         taking = self.pieces if participants is None else \
             [p for p in self.pieces if p.pid in participants]
         if len(taking) < 2:
@@ -770,7 +772,7 @@ class ToyWorld:
             inv = Invention.from_row(row, w, h)
             if inv is not None and \
                     all(i.iid != inv.iid for i in world.inventions):
-                if len(world.inventions) < 8:    # bounded bench
+                if len(world.inventions) < MAX_INVENTIONS:
                     world.inventions.append(inv)
         seen_keep = set()
         for row in (data or {}).get("keepsakes") or ():

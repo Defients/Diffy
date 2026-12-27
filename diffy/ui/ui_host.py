@@ -121,6 +121,9 @@ class UIHost:
                 pass
         if self.root is not None:
             try:
+                # ttk keeps its artwork for the lifetime of the interpreter.
+                # Release it here, before deferred GC can run on a worker.
+                getattr(self.root, "_nest_sliders", {}).clear()
                 self.root.destroy()
             except Exception:
                 pass

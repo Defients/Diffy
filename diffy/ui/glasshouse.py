@@ -29,6 +29,7 @@ class Glasshouse:
         self._rows = {}
         self._shown = []
         self._selected = None
+        self._dream_window = None
         self._next = 0.0
         self._motion = False
         self._phase = 0.0
@@ -56,22 +57,32 @@ class Glasshouse:
         cosmotech.titlebar(w, body, title="THE GLASSHOUSE",
                            on_close=self.close_window,
                            on_minimize=w.iconify, maximizable=True)
-        cosmotech.size_grip(w, body, min_w=900, min_h=740)
         # Map once, centered inside the pointer's monitor work area.
+        min_w, min_h = 900, 740
         try:
             cx, cy = w.winfo_pointerx(), w.winfo_pointery()
             _mon, work = nw.monitor_work_area(cx, cy)
-            ww, wh = 1060, 780
+            scale = nw.dpi_for_point(cx, cy) / 96
+            ww = min(round(1060 * scale), work[2] - work[0])
+            wh = min(round(780 * scale), work[3] - work[1])
+            min_w = min(round(900 * scale), ww)
+            min_h = min(round(740 * scale), wh)
             x, y = nw.clamp_inside(work, cx - ww // 2, cy - wh // 2,
                                    ww, wh)
-            w.geometry(f"{ww}x{wh}{x:+d}{y:+d}")
+            w.geometry(f"{ww}x{wh}+{x}+{y}")
         except Exception:
             w.geometry("1060x780")
-        w.minsize(900, 740)
+        w.minsize(min_w, min_h)
+        cosmotech.size_grip(w, body, min_w=min_w, min_h=min_h)
         self.is_open = True
         top = ttk.Frame(body, padding=14)
         top.pack(fill="x")
         ttk.Label(top, text="Small theories. Visible evidence. Room to change.").pack(side="right")
+        # Reserve the status line before the notebook claims spare height.
+        self.notice = ttk.Label(body, text="", wraplength=980, padding=(14, 6))
+        self.notice.pack(side="bottom", fill="x")
+        self.notice.bind("<Configure>", lambda e: self.notice.configure(
+            wraplength=max(1, e.width - 34)))
         self.tabs = ttk.Notebook(body)
         self.tabs.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         self.journal = ttk.Frame(self.tabs, padding=10)
@@ -85,6 +96,7 @@ class Glasshouse:
         filters = ttk.Frame(self.journal)
         filters.pack(fill="x", pady=(0, 8))
         ttk.Label(filters, text="Search").pack(side="left")
+        self._dream_window = None
         self.query = tk.StringVar()
         self.search = cosmotech.mk_entry(filters, self.query, 26)
         self.search.pack(side="left", padx=8)
@@ -95,36 +107,53 @@ class Glasshouse:
         ttk.Combobox(filters, textvariable=self.status_filter, state="readonly", width=13,
                      values=("all", "observed", "suspected", "confirmed", "corrected", "rejected", "imagined")).pack(side="left", padx=8)
         for v in (self.query, self.category, self.status_filter):
-            v.trace_add("write", lambda *_: self.refresh())
+            v.trace_add("write", self._change_filter)
+        cosmotech.button(filters, "Clear filters", self._clear_filters).pack(side="left", padx=6)
         w.bind("<Control-f>", lambda e: (self.tabs.select(self.journal), self.search.focus_set()))
-        self.tree = ttk.Treeview(self.journal, columns=("status", "category", "content"), show="headings", selectmode="browse", height=7)
+        # Let the record list and evidence share whatever height is left.
+        # Each scrolls independently, even on a short work area.
+        records = ttk.Frame(self.journal)
+        records.pack(fill="both", expand=True)
+        records.columnconfigure(0, weight=1)
+        records.rowconfigure(0, weight=5, uniform="records")
+        records.rowconfigure(1, weight=6, uniform="records")
+        self.tree = ttk.Treeview(records, columns=("status", "category", "content"),
+                                 show="headings", selectmode="browse", height=2)
         for key, label, width in (("status", "Status", 95), ("category", "Kind", 90), ("content", "What Dïffy noticed / thinks", 640)):
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, minwidth=70)
-        scroll = ttk.Scrollbar(self.journal, command=self.tree.yview)
+        scroll = ttk.Scrollbar(records, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.tree.pack(fill="both", expand=True)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", self._select)
         self.tree.bind("<Return>", lambda e: self._why())
-        self.detail = tk.Text(self.journal, height=8, wrap="word", bg=T.C_PANEL, fg=T.C_TEXT,
+        self.detail = tk.Text(records, height=2, wrap="word", bg=T.C_PANEL, fg=T.C_TEXT,
                               insertbackground=T.C_CYAN, relief="flat", font=(T.FONT_MAIN, 10), padx=10, pady=8)
-        self.detail.pack(fill="both", expand=True, pady=8)
+        detail_scroll = ttk.Scrollbar(records, command=self.detail.yview)
+        self.detail.configure(yscrollcommand=detail_scroll.set)
+        self.detail.grid(row=1, column=0, sticky="nsew", pady=8)
+        detail_scroll.grid(row=1, column=1, sticky="ns", pady=8)
         actions = ttk.Frame(self.journal)
         actions.pack(fill="x")
+        self._journal_actions = {}
         for i, (title, callback) in enumerate((("Confirm", lambda: self._feedback("confirm")),
             ("Correct…", self._correct), ("Reject", lambda: self._feedback("reject")), ("Why?", self._why),
             ("Forget", self._forget), ("Suppress subject", self._suppress), ("Link…", self._relate),
             ("Related →", self._related), ("Enjoyed gesture", lambda: self._feedback("positive")),
             ("Less of that", lambda: self._feedback("negative")),
             ("Undo gesture feedback", lambda: self.runtime.submit("undo_feedback", ident=self._selected)))):
-            cosmotech.button(actions, title, callback).grid(row=i//5, column=i%5, sticky="ew", padx=2, pady=2)
+            button = cosmotech.button(actions, title, callback)
+            button.grid(row=i//5, column=i%5, sticky="ew", padx=2, pady=2)
+            self._journal_actions[title] = button
         for i in range(5):
             actions.columnconfigure(i, weight=1)
         self.question_box = ttk.LabelFrame(self.journal, text="A question with a reason", padding=6)
         self.question_box.pack(fill="x", pady=(8, 0))
         self.question_text = ttk.Label(self.question_box, text="No question ready.", wraplength=890)
-        self.question_text.pack(anchor="w")
+        self.question_text.pack(fill="x")
+        self.question_text.bind("<Configure>", lambda e: self.question_text.configure(
+            wraplength=max(1, e.width - 4)))
         q_actions = ttk.Frame(self.question_box)
         q_actions.pack(anchor="w")
         for label, action in (("Yes", "confirm"), ("No", "reject"), ("Later", "postpone"), ("Dismiss", "dismiss")):
@@ -134,8 +163,6 @@ class Glasshouse:
         self._build_teaching()
         self._build_report()
         self._build_controls()
-        self.notice = ttk.Label(body, text="", wraplength=980, padding=(14, 6))
-        self.notice.pack(fill="x")
         self._version = -1
         self.refresh()
         w.deiconify()
@@ -180,7 +207,21 @@ class Glasshouse:
         ttk.Combobox(p, values=("none",) + tuple(sorted(GESTURES)), textvariable=self.gesture, state="readonly").pack(anchor="w", pady=8)
         cosmotech.button(p, "Teach Dïffy", self._teach).pack(anchor="w", pady=8)
         ttk.Label(p, text="Use a gesture lesson for preferences such as ‘I like your wiggle.’ Text alone never changes operating-system controls or privacy settings.", wraplength=900).pack(anchor="w", pady=8)
-        cosmotech.button(p, "Weave an imagined dream from two memories", lambda: self.runtime.submit("dream")).pack(anchor="w", pady=8)
+        self.weave_button = cosmotech.button(p, "Weave an imagined dream from two memories", self._weave)
+        self.weave_button.pack(anchor="w", pady=8)
+
+    def _weave(self):
+        settings = self.runtime.settings()
+        if not settings["enabled"] or settings["paused"] or not settings["dreams"]:
+            self.tabs.select(self.controls)
+            self.notice.configure(text="To weave a dream, enable learning and local dream weaving, then unpause learning.")
+            return
+        if self.runtime.submit("dream"):
+            self.tabs.select(self.journal)
+            self._clear_filters()
+            self.category.set("dream")
+            self.refresh()
+            self.notice.configure(text="Looking for two memories to weave…")
 
     def _build_report(self):
         ttk.Label(self.report_page, text="The Diff Report · last 7 days", style="Header.TLabel").pack(anchor="w")
@@ -218,7 +259,8 @@ class Glasshouse:
             win_id, width=e.width))
 
         def _wheel(e):
-            canvas.yview_scroll(int(-e.delta / 120), "units")
+            steps = max(1, round(abs(e.delta) / 120))
+            canvas.yview_scroll(-steps if e.delta > 0 else steps, "units")
             return "break"
         canvas.bind("<MouseWheel>", _wheel)
 
@@ -241,9 +283,6 @@ class Glasshouse:
                 lambda on, k=key: self._set(k, on),
                 bg=T.C_BG, wrap=640)
             row.pack(anchor="w", fill="x", pady=3)
-            row.bind("<MouseWheel>", _wheel)
-            for ch in row.winfo_children():
-                ch.bind("<MouseWheel>", _wheel)
             self.control_vars[key] = sw
         self.control_choices = {}
         choices = (("curiosity", "Curiosity budget", ("off", "minimal", "balanced", "curious")),
@@ -253,7 +292,6 @@ class Glasshouse:
         for key, title, values in choices:
             r = tk.Frame(inner, bg=T.C_BG)
             r.pack(anchor="w", fill="x", pady=4)
-            r.bind("<MouseWheel>", _wheel)
             ttk.Label(r, text=title, width=28, anchor="w").pack(
                 side="left")
             var = tk.StringVar(value=str(cfg.get("learning." + key, values[0])))
@@ -263,15 +301,12 @@ class Glasshouse:
             cb.pack(side="left", padx=10)
             cb.bind("<<ComboboxSelected>>",
                     lambda e, k=key, v=var: self._set(k, v.get()))
-            # The wheel should scroll the page, not spin the closed list.
-            cb.bind("<MouseWheel>", _wheel)
         tk.Label(inner,
                  text="Overrides win over learning. Gesture strength: 0.5–1.5; blank restores learned value.",
                  wraplength=760, justify="left", bg=T.C_BG,
                  fg=T.C_MUTED).pack(anchor="w", pady=(12, 4))
         orow = tk.Frame(inner, bg=T.C_BG)
         orow.pack(anchor="w", fill="x", pady=2)
-        orow.bind("<MouseWheel>", _wheel)
         self.override_gesture = tk.StringVar(value="WIGGLE")
         ttk.Combobox(orow, values=tuple(sorted(GESTURES)),
                      textvariable=self.override_gesture, state="readonly",
@@ -283,7 +318,6 @@ class Glasshouse:
             side="left")
         buttons = tk.Frame(inner, bg=T.C_BG)
         buttons.pack(anchor="w", fill="x", pady=12)
-        buttons.bind("<MouseWheel>", _wheel)
         for label, cmd in (("Export learning", lambda: self.runtime.submit("export")),
             ("Reset gesture learning", lambda: self.runtime.submit("reset_behavior")),
             ("Clear all learning", self._clear),
@@ -293,6 +327,13 @@ class Glasshouse:
                  text="Persistence starts a new storage session; session-only lessons are not silently copied. Environmental evidence is always session-only. Exports contain the records you can inspect here. No learning data is sent to a service by this feature.",
                  wraplength=760, justify="left", bg=T.C_BG,
                  fg=T.C_MUTED).pack(anchor="w", pady=(4, 10))
+        # Include labels and closed selectors so the entire page scrolls
+        # without accidentally changing a preference under the pointer.
+        widgets = [inner]
+        while widgets:
+            widget = widgets.pop()
+            widgets.extend(widget.winfo_children())
+            widget.bind("<MouseWheel>", _wheel)
 
     def _set(self, key, value):
         cfg = self.runtime.cfg
@@ -338,10 +379,18 @@ class Glasshouse:
             self._selected = selected[0]
             self._why()
 
+    def _selection_actions(self, row):
+        for title, button in self._journal_actions.items():
+            enabled = bool(row)
+            if row and row["category"] == "dream":
+                enabled = title in ("Why?", "Forget", "Suppress subject", "Related →")
+            button.configure(state="normal" if enabled else "disabled")
+
     def _why(self):
         row = self._rows.get(self._selected)
         if not row:
             return
+        self._selection_actions(row)
         lines = [f"{SHAPES[row['category']]} {row['category'].title()} · {row['status'].title()}",
             "What Dïffy thinks / retained: " + row["content"],
             f"Evidence status: {row['confidence']:.0%}. This is a rule score, not a probability.",
@@ -359,6 +408,13 @@ class Glasshouse:
         related = [self._rows[k]["summary"] for k in row["related"] if k in self._rows]
         if related:
             lines.append("Related: " + " / ".join(related))
+        if row["category"] == "dream":
+            lines = ["✦  Imagined constellation", "I wove this dream from two fragments.",
+                     *("• " + text for text in related),
+                     "The Den remembers that I dreamed without storing the words.",
+                     "Use Related to inspect a source in the journal."]
+            if self._dream_window:
+                lines.insert(1, "From the time leading up to this invention.")
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
         self.detail.insert("1.0", "\n".join(s for s in lines if s))
@@ -393,7 +449,7 @@ class Glasshouse:
         target = simpledialog.askstring("Connect memories", "Enter a subject or words from the other memory:", parent=self.window)
         if not target:
             return
-        matches = [r for r in self._rows.values() if target.casefold() in (r["content"] + " " + r["subject"]).casefold() and r["id"] != self._selected]
+        matches = [r for r in self._rows.values() if r["category"] != "dream" and target.casefold() in (r["content"] + " " + r["subject"]).casefold() and r["id"] != self._selected]
         if len(matches) == 1:
             self.runtime.submit("relate", first=self._selected, second=matches[0]["id"])
         else:
@@ -406,6 +462,29 @@ class Glasshouse:
                 if key in self._rows:
                     self._inspect(key)
                     break
+
+    def _change_filter(self, *_):
+        self._dream_window = None
+        self.refresh()
+
+    def _clear_filters(self):
+        self.query.set("")
+        self.category.set("all")
+        self.status_filter.set("all")
+
+    def show_dreams(self, start, end):
+        """Only the journal resolves sources. The Den receives no text or IDs."""
+        self.tabs.select(self.journal)
+        self.query.set("")
+        self.category.set("dream")
+        self.status_filter.set("imagined")
+        self._dream_window = (start, end)
+        self._selected = None
+        self.refresh()
+        rows = self.tree.get_children()
+        if rows:
+            self.tree.selection_set(rows[0])
+            self._select()
 
     def _inspect(self, ident):
         if ident not in self._rows:
@@ -444,6 +523,9 @@ class Glasshouse:
         rows = [r for r in self._rows.values() if (category == "all" or r["category"] == category)
                 and (status == "all" or r["status"] == status)
                 and (not query or query in (r["content"] + " " + r["subject"] + " " + r["source"]).casefold())]
+        if self._dream_window:
+            start, end = self._dream_window
+            rows = [r for r in rows if start < r["created"] <= end]
         self._shown = sorted(rows, key=lambda r: (-r["updated"], r["id"]))
         self.tree.delete(*self.tree.get_children())
         for r in self._shown:
@@ -451,10 +533,14 @@ class Glasshouse:
         if self._selected and self.tree.exists(self._selected):
             self.tree.selection_set(self._selected)
             self._why()
-        elif self._selected not in self._rows:
+        else:
             self._selected = None
+            self._selection_actions(None)
             self.detail.configure(state="normal")
             self.detail.delete("1.0", "end")
+            if self._dream_window and not rows:
+                self.detail.insert("1.0", "No dream fragments from that time are available. "
+                                   "The Den keeps only the fact that dreaming inspired the design.")
             self.detail.configure(state="disabled")
         question = snap.get("question")
         self.question_text.configure(text=question["text"] if question else "No question ready. Dïffy asks only about an evidence-backed uncertainty.")

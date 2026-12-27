@@ -46,6 +46,8 @@ KINDS = {
     "evolution":    ("milestone", 1.00, (), "became something more"),
     "apprentice_arrived": ("milestone", 0.75, (),
                            "a little one came to live in the den"),
+    "taught_zi":   ("milestone", 0.65, (),
+                     "taught Zi a new gesture"),
     "build_assisted": ("episode", 0.60, (),
                        "built something together with the little one"),
     # --- permission-inherited observations of the shared world -------

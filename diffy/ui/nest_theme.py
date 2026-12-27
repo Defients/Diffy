@@ -1,27 +1,26 @@
 """CosmoTech UI palette — shared presentation constants.
 
-Single source of truth for the deep-violet Diffy interface language used
+Single source of truth for the night sky palette used
 by both Trail Studio and The Nest. Kept dependency-free (no tkinter /
 numpy imports) so it can be read from anywhere — including tests and
 headless tooling.
 """
 
-# CosmoTech UI Palette (established by Trail Studio V2)
-C_BG = "#0D0A14"        # app background — near-black violet
-C_PANEL = "#151022"     # raised panel surface
-C_CARD = "#1E1733"      # card / control surface
-C_CARD_HI = "#261C42"   # hover surface
-C_CARD_SEL = "#2E2250"  # selected card surface
-C_RAISED = "#2B2148"    # toggles, raised chips
-C_BORDER = "#3A2D5E"    # hairline borders
-C_ACCENT = "#8A3FFC"    # primary violet accent
-C_ACCENT_HI = "#C77DFF" # luminous lavender accent
-C_CYAN = "#48CAE4"      # responsive / live highlight
-C_TEXT = "#F3EEFF"      # primary text
-C_MUTED = "#9E92B8"     # secondary text
-C_WARN = "#FFB703"      # warning
-C_OK = "#06D6A0"        # success
-C_DANGER = "#E5484D"    # destructive actions (exit, clear)
+C_BG = "#101320"
+C_PANEL = "#171B2C"
+C_CARD = "#20263B"
+C_CARD_HI = "#2A324C"
+C_CARD_SEL = "#35325B"
+C_RAISED = "#404965"
+C_BORDER = "#30374F"
+C_ACCENT = "#6851CF"
+C_ACCENT_HI = "#C6B8FF"
+C_CYAN = "#83DFEA"
+C_TEXT = "#F4F5FF"
+C_MUTED = "#ADB7D0"
+C_WARN = "#FFD28C"
+C_OK = "#78E4C2"
+C_DANGER = "#FF929F"
 
 FONT_MAIN = "Segoe UI"
 FONT_SEMI = "Segoe UI Semibold"

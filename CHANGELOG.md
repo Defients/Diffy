@@ -1,8 +1,25 @@
 # Changelog
 
-All notable changes to **Zwoop — The Living Desktop Creature** are documented in this file.
+## [4.0.0] — 2026-12-27
 
-## [Unreleased] — Curiosity × Stardust
+- A new welcome, Nest and tray bring together three live companion trials,
+  adoption, appearance, permissions and the same identity across restarts.
+- Dreams can guide the workbench. Companions grow, teach Zi and remember
+  what they made together.
+- An optional public stage and a separate viewer-command helper let
+  streamers share a performance while keeping the private Den off stage.
+- Offline and private network playdates support returning friends,
+  keepsakes, traditions, requests and reminders. Owners decide what to
+  remember and when to connect.
+- Windows builds include version details, a corrected login command and
+  a safeguard against two launches writing the same profile. The legacy
+  module launcher works again. Viewer-command rejections close cleanly.
+
+See the [release notes](docs/RELEASE_4.0.0.md) for installation and checks.
+
+## Earlier development
+
+### Curiosity × Stardust
 
 *The cursor stops being the whole world: Dïffy notices things on its
 own — a number that jumps, a window that appears, a bar that fills — and
@@ -10,7 +27,7 @@ its stardust says what it is feeling while it looks. Two opt-in,
 privacy-gated systems: the Curiosity Engine decides what deserves
 attention, and STARDUST makes that attention visible.*
 
-### Added
+#### Added
 
 - **Diffy Curiosity Engine (`diffy/curiosity/`)** — an autonomous,
   pure-Python attention system that ticks at 10 Hz beside the sim. A
@@ -86,7 +103,7 @@ attention, and STARDUST makes that attention visible.*
   sheet generator in `tools/stardust_preview.py` with a refreshed
   `docs/shots/stardust_sheet.png`.
 
-## [Unreleased] — Expansion (voice shimmer, dream constellations, new moves, wider world)
+### Expansion (voice shimmer, dream constellations, new moves, wider world)
 
 *The creature gets more expressive in every direction at once: its
 voice ripples the skin, its dreams press little skies onto the glass,
@@ -95,7 +112,7 @@ tails, its ears and placements teach it, and it finally knows more
 games than one. The Glasshouse moves into the CosmoTech chrome and the
 Nest learns to say what learning is doing.*
 
-### Added
+#### Added
 - **Sigils on the glass** — every impression kind now presses its own
   deterministic glyph of light (sundial, bolt, crescent, dashes,
   return-arrow, droplet arcs, rings, sprout, seal, mend, diamond)
@@ -162,20 +179,20 @@ Nest learns to say what learning is doing.*
   adaptive/reactive trail behavior, presets, voice state, dream
   constellations, learning vocabulary, and the game registry.
 
-### Changed
+#### Changed
 - `test_cursor_approach` — the wider maneuver table shifts the
   deterministic stream, so the property now measures a real ~330 px
   approach inside a 30 s window (verified across seeds).
 - Bundled preset invariant raised from 26 to 30.
 
-## [Unreleased] — Music ear (listen along)
+### Music ear (listen along)
 
 *A second opt-in listener on a line of the user's choosing — Stereo
 Mix, a virtual cable, VoiceMeeter, or a mic near the speakers. It
 hears the song's groove, never which song it is, and answers through
 the same heard-cue pathway as the ears.*
 
-### Added
+#### Added
 - `diffy/mind/music.py` — a pure-numpy `MusicAnalyzer` (adaptive
   floor, spectral-flux onsets, inter-onset tempo estimate, and a
   level/harmonicity/bass/rhythm musicality score that keeps podcasts
@@ -197,14 +214,14 @@ the same heard-cue pathway as the ears.*
   tempo and drop detection, `Brain.hear` for the new kinds, facade
   honesty, and config normalization.
 
-## [Unreleased] — Ears (sim layer)
+### Ears (sim layer)
 
 *The brain learns to hear: a `heard_*` event vocabulary mirrors the
 `gesture_*` pathway so sound can reach the felt state and the event
 bus — groundwork for the Diffy app's ambient-hearing feature, which
 owns the actual microphone.*
 
-### Added
+#### Added
 - `Brain.hear(kind, intensity, pos)` — validates against the bounded
   `HEARD_KINDS` vocabulary (speech, laugh, whistle, clap, shh, hum,
   call, dance, sleep, praise), shifts the felt state (arousal /
@@ -223,13 +240,13 @@ owns the actual microphone.*
 - `tests/test_ears.py` — 28 tests covering the analyzer pipeline,
   the cue vocabulary, `Brain.hear`, and ears config normalization.
 
-## [Unreleased] — Studio Motion Tab (PROJECT PRELUDE, Stage F)
+### Studio Motion Tab (PROJECT PRELUDE, Stage F)
 
 *The anticipation system gets a real control surface: the same
 working/committed transaction, live preview, undo, and persistence as
 every other Studio tab.*
 
-### Added
+#### Added
 - **Motion tab** in Trail Studio: style preset combo (minimal /
   natural / expressive / theatrical / custom), the five expressiveness
   sliders (anticipation, windup duration, follow-through, elasticity,
@@ -248,13 +265,13 @@ every other Studio tab.*
   rebuilds params.
 - 8 new Motion-tab tests (28 total in test_trail_studio.py).
 
-## [Unreleased] — Interaction Playground (PROJECT PRELUDE, Stage E)
+### Interaction Playground (PROJECT PRELUDE, Stage E)
 
 *The mouse is a hand now: you can stroke, scoop, and grab Zwoop — and
 it remembers that you're playing, staying near and invested instead of
 wandering off.*
 
-### Added
+#### Added
 - **Gesture detection** (platform-free, in `_detect_stimuli`):
   - **pet** — a sustained rest on the skin (~0.7 s) reads as stroking:
     the creature leans in, melts (comfort/engagement up), one event per
@@ -281,13 +298,13 @@ wandering off.*
   gating (passive blocks play, never reflexes), session mechanics,
   drag-pull physics.
 
-## [Unreleased] — Spatial Intelligence V2 (PROJECT PRELUDE, Stage D)
+### Spatial Intelligence V2 (PROJECT PRELUDE, Stage D)
 
 *The desktop is no longer just an obstacle field — it changes, and
 Zwoop notices. A new window earns an investigative peek; a window
 opening into a planned flight path aborts the windup.*
 
-### Added
+#### Added
 - **Environment-change detection** (`SpatialModel.detect_env_change`):
   a window that appears or shifts near the creature (distinct from a
   window *sweeping over* it) yields a peek anchor just outside the new
@@ -308,13 +325,13 @@ opening into a planned flight path aborts the windup.*
 - Still-cursor curiosity weight raised (0.05 -> 0.09) to keep the
   V1.2/V1.4 notice-the-user feel under contested beat selection.
 
-## [Unreleased] — Behavioral Director V3 (PROJECT PRELUDE, Stage C)
+### Behavioral Director V3 (PROJECT PRELUDE, Stage C)
 
 *Desires now compete instead of taking turns — Zwoop commits to the
 strongest want, explores fresh territory, and occasionally plans a
 two-or-three-beat story rather than isolated tricks.*
 
-### Added
+#### Added
 - **Scored candidate beats** (`Brain._score_beats`): the curiosity pull
   and the perform urge are evaluated on one utility scale each decision
   tick and rolled *ranked* — the stronger want commits first. Hard

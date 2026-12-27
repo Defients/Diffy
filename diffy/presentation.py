@@ -20,14 +20,14 @@ the leaks are of two distinct kinds:
     the creature's own frames, and the creature is what the stream is
     for.
 
-What is NOT suppressed: the creature, the den, motion trails, stardust
-motes. Body-derived decoration carries no private content — it is the
-performance.
+The private Den can contain memory paintings and personal contours.
+Its window is suppressed too. The public stage draws fresh actors and
+never composites the private Den or the desktop overlay into its frames.
+This does not hide unrelated apps or protect an OBS Display Capture.
 
-The mode is a live state, not a permission: it grants nothing and
-revokes nothing permanently. Toggling it off restores every surface
-exactly as it was — nothing is deleted, nothing is forgotten; closed
-windows simply reopen by their usual paths.
+The mode grants no new permissions. Ending presentation disconnects
+the bot and closes the public stage before private windows are allowed
+to reopen through their usual paths.
 
 The matrix below is the single source of truth, pure data so tests can
 enumerate it: the acceptance test walks this table and proves every
@@ -61,6 +61,8 @@ PRIVATE_CONTENT = {
     "asides":     "model-initiated text toasts",
     "proactive":  "unprompted mind output",
     "gamecast":   "game commentary lines",
+    "den":        "private Den objects, lessons and keepsakes",
+    "voice":      "local vocal reactions and game commentary",
 }
 
 MODE_CONFIG_KEY = "presentation.enabled"

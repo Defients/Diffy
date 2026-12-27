@@ -1,4 +1,4 @@
-"""The Nest — Diffy's persistent living control center (V1.6).
+"""The Nest — Dïffy’s home, companion guide and controls.
 
 A bespoke tray flyout: one undecorated Tk surface on the shared UIHost
 root. Adjusting anything — sliders, toggles, presets — never dismisses
@@ -20,6 +20,7 @@ count as "outside".
 from __future__ import annotations
 
 import logging
+import sys
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -38,11 +39,16 @@ from .cosmotech import (Switch, Seg, Tile, LiveScale, install, toggle,
                         hover as _hover, toplevel, frame_hwnd, bind_drag)
 from .settings_bridge import (INTERACTION_LEVELS, FPS_TARGETS,
                               theme_swatch_hexes)
-from .trail_studio import _rgb_to_photoimage
+from . import portraits
+from .nest_controls import Action
 
 log = logging.getLogger("diffy.ui.nest")
 
-PANEL_W = 384          # logical px at 96 dpi — scaled by monitor DPI
+# Logical dimensions. The rail stays in place as the page scrolls.
+RAIL_W = 180
+PAGE_W = 526
+PANEL_W = RAIL_W + PAGE_W + 2
+PANEL_H = 638
 _JOURNAL_LABELS = {
     "initiative": "Spoke up",
     "rapid_switching": "Fast switching",
@@ -60,43 +66,26 @@ _JOURNAL_LABELS = {
     "curiosity_prediction": "A good guess",
     "curiosity_pattern": "A pattern",
 }
-MIN_H = 240
 HOME_VIEW = "home"
-# Four primary hubs (Strategy B): every view belongs to exactly one hub,
-# every hub is reachable in one click from home, and each sub-page keeps
-# its siblings one click away through the Seg nav — no dead-end link
-# pages, no routing-only views.
 NAV_GROUPS = (
-    ("creature", "Creature", T.GLYPHS["body"],
-     "size · trails · movement",
-     (("body", "Body"), ("trails", "Trails"),
-      ("stardust", "Stardust"), ("move", "Movement"),
-      ("playground", "Playground"))),
-    ("den", "The Den", T.GLYPHS["den"],
-     "home · forms · the toy",
-     (("den", "Den"),)),
-    ("senses", "Senses & Awareness", T.GLYPHS["eye"],
-     "perception · noticing",
+    ("creature", "Look & motion", T.GLYPHS["body"], "Body, trails and movement",
+     (("body", "Body"), ("trails", "Trails"), ("stardust", "Stardust"),
+      ("move", "Movement"), ("playground", "Playground"))),
+    ("senses", "Senses", T.GLYPHS["eye"], "Perception and curiosity",
      (("perception", "Perception"), ("awareness", "Noticing"),
       ("curiosity", "Curiosity"))),
-    ("mind", "Mind & Voice", T.GLYPHS["mind"],
-     "personality · voice · conversation",
+    ("mind", "Mind & voice", T.GLYPHS["mind"], "Personality and conversation",
      (("persona", "Personality"), ("voice", "Voice & presence"),
       ("intelligence", "Conversation & memory"))),
-    ("system", "Journal & System", T.GLYPHS["system"],
-     "entries · desktop · files",
-     (("journal", "Journal"), ("trust", "Trust"),
-      ("system", "Desktop & system"))),
 )
-# view id -> (hub id, hub title, sub-tab list)
-SUB_NAV = {sub: (gid, title, subs)
-           for gid, title, _g, _d, subs in NAV_GROUPS
+SUB_NAV = {sub: (subs[0][0], title, subs)
+           for _gid, title, _g, _d, subs in NAV_GROUPS
            for sub, _label in subs}
-# home grid cards: (landing view, hub title, glyph, blurb)
-HUBS = tuple((subs[0][0], title, glyph, blurb)
-             for _gid, title, glyph, blurb, subs in NAV_GROUPS)
-# pre-hub view ids absorbed by the reorganization — kept so old
-# callers land somewhere sensible instead of a blank panel
+RAIL = (
+    (("home", "Home"), ("companions", "Companions"), ("den", "The Den")),
+    tuple((subs[0][0], title) for _, title, _, _, subs in NAV_GROUPS),
+    (("journal", "Journal"), ("trust", "Trust & privacy"), ("system", "System")),
+)
 VIEW_ALIASES = {"mind": "move", "companion": "body",
                 "personality": "persona", "memory": "intelligence"}
 
@@ -143,21 +132,8 @@ STARDUST_PLAYGROUND = (
     "anticipation", "satisfaction", "confusion", "rest",
     "residue", "constellation",
 )
-MODE_GLYPHS = {"roam": T.GLYPHS["roam"], "play": T.GLYPHS["play_mode"],
-               "focus": T.GLYPHS["focus"], "rest": T.GLYPHS["sleep"]}
 
 
-def _wheel_chain(widget, canvas):
-    """Bind mouse-wheel scrolling on a widget + all current children."""
-    def _w(e):
-        canvas.yview_scroll(int(-e.delta / 120), "units")
-        return "break"
-    widget.bind("<MouseWheel>", _w)
-    for ch in widget.winfo_children():
-        _wheel_chain(ch, canvas)
-
-
-# ---------------------------------------------------------------------------
 class ControlNest:
     """The Nest window — lifecycle, navigation, and all views."""
 
@@ -177,6 +153,7 @@ class ControlNest:
         self._view = HOME_VIEW
         self._pinned = bool(bridge.get("nest.pinned", False))
         self._open_t = 0.0
+        self._jobs = set()
         self._last_fg_t = 0.0
         self._last_status_t = 0.0
         self._last_pv_t = 0.0
@@ -190,7 +167,6 @@ class ControlNest:
         self._had_fg = False
         self._fg_lost_t = 0.0
         self._btn_prev = 0
-        self._placed = False
         self._shell = None
         self._canvas = None
         self._scrollbar = None
@@ -199,8 +175,8 @@ class ControlNest:
         self._pv_rast = None
         self._pv_photo = None
         self._last_snap = None
-        self._surprise_info = None
         self._playground = None
+        self._audition = None
 
     # ------------------------------------------------------------ units
     def _u(self, px: float) -> int:
@@ -210,7 +186,7 @@ class ControlNest:
     def _f(self, pt: float, weight: str = "normal"):
         fam = T.FONT_SEMI if weight == "semi" else T.FONT_MAIN
         # negative size = pixels; scale pt->px by monitor dpi
-        px = max(7, int(round(pt * self._scale * 96.0 / 72.0)))
+        px = self._u(max(12, pt * 96.0 / 72.0))
         return (fam, -px)
 
     # -------------------------------------------------------- lifecycle
@@ -222,17 +198,16 @@ class ControlNest:
         return frame_hwnd(self.win)
 
     def _tk_died(self):
-        self._is_open = False
-        self._playground = None
-        self._w = {}
-        self._pv_photo = None
-        self._shell = None
-        w, self.win = self.win, None
-        if w is not None:
-            try:
-                w.destroy()          # never leave a ghost panel behind
-            except Exception:
-                pass
+        self.close_window(interact=False)
+
+    def _later(self, delay, callback):
+        """Track pending Tk commands so closing never leaves a stale timer."""
+        def run():
+            self._jobs.discard(job)
+            if self.is_open:
+                callback()
+        job = self.win.after(delay, run)
+        self._jobs.add(job)
 
     def open_window(self, anchor=None):
         """Open or raise The Nest near the tray interaction point."""
@@ -264,22 +239,25 @@ class ControlNest:
             raise
 
         self._anchor = anchor or (960, 540)
-        self._scale = nw.dpi_for_point(*self._anchor) / 96.0 \
-            if hasattr(nw, "dpi_for_point") else 1.0
-
+        _, work = nw.monitor_work_area(*self._anchor)
+        self._scale = min(nw.dpi_for_point(*self._anchor) / 96.0,
+                          (work[2]-work[0]-16)/PANEL_W,
+                          (work[3]-work[1]-16)/450)
         self.win, self._shell = toplevel(
-            root, on_close=lambda: self.close_window(interact=False),
+            root, title=f"{APP_NAME} · The Nest", topmost=not self._pinned,
+            on_close=lambda: self.close_window(interact=False),
             on_escape=self.close_window)
         w = self.win
-        self._configure_ttk_styles()
+        install(w)
 
-        self._placed = False
         self._had_fg = False
         self._fg_lost_t = 0.0
         self._btn_prev = nw.mouse_buttons_down()
         self._reduced_motion = None      # re-read the pref each open
         try:
-            self._show(HOME_VIEW)    # positions the (still hidden) window
+            self._position(w, work)
+            self._build_window_chrome(self._shell)
+            self._show(HOME_VIEW)
         except Exception:
             try:
                 w.destroy()
@@ -294,22 +272,11 @@ class ControlNest:
         # Focus is deferred one beat so the window is actually mapped
         # before we ask for it (SetForegroundWindow fails on unmapped).
         try:
-            w.after(60, self._claim_foreground)
+            self._later(60, self._claim_foreground)
         except tk.TclError:
             pass
         self._start_fade()
         log.info("Nest opened @%s scale=%.2f", self._anchor, self._scale)
-
-    def _configure_ttk_styles(self):
-        """The shared CosmoTech theme is installed once on the UIHost
-        root; the Nest only re-asserts the DPI-scaled slider thumb."""
-        try:
-            install(self.win)
-            st = ttk.Style(self.win)
-            st.configure("Horizontal.TScale",
-                         sliderthickness=self._u(14))
-        except Exception:
-            pass
 
     def _claim_foreground(self):
         if not self.is_open:
@@ -374,47 +341,41 @@ class ControlNest:
             self._reduced_motion = nw.reduced_motion()
         return self._reduced_motion
 
-    def _position(self, w, keep=False):
-        """Measure content, then place via work-area math (physical px).
-
-        keep=True preserves a user-dragged position (view swaps rebuild
-        content); the rect is just re-fitted and clamped into the work
-        area under it. keep=False anchors at the tray interaction point.
-        """
-        try:
-            w.update_idletasks()
-        except tk.TclError:
-            return
+    def _position(self, w, work):
+        margin = self._u(8)
         pw = self._u(PANEL_W)
-        ph = max(self._u(MIN_H), int(w.winfo_reqheight()))
-        margin = self._u(10)
-        ref = (w.winfo_x(), w.winfo_y()) if keep else self._anchor
-        _mon, work = nw.monitor_work_area(*ref)
-        # cap height to the work area so low-res displays stay usable
-        max_h = max(self._u(MIN_H), work[3] - work[1] - 2 * margin)
-        if ph > max_h:
-            ph = max_h
-        if keep:
-            x, y = nw.clamp_inside(work, w.winfo_x(), w.winfo_y(), pw, ph)
-        else:
-            x, y = nw.place_for_cursor(self._anchor, pw, ph, margin=margin)
-        w.geometry(f"{pw}x{ph}{x:+d}{y:+d}")
-        self._placed = True
+        ph = min(self._u(PANEL_H), work[3]-work[1]-2*margin)
+        self._short = ph < self._u(550)
+        x, y = nw.place_for_cursor(self._anchor, pw, ph, margin=margin)
+        # Signs after '+' are absolute virtual desktop coordinates in Tk.
+        w.geometry(f"{pw}x{ph}+{x}+{y}")
 
     def close_window(self, interact: bool = True):
         if not self._is_open and self.win is None:
             return
         self._is_open = False
+        self._stop_audition()
         self._playground = None
         self._w = {}
+        self._chrome = {}
+        self._nav = {}
+        self._jumps = {}
         self._pv_photo = None
         self._shell = None
-        self._placed = False
         self._fg_lost_t = 0.0
         self._btn_prev = 0
         self._anim = None
+        self._canvas = self._scrollbar = None
+        self._pages = self._tabs = None
+        self._pv_rast = None
         self._exit_armed_until = 0.0
         if self.win is not None:
+            for job in self._jobs:
+                try:
+                    self.win.after_cancel(job)
+                except tk.TclError:
+                    pass
+            self._jobs.clear()
             try:
                 self.win.destroy()
             except Exception:
@@ -441,6 +402,8 @@ class ControlNest:
                 except Exception:
                     self._anim = None
         self._poll_click_away(now)
+        if not self.is_open:
+            return
         if now - self._last_sync_t >= self.SYNC_S:
             self._last_sync_t = now
             self._sync_if_stale()
@@ -451,8 +414,12 @@ class ControlNest:
                 now - self._last_pv_t >= self.PREVIEW_S:
             self._last_pv_t = now
             self._tick_preview()
+        if self._view == "den" and self.is_open and "playdates" in self._w:
+            self._w["playdates"].tick(now)
         if self._playground is not None and self.is_open:
             self._playground.tick(now)
+        if self._audition is not None:
+            self._audition.tick(now)
         if self._exit_armed_until and now > self._exit_armed_until:
             self._exit_armed_until = 0.0
             self._paint_exit_armed(False)
@@ -588,6 +555,7 @@ class ControlNest:
         if ver == self._seen_ver:
             return
         self._seen_ver = ver
+        self._reduced_motion = None
         snap = self._snap()
         self._last_snap = snap
         self._sync_home(snap)
@@ -600,47 +568,80 @@ class ControlNest:
         self._sync_if_stale()
 
     # -------------------------------------------------- window chrome
+    def _action(self, parent, text, command, **kwargs):
+        return Action(parent, text, command, scale=self._scale, **kwargs)
+
     def _build_window_chrome(self, parent):
-        hdr = tk.Frame(parent, bg=T.C_BG)
-        hdr.pack(fill="x", padx=self._u(14), pady=(self._u(12), 0))
-        mark = tk.Label(hdr, text=T.GLYPHS["diffy"], bg=T.C_BG,
-                        fg=T.C_ACCENT_HI, font=self._f(15, "semi"))
-        mark.pack(side="left", padx=(0, self._u(8)))
-        titles = tk.Frame(hdr, bg=T.C_BG)
-        titles.pack(side="left")
-        lbl_title = tk.Label(titles, text=APP_NAME, bg=T.C_BG, fg=T.C_TEXT,
-                             font=self._f(10.5, "semi"))
-        lbl_title.pack(anchor="w")
-        self._w["sub"] = tk.Label(titles, text="The Nest — living control",
-                                  bg=T.C_BG, fg=T.C_MUTED, font=self._f(7.5))
-        self._w["sub"].pack(anchor="w")
-        self._w["companion"] = tk.Label(titles, text="", bg=T.C_BG, fg=T.C_CYAN,
-                                        font=self._f(7), anchor="w")
-        self._w["companion"].pack(anchor="w")
-        # drag the undecorated panel by its header — every surface of it,
-        # including the title labels themselves
-        bind_drag(self.win,
-                  (hdr, mark, titles, lbl_title, self._w["sub"]))
+        u = self._u
+        self._chrome = {}
+        rail = tk.Frame(parent, bg=T.C_PANEL, width=u(RAIL_W))
+        rail.pack(side="left", fill="y")
+        rail.pack_propagate(False)
+        brand = tk.Frame(rail, bg=T.C_PANEL)
+        brand.pack(fill="x", padx=u(18), pady=u(10 if self._short else 18))
+        mark = tk.Label(brand, text="✦", font=self._f(18), bg=T.C_PANEL,
+                        fg=T.C_ACCENT_HI, bd=0, padx=0)
+        mark.pack(side="left")
+        logo = tk.Label(brand, text=APP_NAME, bg=T.C_PANEL, fg=T.C_TEXT,
+                        font=self._f(16, "semi"))
+        logo.pack(side="left", padx=u(6))
+        self._nav = {}
+        for i, section in enumerate(RAIL):
+            if i:
+                tk.Frame(rail, bg=T.C_BORDER, height=1).pack(
+                    fill="x", padx=u(22), pady=u(6 if self._short else 14))
+            for key, name in section:
+                b = self._action(rail, name, lambda v=key: self._show(v),
+                                 icon=key, kind="nav", align="left", size=14,
+                                 height=32 if self._short else 40)
+                b.pack(fill="x", padx=u(10), pady=u(1))
+                self._nav[key] = b
+        version = tk.Label(rail, text=f"v{__version__}", bg=T.C_PANEL,
+                           fg=T.C_MUTED, font=self._f(8.5))
+        version.pack(side="bottom", anchor="w", padx=u(20), pady=u(12))
+        self._chrome["version"] = version
 
-        self._w["btn_close"] = self._chrome_btn(hdr, T.GLYPHS["close"],
-                                                self._on_close)
-        self._w["btn_close"].pack(side="right")
-        self._w["btn_pin"] = self._chrome_btn(
-            hdr, T.GLYPHS["pin"], self._on_pin)
-        self._w["btn_pin"].pack(side="right", padx=(0, self._u(4)))
+        page = tk.Frame(parent, bg=T.C_BG)
+        page.pack(side="left", fill="both", expand=True)
+        hdr = tk.Frame(page, bg=T.C_BG)
+        hdr.pack(fill="x", padx=(u(20), u(12)), pady=(u(15), u(13)))
+        title = tk.Label(hdr, text="The Nest", bg=T.C_BG, fg=T.C_TEXT,
+                         font=self._f(15.5, "semi"), anchor="w")
+        title.pack(side="left", expand=True, fill="x")
+        self._chrome["title"] = title
+        bind_drag(self.win, (hdr, title, brand, logo, mark))
+        close = self._action(hdr, "", self.close_window, width=35, height=32,
+                             icon="close", kind="quiet")
+        close.pack(side="right")
+        self._chrome["btn_close"] = close
+        pin = self._action(hdr, "Pin", self._on_pin, width=82, height=32,
+                           icon="pin", kind="quiet")
+        pin.pack(side="right", padx=u(3))
+        self._chrome["btn_pin"] = pin
         self._paint_pin()
-        return hdr
+        self._pages = tk.Frame(page, bg=T.C_BG)
+        self._build_footer(page)
+        self._pages.pack(fill="both", expand=True)
+        # Bind at the toplevel so newly added rows scroll too. Native
+        # selectors and popdowns must keep their own wheel/arrow handling.
+        self.win.bind("<MouseWheel>", self._passthrough_wheel)
+        self.win.bind("<FocusIn>", self._reveal_focus, add="+")
+        for seq, n in (("<Prior>", -1), ("<Next>", 1)):
+            self.win.bind(seq, lambda e, step=n: self._canvas.yview_scroll(step, "pages"))
+        self.win.bind("<Alt-Left>", lambda e: self._show(HOME_VIEW))
 
-    def _chrome_btn(self, parent, glyph, cmd):
-        b = tk.Label(parent, text=glyph, bg=T.C_BG, fg=T.C_MUTED,
-                     font=self._f(10), padx=self._u(6), pady=self._u(2),
-                     cursor="hand2", takefocus=1,
-                     highlightthickness=1, highlightbackground=T.C_BG,
-                     highlightcolor=T.C_ACCENT)
-        b.bind("<Button-1>", lambda _e: cmd())
-        b.bind("<Return>", lambda _e: cmd())
-        _hover(b, T.C_BG, T.C_CARD_HI)
-        return b
+    def _reveal_focus(self, event):
+        canvas = self._canvas
+        w = event.widget
+        if canvas is None or not str(w).startswith(str(canvas) + "."):
+            return
+        top = w.winfo_rooty() - canvas.winfo_rooty()
+        bottom = top + w.winfo_height() - canvas.winfo_height()
+        if top < 0 or bottom > 0:
+            bounds = canvas.bbox("all")
+            if bounds and bounds[3]:
+                y = canvas.canvasy(0) + (top - 6 if top < 0 else bottom + 6)
+                canvas.yview_moveto(y / bounds[3])
 
     def _on_pin(self):
         self._pinned = not self._pinned
@@ -654,71 +655,43 @@ class ControlNest:
         self._paint_pin()
 
     def _paint_pin(self):
-        b = self._w.get("btn_pin")
-        if b is None:
-            return
-        b.configure(fg=T.C_CYAN if self._pinned else T.C_MUTED)
+        self._chrome["btn_pin"].display(
+            text="Pinned" if self._pinned else "Pin", active=self._pinned,
+            icon="unpin" if self._pinned else "pin")
 
-    def _on_close(self):
-        self.close_window()
+    def show_companions(self):
+        if self.is_open:
+            self._show("companions")
 
-    # ------------------------------------------------------------ views
     def _show(self, view: str):
-        """Swap the content region to `view`; header+footer persist.
-
-        Pack order matters: header (top) → divider → footer (bottom) →
-        scrollable body (fill). The footer is packed *before* the body so
-        it can never be squeezed out when the panel is height-capped.
-        """
+        """Replace just the page. Navigation, footer and placement persist."""
+        self._stop_audition()
         self._playground = None
         view = VIEW_ALIASES.get(view, view)
+        landing = SUB_NAV[view][0] if view in SUB_NAV else view
+        if landing not in self._nav:
+            view = landing = HOME_VIEW
         self._view = view
-        shell = self._shell if self._shell is not None else self.win
-        for ch in shell.winfo_children():
-            ch.destroy()
-        self._w = {}
-        self._canvas = None
-        self._scrollbar = None
-
-        self._build_window_chrome(shell)
-        tk.Frame(shell, bg=T.C_BORDER, height=1).pack(
-            fill="x", padx=self._u(14), pady=(self._u(8), 0))
-        self._build_footer(shell)
-
-        body = self._scrollable(shell)
+        for child in self._pages.winfo_children():
+            child.destroy()
+        self._w = dict(self._chrome)
+        self._jumps = {}
+        self._pv_photo = None
+        self._exit_armed_until = 0
+        self._paint_exit_armed(False)
+        for key, btn in self._nav.items():
+            btn.display(active=key == landing)
+        self._w["title"].configure(text="The Nest")
+        self._tabs = tk.Frame(self._pages, bg=T.C_BG)
+        self._tabs.pack(fill="x")
+        body = self._scrollable(self._pages)
         if view == HOME_VIEW:
             self._build_home(body)
         else:
-            builder = getattr(self, f"_view_{view}", None)
-            if builder is not None:
-                builder(body)
-            nav = SUB_NAV.get(view)
-            if nav is not None and "sub" in self._w:
-                # breadcrumb — the panel always names its hub
-                self._w["sub"].configure(text=nav[1])
-        _wheel_chain(self._canvas, self._canvas)
-        if self._scrollbar is not None:
-            self._scrollbar.bind("<MouseWheel>", self._passthrough_wheel)
-
-        # A Canvas never propagates its embedded frame's natural size —
-        # without this the panel sits at MIN_H and every view scrolls,
-        # which is exactly the ~950px forced-scroll Home defect. Request
-        # the real content height; _position still caps to the work area
-        # and the overlay scrollbar appears only when truly needed.
-        if self._canvas is not None:
-            try:
-                shell.update_idletasks()
-                need = body.winfo_reqheight()
-                if need:
-                    self._canvas.configure(height=need)
-            except tk.TclError:
-                pass
-
-        self._seen_ver = -1
-        self._sync_if_stale()
-        # measure+place after rebuild so the panel hugs its content;
-        # keep the current position when this was a mid-session rebuild
-        self._position(self.win, keep=self._placed)
+            getattr(self, f"_view_{view}")(body)
+        tk.Frame(body, bg=T.C_BG, height=self._u(14)).pack(fill="x")
+        self._refresh_all()
+        self.win.update_idletasks()
 
     def _scrollable(self, w) -> tk.Frame:
         """Canvas+inner frame with mouse-wheel support; returns content.
@@ -728,10 +701,10 @@ class ControlNest:
         rewrap jitter, no oscillation, no clipped-and-shifting rows.
         """
         wrap = tk.Frame(w, bg=T.C_BG)
-        wrap.pack(fill="both", expand=True)
+        wrap.pack(fill="both", expand=True, padx=self._u(6))
         canv = tk.Canvas(wrap, bg=T.C_BG, highlightthickness=0, bd=0)
         vsb = ttk.Scrollbar(wrap, orient="vertical", command=canv.yview,
-                            style="Vertical.TScrollbar")
+                            style="Nest.Vertical.TScrollbar")
         canv.configure(yscrollcommand=vsb.set)
         canv.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(canv, bg=T.C_BG)
@@ -740,9 +713,7 @@ class ControlNest:
         def _cfg(_e=None):
             canv.configure(scrollregion=canv.bbox("all"))
             canv.itemconfigure(win_id, width=canv.winfo_width())
-        inner.bind("<Configure>", _cfg)
-        canv.bind("<Configure>", lambda e: canv.itemconfigure(
-            win_id, width=e.width))
+        canv.bind("<Configure>", _cfg)
         self._canvas = canv
         self._scrollbar = vsb
 
@@ -761,283 +732,144 @@ class ControlNest:
             _upd_vsb()
         inner.bind("<Configure>", _on_inner_cfg)
         canv.bind("<Map>", _upd_vsb)
+        canv.bind("<Configure>", _upd_vsb, add="+")
         return inner
 
     def _section(self, parent, text):
         fr = tk.Frame(parent, bg=T.C_BG)
         fr.pack(fill="x", padx=self._u(14), pady=(self._u(12), self._u(6)))
-        tk.Frame(fr, bg=T.C_ACCENT, width=3,
-                 height=self._u(13)).pack(side="left",
-                                          padx=(0, self._u(7)))
-        tk.Label(fr, text=text.upper(), bg=T.C_BG, fg=T.C_ACCENT_HI,
-                 font=self._f(8.5, "semi")).pack(side="left")
+        tk.Label(fr, text=text, bg=T.C_BG, fg=T.C_TEXT, anchor="w",
+                 wraplength=self._u(PAGE_W - 54), justify="left",
+                 font=self._f(10.5, "semi")).pack(side="left")
         return fr
 
     def _muted(self, parent, text, pady=(0, 0)):
         lb = tk.Label(parent, text=text, bg=T.C_BG, fg=T.C_MUTED,
-                      font=self._f(7.5), anchor="w", justify="left",
-                      wraplength=self._u(PANEL_W - 40))
+                      font=self._f(9.5), anchor="w", justify="left",
+                      wraplength=self._u(PAGE_W - 52))
         lb.pack(fill="x", padx=self._u(14), pady=pady)
         return lb
 
     # ------------------------------------------------------------ HOME
     def _build_home(self, body):
-        self._build_status_card(body)
-        self._build_quick_actions(body)
-        self._build_modes(body)
-        self._build_categories(body)
-        self._build_surprise(body)
-        self._after_build_hooks(body)
+        u = self._u
+        hero = tk.Canvas(body, bg=T.C_BG, bd=0, highlightthickness=0,
+                         width=u(PAGE_W-42), height=u(184))
+        hero.pack(pady=(u(2), 0))
+        self._w["pv_canvas"] = hero
+        self._w["scene"] = hero.create_image(0, 0, anchor="nw")
+        self._w["live"] = hero.create_image(0, 0, anchor="center")
+        for key, y, size, color in (("state", 26, 9.5, T.C_OK),
+                                    ("name", 64, 23, T.C_TEXT),
+                                    ("substate", 97, 10, "#D4D4F1")):
+            self._w[key] = hero.create_text(
+                u(22), u(y), text="", anchor="w", fill=color,
+                font=self._f(size, "semi" if key != "substate" else "normal"))
+        meet = self._action(hero, "Meet the three", self.show_companions,
+                            width=164, height=35, kind="primary",
+                            icon="companions", bg="#191A38")
+        hero.create_window(u(22), u(145), window=meet, anchor="w")
+        self._w["meet"] = meet
 
-    def _build_status_card(self, parent):
-        card = tk.Frame(parent, bg=T.C_CARD,
-                        highlightthickness=1,
-                        highlightbackground=T.C_BORDER)
-        card.pack(fill="x", padx=self._u(14), pady=(self._u(10), 0))
-        inner = tk.Frame(card, bg=T.C_CARD)
-        inner.pack(fill="x", padx=self._u(10), pady=self._u(8))
+        # No names, stories or favorite games on Home. Open the private Den
+        # for the actual question and the owner's choices.
+        self._w["request"] = self._action(
+            body, "", lambda: self.show_den_story("Playdates"), height=36,
+            icon="companions", size=13, kind="primary")
 
-        pv = self._u(64)
-        self._w["pv_canvas"] = tk.Canvas(
-            inner, width=pv, height=pv, bg=T.C_CARD,
-            highlightthickness=0, bd=0)
-        self._w["pv_canvas"].pack(side="left", padx=(0, self._u(10)))
-        if self._pv_rast is None:
-            self._pv_rast = Rasterizer(64, res_scale=2, effects=2,
-                                       trail=False)
-
-        right = tk.Frame(inner, bg=T.C_CARD)
-        right.pack(side="left", fill="both", expand=True)
-        self._w["state"] = tk.Label(right, text="—", bg=T.C_CARD,
-                                    fg=T.C_TEXT, font=self._f(10, "semi"),
-                                    anchor="w")
-        self._w["state"].pack(fill="x")
-        self._w["substate"] = tk.Label(right, text="", bg=T.C_CARD,
-                                       fg=T.C_MUTED, font=self._f(7.5),
-                                       anchor="w")
-        self._w["substate"].pack(fill="x")
-        self._w["journal_preview"] = tk.Label(
-            right, text="", bg=T.C_CARD, fg=T.C_CYAN, font=self._f(7.5),
-            anchor="w", justify="left", wraplength=self._u(210),
-            cursor="hand2")
-        self._w["journal_preview"].pack(fill="x", pady=(self._u(2), self._u(6)))
-        self._w["journal_preview"].bind("<Button-1>", lambda _e: self._show("journal"))
-
+        vitals = self._w["vitals"] = tk.Frame(body, bg=T.C_BG)
+        vitals.pack(fill="x", padx=u(14), pady=(u(12), u(6)))
+        vitals.columnconfigure((0, 1, 2), weight=1, uniform="vitals")
         self._w["bars"] = {}
-        for key, label in (("energy", "Energy"), ("comfort", "Comfort"),
-                           ("engagement", "Engaged")):
-            row = tk.Frame(right, bg=T.C_CARD)
-            row.pack(fill="x", pady=self._u(1))
-            tk.Label(row, text=label, bg=T.C_CARD, fg=T.C_MUTED,
-                     font=self._f(7), width=7,
-                     anchor="w").pack(side="left")
-            track = tk.Frame(row, bg=T.C_RAISED, height=self._u(5))
-            track.pack(side="left", fill="x", expand=True,
-                       padx=(self._u(6), 0), pady=self._u(3))
-            track.pack_propagate(False)
-            fill = tk.Frame(track, bg=T.C_CYAN)
-            fill.place(relheight=1.0, relwidth=0.0)
-            self._w["bars"][key] = fill
+        for i, (key, color) in enumerate((("energy", "#F9BC91"),
+                                          ("comfort", T.C_OK),
+                                          ("engagement", T.C_ACCENT_HI))):
+            cell = tk.Frame(vitals, bg=T.C_BG)
+            cell.grid(row=0, column=i, sticky="ew",
+                      padx=(u(9) if i else 0, u(9) if i < 2 else 0))
+            line = tk.Frame(cell, bg=T.C_BG)
+            line.pack(fill="x", pady=(0, u(4)))
+            tk.Label(line, text=key.title(), font=self._f(9.5),
+                     bg=T.C_BG, fg=T.C_MUTED).pack(side="left")
+            pct = tk.Label(line, font=self._f(9, "semi"), bg=T.C_BG, fg=color)
+            pct.pack(side="right")
+            track = tk.Frame(cell, bg=T.C_CARD_HI, height=u(4))
+            track.pack(fill="x")
+            fill = tk.Frame(track, bg=color)
+            fill.place(relheight=1., relwidth=0.)
+            self._w["bars"][key] = (fill, pct)
 
-    def _build_quick_actions(self, parent):
-        self._section(parent, "Quick actions")
-        grid = tk.Frame(parent, bg=T.C_BG)
-        grid.pack(fill="x", padx=self._u(14))
-        grid.columnconfigure((0, 1), weight=1, uniform="qa")
-
-        self._w["qa"] = {}
-        actions = [
-            ("pause", "Pause", "pause", self._act_pause),
-            ("hide", "Hide", "eye", self._act_hide),
-            ("trails", "Trails", "trails", self._act_trails),
-            ("studio", "Trail Studio", "studio", self._act_studio),
-        ]
-        for i, (key, label, glyph, cmd) in enumerate(actions):
-            b = tk.Label(grid, text="", bg=T.C_CARD, fg=T.C_TEXT,
-                         font=self._f(8.5), cursor="hand2",
-                         pady=self._u(8), takefocus=1,
-                         highlightthickness=1,
-                         highlightbackground=T.C_BORDER,
-                         highlightcolor=T.C_ACCENT)
-            b.grid(row=i // 2, column=i % 2, sticky="nsew",
-                   padx=(0 if i % 2 == 0 else self._u(6), 0),
-                   pady=(0, self._u(6)))
-            b.bind("<Button-1>", lambda _e, c=cmd: c())
-            b.bind("<Return>", lambda _e, c=cmd: c())
-            b.bind("<space>", lambda _e, c=cmd: c())
-            _hover(b, T.C_CARD, T.C_CARD_HI)
-            self._w["qa"][key] = (b, label, glyph)
-
-    def _act_pause(self):
-        self.bridge.toggle_pause()
-    def _act_hide(self):
-        self.bridge.toggle_hidden()
-    def _act_trails(self):
-        self.bridge.toggle_trails()
-    def _act_studio(self):
-        self.bridge.open_trail_studio()
-
-    def _build_modes(self, parent):
-        self._section(parent, "Creature mode")
-        # 2x2 uniform grid — a side-packed row of four Tiles overflows:
-        # each requests ~160px (140px wrap + padding) against ~356px of
-        # content width, so Focus/Rest clipped off the panel's right edge.
-        grid = tk.Frame(parent, bg=T.C_BG)
-        grid.pack(fill="x", padx=self._u(14))
-        grid.columnconfigure((0, 1), weight=1, uniform="modes")
+        self._section(body, "Mode")
+        grid = self._action_grid(body)
         self._w["modes"] = {}
         for i, name in enumerate(QUICK_MODE_NAMES):
-            spec = QUICK_MODES[name]
-            t = Tile(grid, MODE_GLYPHS.get(name, ""), spec["label"],
-                     spec["desc"], lambda n=name: self._pick_mode(n),
-                     scale=self._scale,
-                     font_title=self._f(8.5, "semi"),
-                     font_desc=self._f(6.8))
-            t.grid(row=i // 2, column=i % 2, sticky="nsew",
-                   padx=(0 if i % 2 == 0 else self._u(6), self._u(6)),
-                   pady=(0, self._u(6)))
-            self._w["modes"][name] = t
-        self._muted(parent, "A live overlay — your personality is kept "
-                            "safe underneath.", pady=(self._u(4), 0))
+            mode = self._action(grid, QUICK_MODES[name]["label"],
+                                lambda n=name: self._pick_mode(n), icon=name,
+                                height=44, size=14)
+            mode.grid(row=0, column=i, sticky="ew", padx=(u(7) if i else 0, 0))
+            self._w["modes"][name] = mode
+        self._w["mode_desc"] = self._muted(body, "", pady=(u(5), 0))
+
+        section = self._section(body, "Quick actions")
+        self._w["btn_revert"] = self._action(
+            section, "Undo shuffle", self._do_revert, width=126, height=26,
+            kind="quiet", icon="undo")
+        grid = self._action_grid(body)
+        self._w["qa"] = {}
+        for i, (key, text, cmd) in enumerate((
+                ("pause", "Pause", lambda: self.bridge.toggle_pause()),
+                ("hide", "Hide", lambda: self.bridge.toggle_hidden()),
+                ("trails", "Trails", lambda: self.bridge.toggle_trails()),
+                ("surprise", "Shuffle", self._do_surprise))):
+            b = self._action(grid, text, cmd, icon=key, height=38)
+            b.grid(row=0, column=i, sticky="ew", padx=(u(7) if i else 0, 0))
+            self._w["qa"][key] = b
+        self._w["companion"] = self._muted(body, "", pady=(u(13), 0))
+        self._w["journal_preview"] = self._link_row(
+            body, "", lambda: self._show("journal"))
+
+    def _action_grid(self, parent):
+        grid = tk.Frame(parent, bg=T.C_BG)
+        grid.pack(fill="x", padx=self._u(14))
+        grid.columnconfigure((0, 1, 2, 3), weight=1, uniform="controls")
+        return grid
 
     def _pick_mode(self, name):
         self.bridge.set_quick_mode(name)
-
-    def _build_categories(self, parent):
-        """Four primary hubs as a 2x2 tile grid — one click from home."""
-        self._section(parent, "Configure")
-        grid = tk.Frame(parent, bg=T.C_BG)
-        grid.pack(fill="x", padx=self._u(14))
-        grid.columnconfigure((0, 1), weight=1, uniform="hubs")
-        for i, (landing, title, glyph, blurb) in enumerate(HUBS):
-            t = Tile(grid, glyph, title, blurb,
-                     lambda v=landing: self._show(v),
-                     scale=self._scale,
-                     font_title=self._f(8.5, "semi"),
-                     font_desc=self._f(6.8))
-            t.grid(row=i // 2, column=i % 2, sticky="nsew",
-                   padx=(0 if i % 2 == 0 else self._u(6), self._u(6)),
-                   pady=(0, self._u(6)))
+        self._refresh_all()
 
     def _passthrough_wheel(self, e):
-        c = getattr(self, "_canvas", None)
-        if c is not None:
-            c.yview_scroll(int(-e.delta / 120), "units")
+        if isinstance(e.widget, (ttk.Combobox, tk.Text, tk.Listbox)):
+            return
+        if self._canvas is not None and e.delta:
+            steps = max(1, round(abs(e.delta)/120))
+            self._canvas.yview_scroll(-steps if e.delta > 0 else steps, "units")
         return "break"
-
-    def _build_surprise(self, parent):
-        row = tk.Frame(parent, bg=T.C_BG)
-        row.pack(fill="x", padx=self._u(14), pady=(self._u(8), 0))
-        b = tk.Label(row, text=f"{T.GLYPHS['surprise']}  Surprise me",
-                     bg=T.C_CARD, fg=T.C_ACCENT_HI, font=self._f(9, "semi"),
-                     padx=self._u(10), pady=self._u(7), cursor="hand2",
-                     takefocus=1, highlightthickness=1,
-                     highlightbackground=T.C_BORDER,
-                     highlightcolor=T.C_ACCENT)
-        b.pack(side="left", fill="x", expand=True)
-        b.bind("<Button-1>", lambda _e: self._do_surprise())
-        b.bind("<Return>", lambda _e: self._do_surprise())
-        _hover(b, T.C_CARD, T.C_CARD_HI)
-        self._w["btn_revert"] = tk.Label(
-            row, text="Revert", bg=T.C_CARD, fg=T.C_MUTED,
-            font=self._f(9), padx=self._u(10), pady=self._u(7),
-            cursor="hand2", takefocus=1,
-            highlightthickness=1, highlightbackground=T.C_BORDER,
-            highlightcolor=T.C_ACCENT)
-        self._w["btn_revert"].bind("<Button-1>",
-                                   lambda _e: self._do_revert())
-        self._w["btn_revert"].bind("<Return>",
-                                   lambda _e: self._do_revert())
-        _hover(self._w["btn_revert"], T.C_CARD, T.C_CARD_HI)
-        self._sync_surprise_row()
 
     def _do_surprise(self):
         try:
-            self._surprise_info = self.bridge.surprise()
+            self.bridge.surprise()
         except Exception as e:
             log.warning("surprise failed: %s", e)
-        self._sync_surprise_row()
         self._refresh_all()
 
     def _do_revert(self):
-        if self.bridge.revert_surprise():
-            self._surprise_info = None
-        self._sync_surprise_row()
+        self.bridge.revert_surprise()
         self._refresh_all()
 
-    def _sync_surprise_row(self):
-        b = self._w.get("btn_revert")
-        if b is None:
-            return
-        if self.bridge.can_revert_surprise:
-            b.pack(side="right", padx=(self._u(6), 0))
-        else:
-            b.pack_forget()
-
-    def _after_build_hooks(self, body):
-        """Bind mouse wheel anywhere inside the panel content (home has
-        no scroll canvas on its own — nothing to wire then)."""
-        if self._canvas is not None:
-            _wheel_chain(body, self._canvas)
-
-    # --------------------------------------------------------- footer
     def _build_footer(self, w):
-        ftr = tk.Frame(w, bg=T.C_PANEL,
-                       highlightthickness=1,
-                       highlightbackground=T.C_BORDER)
-        ftr.pack(fill="x", side="bottom")
-        tk.Label(ftr, text=f"v{__version__}", bg=T.C_PANEL, fg=T.C_MUTED,
-                 font=self._f(7.5)).pack(side="left", padx=self._u(12),
-                                        pady=self._u(7))
-        self._w["btn_exit"] = tk.Label(
-            ftr, text="Exit Dïffy", bg=T.C_PANEL, fg=T.C_DANGER,
-            font=self._f(8, "semi"), padx=self._u(8), pady=self._u(4),
-            cursor="hand2", takefocus=1,
-            highlightthickness=1, highlightbackground=T.C_PANEL,
-            highlightcolor=T.C_ACCENT)
-        self._w["btn_exit"].pack(side="right", padx=self._u(8))
-        self._w["btn_exit"].bind("<Button-1>", lambda _e: self._on_exit())
-        self._w["btn_exit"].bind("<Return>", lambda _e: self._on_exit())
-        cfg = tk.Label(ftr, text="Config", bg=T.C_PANEL, fg=T.C_MUTED,
-                       font=self._f(8), padx=self._u(8), pady=self._u(4),
-                       cursor="hand2", takefocus=1,
-                       highlightthickness=1, highlightbackground=T.C_PANEL,
-                       highlightcolor=T.C_ACCENT)
-        cfg.pack(side="right")
-        cfg.bind("<Button-1>", lambda _e: self.bridge.open_config_folder())
-        cfg.bind("<Return>", lambda _e: self.bridge.open_config_folder())
-        _hover(cfg, T.C_PANEL, T.C_CARD_HI)
-        chat = tk.Label(ftr, text="Chat", bg=T.C_PANEL, fg=T.C_ACCENT_HI,
-                        font=self._f(8, "semi"), padx=self._u(8), pady=self._u(4),
-                        cursor="hand2", takefocus=1, highlightthickness=1,
-                        highlightbackground=T.C_PANEL, highlightcolor=T.C_ACCENT)
-        chat.pack(side="right")
-        chat.bind("<Button-1>", lambda _e: self._open_conversation())
-        chat.bind("<Return>", lambda _e: self._open_conversation())
-        chat.bind("<space>", lambda _e: self._open_conversation())
-        self._w["btn_chat"] = chat
-        _hover(chat, T.C_PANEL, T.C_CARD_HI)
-        journal = tk.Label(ftr, text="Journal", bg=T.C_PANEL, fg=T.C_ACCENT_HI,
-                           font=self._f(8, "semi"), padx=self._u(8), pady=self._u(4),
-                           cursor="hand2", takefocus=1, highlightthickness=1,
-                           highlightbackground=T.C_PANEL, highlightcolor=T.C_ACCENT)
-        journal.pack(side="right")
-        journal.bind("<Button-1>", lambda _e: self._show("journal"))
-        journal.bind("<Return>", lambda _e: self._show("journal"))
-        journal.bind("<space>", lambda _e: self._show("journal"))
-        _hover(journal, T.C_PANEL, T.C_CARD_HI)
-        if self._view != HOME_VIEW:
-            back = tk.Label(ftr, text=f"{T.GLYPHS['back']} Back",
-                            bg=T.C_PANEL, fg=T.C_CYAN, font=self._f(8, "semi"),
-                            padx=self._u(8), pady=self._u(4),
-                            cursor="hand2", takefocus=1,
-                            highlightthickness=1,
-                            highlightbackground=T.C_PANEL,
-                            highlightcolor=T.C_ACCENT)
-            back.pack(side="left")
-            back.bind("<Button-1>", lambda _e: self._show(HOME_VIEW))
-            back.bind("<Return>", lambda _e: self._show(HOME_VIEW))
-            _hover(back, T.C_PANEL, T.C_CARD_HI)
+        u = self._u
+        ftr = tk.Frame(w, bg=T.C_BG)
+        ftr.pack(fill="x", side="bottom", padx=u(18), pady=u(12))
+        tk.Frame(w, bg=T.C_BORDER, height=1).pack(fill="x", side="bottom")
+        for key, name, command, width, kind in (
+                ("chat", "Chat", self._open_conversation, 96, "primary"),
+                ("studio", "Trail Studio", lambda: self.bridge.open_trail_studio(), 130, "quiet"),
+                ("config", "Config", lambda: self.bridge.open_config_folder(), 96, "quiet"),
+                ("exit", "Exit Dïffy", self._on_exit, 132, "exit")):
+            b = self._action(ftr, name, command, width=width, kind=kind, icon=key)
+            b.pack(side="right" if key == "exit" else "left", padx=u(2))
+            self._chrome["btn_"+key] = b
 
     def _open_conversation(self):
         self.close_window(interact=False)
@@ -1056,61 +888,111 @@ class ControlNest:
     def _paint_exit_armed(self, armed):
         b = self._w.get("btn_exit")
         if b is not None:
-            b.configure(
-                text="Confirm exit?" if armed else "Exit Dïffy",
-                fg="#FFFFFF" if armed else T.C_DANGER,
-                bg=T.C_DANGER if armed else T.C_PANEL)
+            b.display(text="Confirm exit" if armed else "Exit Dïffy", active=armed)
 
-    # ------------------------------------------------------------ sync
     def _sync_home(self, s):
-        if not self.is_open:
-            return
         w = self._w
-        if "state" in w:
-            st = s.get("state_label", "—")
-            if s.get("paused"):
-                st = "Paused"
-            elif s.get("hidden"):
-                st = "Hidden"
-            w["state"].configure(text=st)
-            mode = s.get("quick_mode", "roam")
-            sub = []
-            if mode != "roam":
-                sub.append(f"mode: {mode}")
-            if s.get("fps_measured"):
-                sub.append(f"{s['fps_measured']:.0f} fps")
-            w["substate"].configure(text=" · ".join(sub))
-            if "journal_preview" in w:
-                w["journal_preview"].configure(text=s.get("journal_preview") or "")
-            if "companion" in w:
-                w["companion"].configure(text=s.get("companion_status", ""))
+        fps = s.get("fps_measured")
+        w["version"].configure(text=f"v{__version__}" + (f"   ·   {fps:.0f} fps" if fps else ""))
+        plans = self.bridge.playdate_plans() if hasattr(self.bridge, "playdate_plans") else ()
+        if "den" in self._nav:
+            due = plans and plans[0].status == "Time to play"
+            self._nav["den"].display(text="The Den   ·   Now" if due else "The Den")
+        if "pv_canvas" not in w:
+            return
+        prompt = w["request"]
+        wish = self.bridge.playdate_wish() if hasattr(self.bridge, "playdate_wish") else None
+        if plans or wish:
+            if plans and (not wish or plans[0].status != "Planned"):
+                label = {"Time to play": "It’s time for our playdate!",
+                         "Starting soon": "Our playdate starts soon",
+                         "Passed": "We missed a playdate   ·   Pick another time?",
+                         "Planned": "We have a playdate planned"}[plans[0].status]
+                prompt.display(text=label + "   ·   Open the Den")
+            else:
+                line = "Zi and I miss a friend" if wish.zi else "I miss a friend"
+                prompt.display(text=line + "   ·   Could we plan a playdate?")
+            if not prompt.winfo_manager():
+                prompt.pack(before=w["vitals"], fill="x", padx=self._u(14), pady=(self._u(6), 0))
+        elif prompt.winfo_manager():
+            prompt.pack_forget()
+        hero = w["pv_canvas"]
+        creature = s.get("creature") or {}
+        key = creature.get("species")
+        preview = self.bridge.get("den.form") if self.bridge.get("den.enabled", False) else None
+        affinity = key or preview
+        look = portraits.appearance(s.get("theme"), s.get("n_outer")) if key else None
+        if ("sky" not in w or affinity != w.get("affinity") or key != w.get("species")
+                or look != w.get("look")):
+            w["look"] = look
+            w["affinity"] = affinity
+            w["species"] = key
+            args = (affinity, self._u(PAGE_W-42), self._u(184), T.C_BG)
+            w["sky"] = portraits.photo(hero, portraits.scene(*args, wide=True, look=look))
+            hero.itemconfigure(w["scene"], image=w["sky"])
+            w.pop("backdrop", None)
+            hero.itemconfigure(w["live"], image="")
+            w["meet"].display(text="My companion" if key else "Meet the three")
+        state = ("Paused" if s.get("paused") else "Hidden" if s.get("hidden")
+                 else s.get("state_label") or "Here with you")
+        name = creature.get("name") or APP_NAME
+        persona = str(s.get("personality", "playful")).capitalize()
+        detail = (creature.get("form_name") or key.title()) if key else (f"{preview.title()} preview" if preview
+                                          else str(s.get("theme", "cosmos")).capitalize())
+        for field, text, width in (("state", "●  " + state, 256),
+                                   ("name", name, 252),
+                                   ("substate", f"{persona}    ·    {detail}", 260)):
+            hero.itemconfigure(w[field], text=text)
+            if hero.bbox(w[field])[2] > self._u(width+22):
+                # Keep the text off the creature even with a long custom name.
+                import tkinter.font as tkfont
+                f = tkfont.Font(root=hero, font=hero.itemcget(w[field], "font"))
+                while text and f.measure(text+"…") > self._u(width):
+                    text = text[:-1]
+                hero.itemconfigure(w[field], text=text+"…")
         ctx = s.get("ctx") or {}
-        for k, fill in w.get("bars", {}).items():
-            fill.place(relwidth=float(ctx.get(k, 0.0) if ctx else 0.0))
-        qa = w.get("qa", {})
-        if "pause" in qa:
-            b, _, _g = qa["pause"]
-            b.configure(text=("▶  Resume" if s.get("paused")
-                              else "⏸  Pause"))
-        if "hide" in qa:
-            b, _, _g = qa["hide"]
-            b.configure(text=("◉  Show" if s.get("hidden")
-                              else "◉  Hide"))
-        if "trails" in qa:
-            b, _, _g = qa["trails"]
-            on = s.get("trails_enabled")
-            b.configure(text=("✦  Trails on" if on else "✦  Trails off"),
-                        fg=T.C_CYAN if on else T.C_MUTED)
-        if "studio" in qa:
-            b, _, _g = qa["studio"]
-            b.configure(text="▤  Trail Studio")
-        for name, t in w.get("modes", {}).items():
-            t.set(name == s.get("quick_mode"))
+        for k, (fill, pct) in w["bars"].items():
+            value = max(0., min(1., float(ctx.get(k, 0.))))
+            if value:
+                fill.place(relheight=1., relwidth=value)
+            else:
+                fill.place_forget()
+            pct.configure(text=f"{value:.0%}" if k in ctx else "—")
+        qa = w["qa"]
+        paused, hidden = s.get("paused"), s.get("hidden")
+        qa["pause"].display(text="Resume" if paused else "Pause",
+                            icon="resume" if paused else "pause", active=bool(paused))
+        qa["hide"].display(text="Show" if hidden else "Hide",
+                           icon="show" if hidden else "hide", active=bool(hidden))
+        trails = bool(s.get("trails_enabled"))
+        qa["trails"].display(text="Trails on" if trails else "Trails off", active=trails)
+        if getattr(self.bridge, "can_revert_surprise", False):
+            w["btn_revert"].pack(side="right")
+        else:
+            w["btn_revert"].pack_forget()
+        mode = s.get("quick_mode", "roam")
+        for name, t in w["modes"].items():
+            t.display(active=name == mode)
+        w["mode_desc"].configure(text=QUICK_MODES.get(mode, QUICK_MODES["roam"])["desc"])
+        status = (s.get("companion_status") or "").replace(". · ", "  ·  ")
+        w["companion"].configure(text=status)
+        preview = s.get("journal_preview")
+        if preview and s.get("journal_count"):
+            w["journal_preview"].configure(text=preview + "  ›")
+            w["journal_preview"].pack(fill="x", padx=self._u(14))
+        else:
+            w["journal_preview"].pack_forget()
 
     def _tick_status(self):
         s = self._snap()
         self._last_snap = s
         self._sync_home(s)
+        if self._view == "companions" and self._w.get("identity"):
+            self._sync_companion_story(s)
+        if self._view == "den":
+            den = self.bridge.den_state()
+            if den != self._w.get("den_last"):
+                self._sync_den(s, den)
         line = self._w.get("duet_line")
         if line is not None:
             # Gesture phases change without a settings-version bump.
@@ -1137,74 +1019,79 @@ class ControlNest:
         return f"Learning on · {n} records kept{q}"
 
     def _tick_preview(self):
-        """Live creature portrait — one small raster from the real sim
-        snapshot, fitted to the card. Not a second simulation."""
-        canv = self._w.get("pv_canvas")
-        if canv is None or self._pv_rast is None:
-            return
-        app = self.bridge.app
-        if app is None or app.sim is None:
+        """Composite only the live creature's square onto the cached sky."""
+        w = self._w
+        hero = w.get("pv_canvas")
+        read = getattr(self.bridge, "live_portrait", None)
+        if hero is None or read is None or self._reduce_motion():
             return
         try:
-            snap = dict(app.sim.snapshot())
-        except Exception:
-            return
-        pv = 64
-        try:
-            br = max(float(snap.get("body_radius", 20.0)), 8.0)
-            k = (pv * 0.36) / (br * 1.74)     # fit ring+core into card
+            portrait = read()
+            if portrait is None:
+                return
+            snapshot, theme, opacity = portrait
+            snap = dict(snapshot)
+            pv = self._u(66)*2
+            if "backdrop" not in w:
+                width, height = self._u(PAGE_W-42), self._u(184)
+                x, y = int(width*.742), int(height*.438)
+                sky = portraits.scene(w["affinity"], width, height, T.C_BG,
+                                      wide=True, body=False)
+                w["backdrop"] = sky[y-pv//2:y+pv//2, x-pv//2:x+pv//2].astype(np.float32)
+                # Ease out the long tail of the rasterizer's glow before
+                # the edge of the live patch. Keep the orbit in front.
+                uv = (np.arange(pv, dtype=np.float32)-pv/2)/height
+                u, v = uv, uv[:, None]
+                w["fade"] = np.clip((.34-np.hypot(u,v))*12, 0, 1)[..., None]
+                ring = np.hypot(u-.29*v, (v+.29*u)*3.85)
+                thread = np.clip(1.05-abs(ring-.38)*height*.52, 0, 1)
+                w["orbit"] = (thread*.6*(v+.29*u>0))[..., None]
+                # The backing plate also replaces the static portrait
+                # outside the square, so no part of a second orb remains.
+                w["sky"] = portraits.photo(hero, sky)
+                hero.itemconfigure(w["scene"], image=w["sky"])
+                hero.coords(w["live"], x, y)
+                self._pv_rast = Rasterizer(pv, res_scale=2, effects=2, trail=False)
+            br = max(float(snap.get("body_radius", 20.0)), 8.)
+            k = pv*.094/br
             c = np.asarray(snap["center"], dtype=np.float32)
-            snap["pos"] = (np.asarray(snap["pos"]) - c) * k + pv / 2.0
-            snap["vel"] = np.asarray(snap["vel"]) * k
-            snap["center"] = np.array([pv / 2.0, pv / 2.0],
-                                      dtype=np.float32)
-            snap["radius"] = np.asarray(snap["radius"]) * k
-            self._pv_rast.set_theme(
-                str(app.cfg.get("render.theme", "cosmos")))
-            self._pv_rast.opacity = float(
-                getattr(app.raster, "opacity", 0.92))
+            snap["pos"] = (np.asarray(snap["pos"]) - c)*k + pv/2
+            snap["vel"] = np.asarray(snap["vel"])*k
+            snap["center"] = np.array([pv/2, pv/2], dtype=np.float32)
+            snap["radius"] = np.asarray(snap["radius"])*k
+            self._pv_rast.set_theme(theme)
+            self._pv_rast.opacity = opacity
             frame = np.zeros((pv, pv, 4), dtype=np.uint8)
-            self._pv_rast.render(frame, snap, (0.0, 0.0),
-                                 dt=0.14, debug=False)
-            rgb = frame[..., [2, 1, 0]].astype(np.float32) / 255.0
-            a = frame[..., 3:4].astype(np.float32) / 255.0
-            bg = np.array(T.hex_to_rgb255(T.C_CARD),
-                          dtype=np.float32) / 255.0
-            rgb = rgb + bg[None, None, :] * (1.0 - a)
-            self._pv_photo = _rgb_to_photoimage(
-                (np.clip(rgb, 0, 1) * 255).astype(np.uint8))
-            canv.delete("all")
-            canv.create_image(0, 0, anchor="nw", image=self._pv_photo)
+            self._pv_rast.render(frame, snap, (0., 0.), dt=self.PREVIEW_S, debug=False)
+            delta = frame[..., 2::-1] - w["backdrop"] * (frame[..., 3:4]/np.float32(255))
+            rgb = w["backdrop"] + w["fade"] * delta
+            rgb += (255-rgb)*w["orbit"]
+            self._pv_photo = portraits.photo(hero, np.clip(rgb, 0, 255).astype(np.uint8))
+            hero.itemconfigure(w["live"], image=self._pv_photo)
         except Exception:
-            pass
+            log.debug("Live Nest portrait unavailable", exc_info=True)
 
     # ------------------------------------------------------------ pages
     def _view_header(self, parent, title, sub=""):
-        fr = tk.Frame(parent, bg=T.C_BG)
-        fr.pack(fill="x", padx=self._u(14), pady=(self._u(10), 0))
-        tk.Label(fr, text=title, bg=T.C_BG, fg=T.C_TEXT,
-                 font=self._f(11, "semi"), anchor="w").pack(side="left")
+        self._w["title"].configure(text=title)
         if sub:
-            tk.Label(fr, text=sub, bg=T.C_BG, fg=T.C_MUTED,
-                     font=self._f(7.5), anchor="w").pack(
-                side="left", padx=(self._u(8), 0), pady=(self._u(3), 0))
+            self._muted(parent, sub, pady=(0, self._u(10)))
 
     def _toggle_row(self, parent, title, desc, key, cmd):
-        row = tk.Frame(parent, bg=T.C_CARD,
-                       highlightthickness=1,
-                       highlightbackground=T.C_BORDER)
-        row.pack(fill="x", padx=self._u(14), pady=(0, self._u(5)))
+        row = tk.Frame(parent, bg=T.C_CARD, bd=0)
+        row.pack(fill="x", padx=self._u(14), pady=(0, self._u(4)))
         txts = tk.Frame(row, bg=T.C_CARD)
         txts.pack(side="left", fill="x", expand=True,
                   padx=self._u(10), pady=self._u(6))
         tl = tk.Label(txts, text=title, bg=T.C_CARD, fg=T.C_TEXT,
-                      font=self._f(8.5, "semi"), anchor="w")
+                      font=self._f(10, "semi"), anchor="w",
+                      wraplength=self._u(PAGE_W-145), justify="left")
         tl.pack(fill="x")
         dl = None
         if desc:
             dl = tk.Label(txts, text=desc, bg=T.C_CARD, fg=T.C_MUTED,
-                          font=self._f(7), anchor="w",
-                          wraplength=self._u(230),
+                          font=self._f(9.5), anchor="w",
+                          wraplength=self._u(PAGE_W-145),
                           justify="left")
             dl.pack(fill="x")
         sw = Switch(row, on=False, command=lambda _o, c=cmd: c(),
@@ -1212,15 +1099,17 @@ class ControlNest:
         sw.pack(side="right", padx=self._u(10))
         self._w[f"tog_{key}"] = sw
         self._w[f"labels_{key}"] = (tl, dl)
-        for wgt in (row, txts):
-            wgt.bind("<Button-1>", lambda _e, c=cmd: c())
+        for wgt in (row, txts, tl, dl):
+            if wgt is None:
+                continue
+            wgt.configure(cursor="hand2")
+            wgt.bind("<Button-1>", sw._click)
         return sw
 
     def _slider_row(self, parent, title, lo, hi, on_preview, on_commit,
                     fmt="{:.0%}", key=None, left=None, right=None):
         """One labelled LiveScale + live value readout — preview while
-        dragging, commit (persist) on release. key stores the scale and
-        label in _w for sync."""
+        dragging, commit (persist) on release. key stores the scale in _w for sync."""
         row = tk.Frame(parent, bg=T.C_BG)
         row.pack(fill="x", padx=self._u(14), pady=(0, self._u(4)))
         hdr = tk.Frame(row, bg=T.C_BG)
@@ -1236,29 +1125,29 @@ class ControlNest:
         body = tk.Frame(row, bg=T.C_BG)
         body.pack(fill="x")
         sl = LiveScale(body, lo, hi, lo, on_preview=on_preview,
-                       on_commit=on_commit, length=self._u(220))
-        sl.pack(side="left")
+                       on_commit=on_commit, length=self._u(220), scale=self._scale)
+        sl.pack(side="left", fill="x", expand=True)
         vl = tk.Label(body, text="", bg=T.C_BG, fg=T.C_CYAN,
                       font=self._f(8, "semi"), width=6, anchor="w")
         vl.pack(side="left", padx=(self._u(8), 0))
+        sl.bind_readout(vl, fmt)
         if key:
             self._w[f"scale_{key}"] = sl
-            self._w[f"val_{key}"] = vl
-            self._w[f"fmt_{key}"] = fmt
         return sl, vl
 
     def _sub_nav(self, parent, active):
         """Sibling sub-pages of the current hub — always one click away."""
-        _gid, _title, subs = SUB_NAV[active]
-        seg = Seg(parent, [(s, label) for s, label in subs], active,
-                  self._show, scale=self._scale, font=self._f(7.5))
-        seg.pack(fill="x", padx=self._u(14), pady=(self._u(4), 0))
+        _landing, _title, subs = SUB_NAV[active]
+        seg = Seg(self._tabs, [(s, label) for s, label in subs], active,
+                  self._show, scale=self._scale, font=self._f(9.5))
+        seg.pack(fill="x", padx=self._u(21), pady=(0, self._u(14)))
         return seg
 
     def _link_row(self, parent, text, cmd):
         b = tk.Label(parent, text=f"{text}  {T.GLYPHS['fwd']}",
                      bg=T.C_BG, fg=T.C_CYAN, font=self._f(8.5, "semi"),
                      anchor="w", cursor="hand2", takefocus=1,
+                     wraplength=self._u(PAGE_W-60), justify="left",
                      padx=self._u(4), pady=self._u(4),
                      highlightthickness=1, highlightbackground=T.C_BG,
                      highlightcolor=T.C_ACCENT)
@@ -1289,14 +1178,20 @@ class ControlNest:
             self._w["motion"][name] = t
         self._section(parent, "A turn for each of you")
         self._link_row(parent, "Watch and try the cursor language", lambda: self._show("playground"))
-        self._muted(parent, "At Playful or Interactive intensity, draw one smooth loop around Dïffy, then hold the cursor still. It watches, then echoes your shape. Give it room and stay off the skin.")
-        self._muted(parent, "After you: finish the loop, then retreat outward instead of pausing. Dïffy offers its own line and waits for your turn.")
-        self._muted(parent, "A line traded well is remembered for the session. A later offer may bring it back, changed a little — echo it again and the melody drifts on.")
-        self._muted(parent, "It asks: stay near and calm, and a comfortable Dïffy may fly a line of its own — or the one you share — then wait for your answer. Draw that contour back.")
-        self._muted(parent, "Give me space: two slow outward pushes beside Dïffy, returning between them. It keeps its distance for 30 seconds. Beckon to invite it back sooner.")
-        self._muted(parent, "Take it somewhere: hold the button on its skin, lift, and set it gently above a window's title bar. A calm set-down is a placement — it finds its feet on the ledge. A fling stays a throw.")
-        self._muted(parent, "Remember this: circle a visible impression away from Dïffy's body, then pause. It relights the mark. A remembered line can sing and, when Dïffy is ready to play, give you another turn.")
-        self._muted(parent, "It shows you: a comfortable Dïffy may fly to a mark, stand beside it, and glance between the light and you. Circle the beckoning mark to remember together — or let it go, and it politely drops the ask.")
+        self._muted(parent, "Set interaction intensity to Playful or Interactive in Senses.")
+        for title, detail in (
+                ("Trade a line", "Draw a smooth loop around Dïffy, then pause. "
+                 "Leave a little room for them to echo it. Pull away instead to invite a new line."),
+                ("Answer an invitation", "When Dïffy traces a line and waits, "
+                 "draw it back. A familiar line may change a little each time."),
+                ("Ask for space", "Push outward twice slowly, returning between pushes. "
+                 "Dïffy keeps a distance for 30 seconds. Beckon to invite them back."),
+                ("Find a perch", "Pick Dïffy up and gently set them above a window’s title bar. "
+                 "Release quickly to throw instead."),
+                ("Revisit a memory", "Circle a glowing mark and pause to light it up again. "
+                 "Dïffy may point one out or offer a turn.")):
+            self._section(parent, title)
+            self._muted(parent, detail)
         self._w["duet_line"] = self._muted(parent, "", pady=(self._u(4), 0))
         self._link_row(parent, "Advanced motion tuning in Trail Studio",
                        lambda: self.bridge.open_trail_studio())
@@ -1308,80 +1203,238 @@ class ControlNest:
         for n, t in self._w.get("motion", {}).items():
             t.set(n == s.get("motion_style"))
 
-    # ------------------------------------------- creature · the den
+    # ------------------------------------------- companion and Den
+    def _name_editor(self, parent, name):
+        from ..creature.identity import MAX_NAME
+        u = self._u
+        row = tk.Frame(parent, bg=T.C_BG)
+        row.pack(fill="x", padx=u(14), pady=(u(4), u(8)))
+        tk.Label(row, text="Name", font=self._f(10, "semi"), bg=T.C_BG,
+                 fg=T.C_TEXT).pack(side="left")
+        entry = tk.Entry(row, font=self._f(11), width=1, bg=T.C_CARD,
+                         fg=T.C_TEXT, insertbackground=T.C_TEXT,
+                         highlightbackground=T.C_BORDER, highlightcolor=T.C_ACCENT,
+                         highlightthickness=1, relief="flat")
+        entry.insert(0, name)
+        entry.pack(side="left", fill="x", expand=True, padx=u(10), ipady=u(5))
+        note = tk.Label(parent, bg=T.C_BG, fg=T.C_MUTED, font=self._f(9),
+                        anchor="w", justify="left", wraplength=u(PAGE_W-54))
+
+        def save(_event=None):
+            value = " ".join(entry.get().split())
+            if not value or len(value) > MAX_NAME:
+                message = f"Choose a name between 1 and {MAX_NAME} characters."
+            elif not self.bridge.rename_companion(value):
+                message = "Couldn’t save that name. Check the name and storage, then retry."
+            else:
+                entry.delete(0, "end")
+                entry.insert(0, value)
+                self._refresh_all()
+                message = "Saved. Your companion’s history stays with them."
+            note.configure(text=message)
+            note.pack(after=row, fill="x", padx=u(14), pady=(0, u(6)))
+            return "break"
+
+        entry.bind("<Return>", save)
+        entry.bind("<KeyPress>", lambda _: note.pack_forget(), add="+")
+        button = self._action(row, "Save name", save, width=112)
+        button.pack(side="right")
+        self._w.update(name_input=entry, save_name=button, name_note=note)
+
+    def _stop_audition(self):
+        if self._audition is not None:
+            self._audition.stop()
+            self._audition = None
+
+    def _view_companions(self, parent):
+        from .audition import Audition
+        u = self._u
+        snapshot = self._snap()
+        creature = snapshot.get("creature") or {}
+        species = creature.get("species")
+        name = creature.get("name") or APP_NAME
+        self._w["identity"] = species
+        if species:
+            self._view_header(parent, "Your companion")
+            art = self._w["portrait"] = tk.Label(parent, bg=T.C_BG, bd=0)
+            art.pack()
+            self._name_editor(parent, name)
+            self._w["companion_info"] = self._muted(parent, "")
+            self._section(parent, "What I remember")
+            self._w["recollection"] = self._muted(parent, "", pady=(0, u(6)))
+            self._section(parent, "Growing together")
+            growth = tk.Frame(parent, bg=T.C_CARD, padx=u(14), pady=u(10))
+            growth.pack(fill="x", padx=u(14), pady=(0, u(6)))
+            for key, fg, font in (("growth_title", T.C_ACCENT_HI, self._f(10, "semi")),
+                                   ("growth_note", T.C_TEXT, self._f(9.5))):
+                label = self._w[key] = tk.Label(growth, bg=T.C_CARD, fg=fg, font=font,
+                                                anchor="w", justify="left", wraplength=u(416))
+                label.pack(fill="x")
+            self._sync_companion_story(snapshot)
+            self._link_row(parent, "See memories and growth in Trust", self._show_growth)
+            self._link_row(parent, "Lessons with Zi", lambda: self.show_den_story("Lessons"))
+            self._link_row(parent, "Playdates with other dots", lambda: self.show_den_story("Playdates"))
+            self._link_row(parent, "Visit the Den", lambda: self._show("den"))
+            self._link_row(parent, "Tune their personality", lambda: self._show("persona"))
+            return
+
+        self._view_header(parent, "Meet the three")
+        enabled = self.bridge.den_state().get("enabled", False)
+        self._w.update(preview_enabled=enabled, forms={})
+        self._audition = Audition(parent, self, enabled)
+        self._name_editor(parent, name)
+        self._w["preview_note"] = self._muted(
+            parent, "Enable the Den for desktop previews. Adoption requires confirmation.",
+            pady=(0, u(7)))
+        actions = tk.Frame(parent, bg=T.C_BG)
+        actions.pack(fill="x", padx=u(14))
+        if not enabled:
+            b = self._action(actions, "Enable the Den to try", self._enable_previews,
+                             width=186, height=40)
+            b.pack(side="left")
+            self._w["enable_preview"] = b
+        meet = self._action(actions, "Meet in the Den" if enabled else "Enable & open the Den",
+                            self._meet_in_den, icon="den", width=216, height=40,
+                            kind="primary")
+        meet.pack(side="right")
+        self._w["open_meeting"] = meet
+
+    def _sync_companion_story(self, snapshot):
+        from ..creature.profile import recollection
+        from .den_chooser import SPECIES_TRAITS
+        creature = snapshot.get("creature") or {}
+        look = portraits.appearance(snapshot.get("theme"), snapshot.get("n_outer"))
+        art = self._w["portrait"]
+        if not hasattr(art, "image") or self._w.get("portrait_look") != look:
+            self._w["portrait_look"] = look
+            art.image = portraits.portrait(art, creature.get("species"), self._u(PAGE_W-44),
+                                          self._u(148), bg=T.C_BG, look=look)
+            art.configure(image=art.image)
+        days = int(creature.get("age", 0) // 86400)
+        age = "First day together" if days == 0 else f"{days} day{'s' if days != 1 else ''} together"
+        form = creature.get("form_name")
+        trait = SPECIES_TRAITS.get(creature.get("species"), "")
+        detail = f"{age}    ·    {form} form\n{trait}" if form else f"{age}    ·    {trait}"
+        self._w["companion_info"].configure(text=detail)
+        from ..creature.profile import growing_up
+        profile = self.bridge.companion_profile()
+        self._w["recollection"].configure(text=recollection(profile))
+        growth = self.bridge.evolution_state()
+        next_form = growth.get("pending") or growth.get("branch")
+        next_name = (growth.get("names") or {}).get(next_form, {}).get("name")
+        first = (creature.get("species") or "").title()
+        if growth.get("pending"):
+            title, hint = f"{first}   →   {next_name}", "I’m ready. Come watch me change in the Den."
+        elif growth.get("ripe"):
+            title = f"Ready to become {next_name}"
+            hint = "I feel a new shape stirring. We can meet in the Den when you’re ready."
+        elif profile.get("attained"):
+            title = first + "   →   " + profile["attained"][-1]
+            if profile.get("taught"):
+                hint = "I slow down a little for Zi now. He watches the turn, then tries it on his own."
+            else:
+                hint = growing_up(profile)
+        else:
+            title = ("First steps", "Finding a rhythm", "Taking shape")[min(growth.get("clue", 0), 2)]
+            hint = growth.get("hint") or "Experience memory is off."
+        self._w["growth_title"].configure(text=title)
+        self._w["growth_note"].configure(text=hint)
+
+    def _show_growth(self):
+        self._show("trust")
+        self._jump_to("Growth")
+
+    def _sync_companions(self, s):
+        species = (s.get("creature") or {}).get("species")
+        if species != self._w["identity"]:
+            self._show("companions")
+            return
+        if species:
+            self._sync_companion_story(s)
+            return
+        if self._audition is not None:
+            self._audition.sync()
+        den = self.bridge.den_state()
+        if den.get("enabled", False) != self._w["preview_enabled"]:
+            self._show("companions")
+            return
+        if not den.get("enabled"):
+            return
+        for key, btn in self._w["forms"].items():
+            active = den.get("form") == key
+            btn.display(active=active, text="End preview" if active else f"Try {key.title()}")
+        key = den.get("form")
+        self._w["preview_note"].configure(text=(
+            f"Trying {key.title()} on your desktop until you end the preview." if key else
+            "Try any on your desktop. Adoption requires confirmation in the Den."))
+
+    def _enable_previews(self):
+        if self.bridge.set_den_enabled(True):
+            self._show("companions")
+        else:
+            self._w["preview_note"].configure(text="The Den couldn’t start. Try again in The Den.")
+
+    def _try_form(self, key):
+        current = self.bridge.den_state().get("form")
+        if self.bridge.set_den_form(None if key == current else key):
+            self._refresh_all()
+        else:
+            self._w["preview_note"].configure(text="This preview is unavailable.")
+
+    def _meet_in_den(self):
+        # The Den alone presents adoption. This entry point only starts
+        # the meeting, including after a previous preview or postponement.
+        if self.bridge.set_den_enabled(True) and self.bridge.set_den_open(True):
+            if self.bridge.den_replay_meet():
+                self.close_window(interact=False)
+                return
+        self._refresh_all()
+        line = self._w.get("preview_note") or self._w.get("den_status")
+        if line is not None:
+            line.configure(text="The meeting couldn’t start. Check the Den and try again.")
+
+    def show_den_story(self, section):
+        if self.is_open:
+            self._show("den")
+            self._jump_to(section)
+
     def _view_den(self, parent):
-        self._sub_nav(parent, "den")
+        name = self.bridge.creature_data().get("name") or APP_NAME
         self._view_header(parent, "The Den",
-                          "a home, not a menu — a small place that is "
-                          "hers, where what she makes stays")
+                          f"A home for {name} to make things and keep memories.")
         self._toggle_row(
-            parent, "The Den", "off means no den at all — no surface, "
-            "no actors, no cost", "den_enabled",
-            lambda: self.bridge.set_den_enabled(None))
+            parent, "Enable the Den", "Allow a room, visitors and inventions.",
+            "den_enabled", lambda: self.bridge.set_den_enabled(None))
         self._toggle_row(
-            parent, "Open now", "the bounded room appears on a monitor "
-            "edge — never over your work", "den_open",
-            lambda: self.bridge.set_den_open(None))
+            parent, "Show the room", "Open the Den at the edge of your desktop.",
+            "den_open", lambda: self.bridge.set_den_open(
+                not self._w["tog_den_open"].get()))
         self._toggle_row(
-            parent, "Make things while you're away",
-            "she may go home on her own initiative and build while "
-            "you are away — never during use, always in the ledger",
-            "den_expeditions",
-            lambda: self.bridge.set_den_expeditions(None))
+            parent, "Make things while you’re away",
+            f"{name} can visit the workbench when you’re idle.",
+            "den_expeditions", lambda: self.bridge.set_den_expeditions(None))
         self._w["den_status"] = self._muted(
             parent, "", pady=(self._u(2), self._u(4)))
+        from .den_playdate import Playdates
+        self._jumps["Playdates"] = self._section(parent, "Playdates")
+        self._w["playdates"] = Playdates(parent, self)
+        self._link_row(parent, "Companion and species", self.show_companions)
 
-        self._section(parent, "Her form")
-        self._w["den_form_copy"] = self._muted(
-            parent, "try a temperament on — a form is a coat, not a cage. "
-                    "The real choosing happens in the meeting, once, "
-                    "and it keeps")
-        grid = tk.Frame(parent, bg=T.C_BG)
-        grid.pack(fill="x", padx=self._u(14), pady=(self._u(2), 0))
-        grid.columnconfigure((0, 1), weight=1, uniform="forms")
-        self._w["forms"] = {}
-        forms = self.bridge.den_forms()
-        for i, spec in enumerate(forms):
-            t = Tile(grid, "", spec["name"], spec["blurb"],
-                     lambda k=spec["id"]: self.bridge.set_den_form(k),
-                     scale=self._scale,
-                     font_title=self._f(9, "semi"),
-                     font_desc=self._f(7))
-            t.grid(row=i // 2, column=i % 2, sticky="nsew",
-                   padx=(0 if i % 2 == 0 else self._u(6), self._u(6)),
-                   pady=(0, self._u(6)))
-            self._w["forms"][spec["id"]] = t
-        none_tile = Tile(grid, "", "No form", "just herself, as configured",
-                         lambda: self.bridge.set_den_form(None),
-                         scale=self._scale,
-                         font_title=self._f(9, "semi"),
-                         font_desc=self._f(7))
-        none_tile.grid(row=(len(forms) + 1) // 2, column=0, sticky="nsew",
-                       padx=(0, self._u(6)), pady=(0, self._u(6)))
-        self._w["forms"]["__none__"] = none_tile
-
-        self._section(parent, "What she has made")
-        self._w["den_made"] = self._muted(
-            parent, "nothing yet — the things she makes will be "
-                    "listed here, with the story each one tells")
-        self._w["den_stories"] = []
-
-        self._section(parent, "What the moments became")
-        self._w["den_keepsakes"] = self._muted(
-            parent, "no keepsakes yet — when a moment between you is "
-                    "strong enough, it may crystallize into a small "
-                    "object here at home")
+        self._jumps["Inventions"] = self._section(parent, "Inventions")
+        self._w["den_made"] = self._muted(parent, "")
+        self._w["den_objects"] = tk.Frame(parent, bg=T.C_BG)
+        self._w["den_objects"].pack(fill="x", padx=self._u(14))
+        self._jumps["Keepsakes"] = self._section(parent, "Keepsakes")
+        self._link_row(parent, "Playdate keepsakes", self._w["playdates"].show_keepsakes)
+        self._w["den_keepsakes"] = self._muted(parent, "")
         self._keepsake_rows = []
-
-        self._section(parent, "The little one")
-        self._w["den_apprentice"] = self._muted(
-            parent, "none yet — dens that are lived in long enough "
-                    "sometimes attract a small creature who moves in, "
-                    "watches, and learns")
+        from .den_lessons import Lessons
+        self._jumps["Lessons"] = self._section(parent, f"{name} & Zi")
+        self._w["lessons"] = Lessons(parent, self)
+        self._link_row(parent, "Growth and forms", self._show_growth)
 
         self._section(parent, "The meeting")
-        self._link_row(parent, "Watch the meeting again",
-                       self.bridge.den_replay_meet)
+        self._w["den_meet"] = self._link_row(parent, "Replay the meeting", self._meet_in_den)
         self._section(parent, "Start over")
         self._link_row(parent, "Reset the Den (toy, meeting, placement)",
                        self._den_reset_confirm)
@@ -1394,101 +1447,112 @@ class ControlNest:
         except Exception:
             pass
 
-    def _den_reset_confirm(self):
-        # destructive-ish but reversible-in-spirit: the world forgets,
-        # the meeting replays. One click confirms inline — no dialogs.
-        self.bridge.den_reset()
+    def _object_image(self, parent, key, size):
+        frame = self.bridge.den_portrait(key)
+        if frame is None:
+            return
+        bg = parent.cget("bg")
+        base = np.array(T.hex_to_rgb255(bg), dtype=np.float32)
+        rgb = np.clip(frame[..., 2::-1] + base*(1-frame[..., 3:4]/255.), 0, 255)
+        # Keep the image within the same logical bounds at high DPI.
+        ix = np.linspace(0, len(rgb)-1, self._u(size)).round().astype(int)
+        art = tk.Label(parent, bg=bg, bd=0)
+        art.image = portraits.photo(art, rgb[ix[:, None], ix].astype(np.uint8))
+        art.configure(image=art.image)
+        art.pack(side="left", padx=(0, self._u(7)))
 
-    def _sync_den(self, s):
-        try:
+    def _invention_card(self, parent, inv):
+        u = self._u
+        card = tk.Frame(parent, bg=T.C_CARD, padx=u(12), pady=u(9))
+        card.pack(fill="x", pady=(0, u(6)))
+        self._object_image(card, inv["iid"], 84)
+        body = tk.Frame(card, bg=T.C_CARD)
+        body.pack(side="left", fill="x", expand=True)
+        card = body
+        title = inv["blueprint"].replace("_", " ").capitalize()
+        if inv.get("age"):
+            title += "   ·   " + inv["age"]
+        if inv.get("helper"):
+            title += "   ·   With " + inv["helper"]
+        tk.Label(card, text=title, bg=T.C_CARD, fg=T.C_TEXT, font=self._f(10, "semi"),
+                 anchor="w", wraplength=u(340), justify="left").pack(fill="x")
+        if inv.get("story"):
+            tk.Label(card, text=inv["story"], bg=T.C_CARD, fg=T.C_MUTED, font=self._f(9.5),
+                     anchor="w", wraplength=u(340), justify="left").pack(fill="x")
+        if "dream_woven" in inv.get("sources", ()):
+            text = {"constellation": "An imagined constellation inspired these lights.",
+                    "lattice": "A dream inspired the woven pattern."}.get(
+                        inv.get("woven"), "A dream was among the moments behind this piece.")
+            tk.Label(card, text="✦  " + text, font=self._f(9.5), bg=T.C_CARD, fg=T.C_ACCENT_HI,
+                     anchor="w", wraplength=u(340), justify="left").pack(fill="x", pady=u(4))
+            self._action(card, "Explore dreams in Glasshouse", lambda: self.bridge.open_dreams(inv["iid"]),
+                         width=222, height=31, size=12, kind="primary").pack(anchor="w")
+
+    def _den_reset_confirm(self):
+        if messagebox.askyesno("Reset the Den?",
+                "Remove the Den’s contents, Zi, learned gestures and all saved friends "
+                "and playdates? Your companion keeps its forms and other experiences.",
+                parent=self.win, default="no"):
+            if not self.bridge.den_reset():
+                messagebox.showerror("Den reset", "Couldn’t finish resetting the Den. Check your data folder.",
+                                     parent=self.win)
+
+    def _sync_den(self, s, st=None):
+        if st is None:
             st = self.bridge.den_state()
-        except Exception:
-            st = {}
+        previous = self._w.get("den_last")
+        self._w["den_last"] = st
         sw = self._w.get("tog_den_enabled")
         if sw is not None:
             sw.set(bool(st.get("enabled", False)))
-        sw = self._w.get("tog_den_open")
-        if sw is not None:
-            sw.set(bool(st.get("open", False)))
-        line = self._w.get("den_status")
-        if line is not None:
-            state = st.get("state", "closed")
-            pieces = st.get("pieces", 0)
-            if not st.get("enabled"):
-                txt = "no den — the wide world is enough"
-            elif state == "home":
-                txt = ("she is home" +
-                       (" — the toy is one thing now"
-                        if st.get("assembled") else
-                        f" — {pieces} pieces in the room"))
-            elif state == "meet":
-                txt = "the meeting is playing"
-            elif state == "recall":
-                txt = "she is on her way home"
-            else:
-                txt = "the den is closed"
-            line.configure(text=txt)
+        enabled = bool(st.get("enabled"))
+        opened = st.get("state", "closed") != "closed"
+        sw = self._w["tog_den_open"]
+        sw.set_disabled(not enabled)
+        sw.set(enabled and opened)
+        tl, dl = self._w["labels_den_open"]
+        tl.configure(fg=T.C_TEXT if enabled else T.C_MUTED)
+        dl.configure(text="Open the Den at the edge of your desktop." if enabled
+                     else "Enable the Den to open the room.")
+        self._w["den_meet"].configure(text=(
+            "Replay the meeting  ›" if enabled else "Enable the Den and replay the meeting  ›"))
+        state = st.get("state", "closed")
+        if not enabled:
+            txt = "The Den is off."
+        elif state == "home":
+            txt = "At home   ·   " + ("The toy is assembled" if st.get("assembled")
+                                      else f"{st.get('pieces', 0)} pieces in the room")
+        elif state == "meet":
+            txt = "The meeting is playing."
+        elif state == "recall":
+            txt = "Heading home."
+        else:
+            txt = "The Den is closed."
+        self._w["den_status"].configure(text=txt)
         sw = self._w.get("tog_den_expeditions")
         if sw is not None:
             sw.set(bool(st.get("expeditions", True)))
-        ap_line = self._w.get("den_apprentice")
-        if ap_line is not None:
-            ap = st.get("apprentice")
-            if not ap:
-                ap_line.configure(
-                    text="none yet — dens that are lived in long enough "
-                         "sometimes attract a small creature who moves "
-                         "in, watches, and learns")
-            else:
-                name = ap.get("name") or "the little one"
-                bits = ["%s lives here — %s" % (name,
-                                                ap.get("stage_phrase") or
-                                                "watching everything")]
-                watched = ap.get("watched") or []
-                if watched:
-                    nice = {"line-work": "the lines you trade",
-                            "making": "how things get made",
-                            "play": "how games go",
-                            "stillness": "the quiet of just being here"}
-                    learned = ", ".join(nice.get(w, w) for w in watched[:3])
-                    bits.append("he studies " + learned)
-                harvests = int(ap.get("harvests") or 0)
-                assists = int(ap.get("assists") or 0)
-                fumbles = int(ap.get("fumbles") or 0)
-                deeds = []
-                if harvests:
-                    deeds.append("%d vein%s worked" % (
-                        harvests, "" if harvests == 1 else "s"))
-                if assists:
-                    deeds.append("%d build%s helped along" % (
-                        assists, "" if assists == 1 else "s"))
-                if deeds:
-                    bits.append("so far: " + ", ".join(deeds))
-                if fumbles:
-                    bits.append("and %d small thing%s dropped, picked "
-                                "straight back up" % (
-                                    fumbles, "" if fumbles == 1 else "s"))
-                ap_line.configure(text="\n".join(bits))
+        self._w["lessons"].sync(st)
+        visits = self._w.get("playdates")
+        if visits:
+            visits.sync()
+            sw.set_disabled(not enabled or visits.active)
+            self._w["tog_den_open"].set_disabled(not enabled or visits.active)
+        if previous and all(st.get(k) == previous.get(k) for k in ("inventions", "keepsakes")):
+            return
         made = self._w.get("den_made")
         if made is not None:
             invs = st.get("inventions") or []
-            if not invs:
-                made.configure(
-                    text="nothing yet — the things she makes will be "
-                         "listed here, with the story each one tells")
+            cards = self._w["den_objects"]
+            for child in cards.winfo_children():
+                child.destroy()
+            if invs:
+                made.pack_forget()
             else:
-                lines = []
-                for inv in invs[:6]:
-                    blurb = {"weather_machine": "a weather machine",
-                             "constellation_vessel":
-                             "a constellation vessel",
-                             "chime_column": "a chime column"}.get(
-                                 inv.get("blueprint"), "a made thing")
-                    age = inv.get("age") or ""
-                    head = "\u25c6 " + blurb + (" — " + age if age else "")
-                    story = inv.get("story")
-                    lines.append(head + ("\n   " + story if story else ""))
-                made.configure(text="\n".join(lines))
+                made.configure(text="The story behind each invention will appear here.")
+                made.pack(before=cards, fill="x", padx=self._u(14))
+            for inv in reversed(invs):
+                self._invention_card(cards, inv)
         kline = self._w.get("den_keepsakes")
         if kline is not None:
             ks = st.get("keepsakes") or []
@@ -1499,45 +1563,23 @@ class ControlNest:
                 except Exception:
                     pass
             self._keepsake_rows = []
-            if not ks:
-                kline.configure(
-                    text="no keepsakes yet — when a moment between you "
-                         "is strong enough, it may crystallize into a "
-                         "small object here at home")
-            else:
-                lines = []
-                for k in ks[:8]:
-                    head = "\u25c8 " + (k.get("phrase") or "a keepsake")
-                    if k.get("age"):
-                        head += " — " + k["age"]
-                    lines.append(head)
-                kline.configure(text="\n".join(lines))
-                # the let-go affordance: one small honest button per
-                # object. Owner-sovereign, immediate, no dialog — the
-                # same inline-confirm spirit as the den reset.
-                parent = kline.master
-                for k in ks[:8]:
-                    row = tk.Frame(parent, bg=T.C_BG)
-                    row.pack(fill="x", pady=(self._u(1), 0),
-                             after=kline)
-                    kid = k.get("kid")
-                    self._mini_btn(
-                        row, "let go",
-                        lambda kid=kid: self._let_go_keepsake(kid),
-                        fg=T.C_MUTED).pack(side="right")
-                    self._keepsake_rows.append(row)
-        form = st.get("form")
-        for k, t in self._w.get("forms", {}).items():
-            t.set((k == "__none__" and form is None) or k == form)
-        copy_lbl = self._w.get("den_form_copy")
-        if copy_lbl is not None:
-            c = (self._last_snap or {}).get("creature") or {}
-            if c.get("adopted"):
-                copy_lbl.configure(text=(
-                    "%s is %s now — the coats are put away; "
-                    "identity is not a costume" % (
-                        c.get("name", "Dïffy"),
-                        (c.get("species") or "").capitalize())))
+            kline.configure(text="" if ks else
+                            "A shared moment can become a keepsake in the Den.")
+            after = kline
+            for k in ks:
+                row = tk.Frame(kline.master, bg=T.C_BG)
+                row.pack(fill="x", padx=self._u(14), pady=self._u(2), after=after)
+                after = row
+                self._mini_btn(row, "Let go",
+                               lambda kid=k["kid"]: self._let_go_keepsake(kid),
+                               fg=T.C_MUTED).pack(side="right")
+                self._object_image(row, k["kid"], 48)
+                name = k.get("phrase") or "A keepsake"
+                if k.get("age"):
+                    name += "   ·   " + k["age"]
+                tk.Label(row, text=name, font=self._f(9.5), fg=T.C_TEXT, bg=T.C_BG,
+                         wraplength=self._u(305), justify="left").pack(side="left")
+                self._keepsake_rows.append(row)
 
     def _view_playground(self, parent):
         from .movement_playground import MovementPlayground
@@ -1547,11 +1589,6 @@ class ControlNest:
             parent, scale=self._scale,
             theme=str(self.bridge.get("render.theme", "cosmos")))
         self._playground.pack(fill="x", padx=self._u(14), pady=self._u(8))
-        # A Canvas does not propagate its embedded frame's natural height.
-        # Keep the stage and its controls together; _position still caps
-        # the complete panel to the monitor work area on smaller displays.
-        parent.update_idletasks()
-        self._canvas.configure(height=parent.winfo_reqheight())
 
     # ----------------------------------- senses & awareness hub
     def _view_perception(self, parent):
@@ -1559,7 +1596,7 @@ class ControlNest:
         self._view_header(parent, "Perception",
                           "What the creature can sense and do")
         self._toggle_row(parent, "Adaptive behavior",
-                         "Felt-state modulation (energy, comfort, …)",
+                         "Let energy and comfort influence how Dïffy moves.",
                          "adaptive", self.bridge.toggle_adaptive)
         self._toggle_row(parent, "Desktop awareness",
                          "Reads window shapes to navigate around them",
@@ -1592,7 +1629,7 @@ class ControlNest:
     def _view_persona(self, parent):
         self._sub_nav(parent, "persona")
         self._view_header(parent, "Personality",
-                          "Designed tendencies, not measurements")
+                          "Choose a starting temperament. Your companion’s species stays the same.")
         grid = tk.Frame(parent, bg=T.C_BG)
         grid.pack(fill="x", padx=self._u(14))
         grid.columnconfigure((0, 1), weight=1, uniform="pers")
@@ -1608,8 +1645,19 @@ class ControlNest:
                    pady=(0, self._u(6)))
             self._w["pers"][name] = t
         self._section(parent, "Learned traits")
+        self._muted(parent, "Current value  /  starting value")
         for row in self.bridge.trait_rows():
-            self._muted(parent, f"{row['name']}: {row['value']:.0f}  (designed {row['baseline']:.0f})")
+            line = tk.Frame(parent, bg=T.C_BG)
+            line.pack(fill="x", padx=self._u(16), pady=self._u(3))
+            tk.Label(line, text=row["name"].capitalize(), anchor="w",
+                     font=self._f(9), fg=T.C_TEXT, bg=T.C_BG, width=14).pack(side="left")
+            meter = tk.Frame(line, height=self._u(5), bg=T.C_CARD_HI)
+            meter.pack(side="left", expand=True, fill="x", padx=self._u(8))
+            tk.Frame(meter, bg=T.C_ACCENT_HI).place(
+                relheight=1, relwidth=max(0, min(1, row["value"]/100)))
+            tk.Label(line, text=f'{row["value"]:.0f}  /  {row["baseline"]:.0f}',
+                     fg=T.C_MUTED, bg=T.C_BG, font=self._f(9),
+                     width=10, anchor="e").pack(side="right")
         self._section(parent, "Quirks")
         self._muted(parent, "Quirks grow slowly from repeated observations and can be turned off.")
         for row in self.bridge.quirk_rows():
@@ -1642,13 +1690,14 @@ class ControlNest:
         vsl = LiveScale(vrow, 0.0, 1.0, 0.45,
                         on_preview=self.bridge.preview_voice_volume,
                         on_commit=self.bridge.commit_voice_volume,
-                        length=self._u(140))
+                        length=self._u(140), scale=self._scale)
         vsl.pack(side="left")
         self._w["voice_scale"] = vsl
         self._w["voice_pct"] = tk.Label(vrow, text="", bg=T.C_BG,
                                         fg=T.C_CYAN,
                                         font=self._f(8, "semi"), width=4)
         self._w["voice_pct"].pack(side="left", padx=(self._u(8), 0))
+        vsl.bind_readout(self._w["voice_pct"])
         self._section(parent, "Ears")
         self._toggle_row(parent, "Ambient hearing",
                          "Hears laughter, whistles, claps, shushes and "
@@ -1760,10 +1809,6 @@ class ControlNest:
         vsl = self._w.get("voice_scale")
         if vsl is not None:
             vsl.set(float(s.get("voice_volume", 0.45)))
-        vpct = self._w.get("voice_pct")
-        if vpct is not None:
-            vpct.configure(
-                text=f"{int(round(float(s.get('voice_volume', 0.45)) * 100))}%")
         for key, val in (("seg_presence", "intrusion"),
                          ("seg_reduce_motion", "reduce_motion"),
                          ("seg_commentary", "commentary")):
@@ -1905,7 +1950,6 @@ class ControlNest:
             gline.configure(text=s.get("game_status") or "")
 
     def _view_journal(self, parent):
-        self._sub_nav(parent, "journal")
         self._view_header(parent, "Journal", "What Dïffy kept")
         self._link_row(parent, "Open Discovery Journal & Glasshouse", self.bridge.open_glasshouse)
         self._w["initiative_line"] = self._muted(
@@ -1985,13 +2029,14 @@ class ControlNest:
         sl = LiveScale(row, 0.5, 2.0, 1.0,
                        on_preview=self.bridge.preview_size,
                        on_commit=self.bridge.commit_size,
-                       length=self._u(220))
-        sl.pack(side="left")
+                       length=self._u(220), scale=self._scale)
+        sl.pack(side="left", fill="x", expand=True)
         self._w["size_scale"] = sl
         self._w["size_pct"] = tk.Label(row, text="100%", bg=T.C_BG,
                                        fg=T.C_CYAN, font=self._f(9, "semi"),
                                        width=5)
         self._w["size_pct"].pack(side="left", padx=(self._u(8), 0))
+        sl.bind_readout(self._w["size_pct"])
         chips = tk.Frame(parent, bg=T.C_BG)
         chips.pack(fill="x", padx=self._u(14), pady=(self._u(6), 0))
         for label, val in SIZE_PRESET_CHIPS:
@@ -2001,7 +2046,7 @@ class ControlNest:
                          highlightthickness=1,
                          highlightbackground=T.C_CARD,
                          highlightcolor=T.C_ACCENT)
-            b.pack(side="left", padx=(0, self._u(4)))
+            b.pack(side="left", fill="x", expand=True, padx=(0, self._u(4)))
             b.bind("<Button-1>",
                    lambda _e, v=val: self.bridge.commit_size(v))
             b.bind("<Return>", lambda _e, v=val: self.bridge.commit_size(v))
@@ -2026,10 +2071,10 @@ class ControlNest:
                       padx=(0 if i % 4 == 0 else self._u(5), self._u(5)),
                       pady=(0, self._u(5)))
             sw = tk.Frame(card, bg=T.C_CARD)
-            sw.pack(padx=self._u(4), pady=(self._u(4), self._u(2)))
+            sw.pack(padx=self._u(6), pady=(self._u(7), self._u(2)))
             for hx in hexes:
-                tk.Frame(sw, bg=hx, width=self._u(10),
-                         height=self._u(16)).pack(side="left")
+                tk.Frame(sw, bg=hx, width=self._u(17),
+                         height=self._u(19)).pack(side="left")
             tk.Label(card, text=name.capitalize(), bg=T.C_CARD,
                      fg=T.C_TEXT, font=self._f(6.5)).pack(
                 pady=(0, self._u(3)))
@@ -2078,24 +2123,25 @@ class ControlNest:
         osl = LiveScale(orow, 0.25, 1.0, 0.92,
                         on_preview=self.bridge.preview_opacity,
                         on_commit=self.bridge.commit_opacity,
-                        length=self._u(220))
-        osl.pack(side="left")
+                        length=self._u(220), scale=self._scale)
+        osl.pack(side="left", fill="x", expand=True)
         self._w["op_scale"] = osl
         self._w["op_pct"] = tk.Label(orow, text="", bg=T.C_BG,
                                      fg=T.C_CYAN, font=self._f(9, "semi"),
                                      width=5)
         self._w["op_pct"].pack(side="left", padx=(self._u(8), 0))
+        osl.bind_readout(self._w["op_pct"])
 
         self._toggle_row(parent, "Trails scale with body",
                          "Stroke widths follow creature size",
                          "match", self.bridge.toggle_match_trails)
 
-    def _paint_theme_sel(self):
-        cur = str(self.bridge.get("render.theme", "cosmos"))
+    def _paint_theme_sel(self, theme=None):
+        cur = theme or str(self.bridge.get("render.theme", "cosmos"))
         for n, c in self._w.get("themes", {}).items():
             try:
                 c.configure(highlightbackground=(
-                    T.C_ACCENT if n == cur else T.C_BORDER))
+                    T.C_ACCENT_HI if n == cur else T.C_BORDER))
             except tk.TclError:
                 pass
 
@@ -2103,21 +2149,13 @@ class ControlNest:
         sl = self._w.get("size_scale")
         if sl is not None:
             sl.set(float(s.get("size", 1.0)))
-        lbl = self._w.get("size_pct")
-        if lbl is not None:
-            lbl.configure(
-                text=f"{int(round(float(s.get('size', 1.0)) * 100))}%")
-        self._paint_theme_sel()
+        self._paint_theme_sel(s.get("theme"))
         seg = self._w.get("seg_fx")
         if seg is not None:
             seg.set(int(s.get("effects", 2)))
         osl = self._w.get("op_scale")
         if osl is not None:
             osl.set(float(s.get("opacity", 0.92)))
-        op = self._w.get("op_pct")
-        if op is not None:
-            op.configure(
-                text=f"{int(round(float(s.get('opacity', 0.92)) * 100))}%")
         sw = self._w.get("tog_match")
         if sw is not None:
             sw.set(s.get("match_trails"))
@@ -2195,13 +2233,14 @@ class ControlNest:
         isl = LiveScale(irow, 0.10, 1.50, 0.85,
                         on_preview=self.bridge.preview_intensity,
                         on_commit=self.bridge.commit_intensity,
-                        length=self._u(220))
-        isl.pack(side="left")
+                        length=self._u(220), scale=self._scale)
+        isl.pack(side="left", fill="x", expand=True)
         self._w["int_scale"] = isl
         self._w["int_pct"] = tk.Label(irow, text="", bg=T.C_BG,
                                       fg=T.C_CYAN, font=self._f(9, "semi"),
                                       width=5)
         self._w["int_pct"].pack(side="left", padx=(self._u(8), 0))
+        isl.bind_readout(self._w["int_pct"], "{:.2f}×")
 
         self._section(parent, "Quality")
         qseg = Seg(parent, [(q, q.capitalize()) for q in QUALITY_LEVELS],
@@ -2243,10 +2282,6 @@ class ControlNest:
         isl = self._w.get("int_scale")
         if isl is not None:
             isl.set(float(s.get("trail_intensity", 0.85)))
-        ip = self._w.get("int_pct")
-        if ip is not None:
-            ip.configure(
-                text=f"{float(s.get('trail_intensity', 0.85)):.2f}×")
         q = self._w.get("seg_quality")
         if q is not None:
             q.set(s.get("trail_quality", "balanced"))
@@ -2362,12 +2397,8 @@ class ControlNest:
         for key in ("density", "size", "lifetime", "glow", "trail",
                     "bursts"):
             sl = self._w.get(f"scale_sd_{key}")
-            vl = self._w.get(f"val_sd_{key}")
-            fmt = self._w.get(f"fmt_sd_{key}", "{:.0%}")
             if sl is not None:
                 sl.set(float(sd.get(key, 0.0)))
-            if vl is not None:
-                vl.configure(text=fmt.format(float(sd.get(key, 0.0))))
         for key in ("color_mapping", "residue", "constellations",
                     "self_curiosity", "suppress_focus"):
             sw = self._w.get(f"tog_sd_{key}")
@@ -2645,13 +2676,9 @@ class ControlNest:
                           ("frequency", "cur_frequency"),
                           ("cooldown_s", "cur_cooldown")):
             sl = self._w.get(f"scale_{skey}")
-            vl = self._w.get(f"val_{skey}")
-            fmt = self._w.get(f"fmt_{skey}", "{:.0%}")
             v = float(cur.get(key, 0.0))
             if sl is not None:
                 sl.set(v)
-            if vl is not None:
-                vl.configure(text=fmt.format(v))
         home = s.get("home") or {}
         for key, skey in (("enabled", "home_enabled"),
                           ("persist", "home_persist"),
@@ -2663,21 +2690,15 @@ class ControlNest:
         weights = cur.get("weights") or {}
         for key in CURIOSITY_WEIGHT_LABELS:
             sl = self._w.get(f"scale_cur_w_{key}")
-            vl = self._w.get(f"val_cur_w_{key}")
             v = float(weights.get(key, 0.0))
             if sl is not None:
                 sl.set(v)
-            if vl is not None:
-                vl.configure(text=f"{v:.0%}")
         sens = cur.get("sensitivity") or {}
         for key in CURIOSITY_SENS_LABELS:
             sl = self._w.get(f"scale_cur_s_{key}")
-            vl = self._w.get(f"val_cur_s_{key}")
             v = float(sens.get(key, 0.0))
             if sl is not None:
                 sl.set(v)
-            if vl is not None:
-                vl.configure(text=f"{v:.0%}")
         screen = cur.get("screen") or {}
         for tkey, val in (("cur_investigate",
                            cur.get("investigate", True)),
@@ -2709,19 +2730,31 @@ class ControlNest:
             self._build_exclusions(cur)
 
     # ---------------------------------------------------- system page
+    def _jump_to(self, target):
+        row = self._jumps.get(target)
+        if row is not None:
+            # A large card may just have collapsed. The new bounds can
+            # precede the Configure event that updates the scroll range.
+            bounds = self._canvas.bbox("all")
+            if bounds and bounds[3] > 0:
+                self._canvas.configure(scrollregion=bounds)
+                self._canvas.yview_moveto(max(0, row.winfo_y()-self._u(8)) / bounds[3])
+
     def _view_trust(self, parent):
         """The Trust Ledger — every permission and every file in one
         honest place. Mirrors, never copies: switches here are the same
         switches the owning pages flip, through the same bridge paths."""
-        self._sub_nav(parent, "trust")
         self._view_header(parent, "Trust & permissions")
-        self._muted(parent,
-                    "Everything Dïffy may notice or keep, in one place. "
-                    "These are the same switches the other pages flip — "
-                    "there is no second copy of the truth.")
+        self._muted(parent, "Choose what Dïffy can notice, remember and share.")
+        jumps = tk.Frame(self._tabs, bg=T.C_BG)
+        jumps.pack(fill="x", padx=self._u(20), pady=(0, self._u(12)))
+        for target in ("Memory", "Growth", "Permissions", "Streaming", "Files"):
+            self._action(jumps, target, lambda t=target: self._jump_to(t),
+                         width=84 if target != "Files" else 58, height=32).pack(
+                             side="left", fill="x", expand=True, padx=self._u(2))
 
         # --- its own life: memory that observes nothing --------------
-        self._section(parent, "Its own life")
+        self._jumps["Memory"] = self._section(parent, "Memory")
         self._w["trust_creature"] = self._muted(parent, "", pady=(0, self._u(4)))
         self._toggle_row(parent, "Experience memory",
                          "Remembers its own life — lines traded, "
@@ -2749,22 +2782,19 @@ class ControlNest:
         self._mini_btn(xrow, "Restart its development",
                        self._reset_drift).pack(side="left",
                                                padx=(self._u(6), 0))
-        self._section(parent, "Who it is becoming")
-        self._muted(parent, "the life it has lived leans its behavior — "
-                            "a little, never much, and never backwards")
+        self._jumps["Growth"] = self._section(parent, "Growing together")
+        self._muted(parent, "Shared experiences gradually shape these habits.")
         self._drift_wrap = tk.Frame(parent, bg=T.C_BG)
         self._drift_wrap.pack(fill="x", padx=self._u(14))
 
         # --- what it may become ---------------------------------------
-        self._section(parent, "What it may become")
-        self._muted(parent, "a shared life ripens toward transformation — "
-                            "never a clock, never a count, and never "
-                            "without you")
+        self._section(parent, "Growth and forms")
+        self._muted(parent, "You decide when to change forms. Each shape you earn stays available.")
         self._evo_wrap = tk.Frame(parent, bg=T.C_BG)
         self._evo_wrap.pack(fill="x", padx=self._u(14))
 
         # --- what it may do on its own --------------------------------
-        self._section(parent, "What it may do on its own")
+        self._jumps["Permissions"] = self._section(parent, "Permissions")
         self._toggle_row(parent, "Make things while you're away",
                          "It may go home on its own initiative and "
                          "build while you are away — never during use. "
@@ -2811,72 +2841,93 @@ class ControlNest:
                          "Known games by process name, League match facts "
                          "by the game's own loopback feed. Needs Application in front.",
                          "games", self.bridge.toggle_games)
+        self._section(parent, "Playdate privacy")
+        self._muted(parent, "Both owners approve a visit. Dots share their public forms and moves. "
+                    "Remember friends is optional and requires both owners for a network visit. "
+                    "Each PC keeps its own private book, including planned times and reminders. "
+                    "Requests never contact a friend. Pause requests or erase friends in the Den.")
+        self._link_row(parent, "Playdates in the Den", lambda: self.show_den_story("Playdates"))
+        self._jumps["Streaming"] = self._section(parent, "Streaming")
+        self._w["stage_status"] = self._muted(parent, "", pady=(0, self._u(6)))
+        self._toggle_row(parent, "Open public stage",
+                         "A separate Den performance. No desktop, names, memories or audio. "
+                         "Preview here before you go live.",
+                         "capture", lambda: self._stage_choice("capture"))
+        self._w["stage_controls"] = {}
+        for choices in (
+                (("Solo", "duo", False), ("With Zi", "duo", True),
+                 ("Night", "background", "opaque"), ("Green", "background", "chroma")),
+                (("320", "size", 320), ("480", "size", 480), ("640", "size", 640),
+                 ("↙", "position", "bottom-left"), ("↘", "position", "bottom-right"),
+                 ("↖", "position", "top-left"), ("↗", "position", "top-right")),
+                (("Wave", "cue", "wave"), ("Cheer", "cue", "cheer"),
+                 ("Ember", "cue", "ember"), ("Vote orbit", "cue", "orbit"))):
+            grid = tk.Frame(parent, bg=T.C_BG)
+            grid.pack(fill="x", padx=self._u(14), pady=(0, self._u(5)))
+            grid.columnconfigure(tuple(range(len(choices))), weight=1, uniform="options")
+            for i, (label, field, val) in enumerate(choices):
+                btn = self._action(grid, label,
+                                   lambda k=field, v=val: self._stage_choice(k, v),
+                                   height=30, width=40)
+                btn.grid(column=i, row=0, sticky="ew", padx=(self._u(4) if i else 0, 0))
+                self._w["stage_controls"][field, val] = btn
+        self._toggle_row(parent, "Viewer commands",
+                         "!wave · !ember     10-second vote · !hop  !orbit  !bow",
+                         "events", lambda: self._stage_choice("events"))
+        help_box = tk.Frame(parent, bg=T.C_BG)
+        help_box.pack(fill="x")
+        link = self._link_row(help_box, "Connect a local chat bot", self._toggle_stage_guide)
+        self._w["stage_help"] = link
+        self._w["stage_guide"] = tk.Frame(help_box, bg=T.C_BG)
+        self._muted(self._w["stage_guide"],
+                    "In your bot, map each command to a fixed action on this PC. "
+                    "For !wave, run this from the Dïffy folder.",
+                    pady=(self._u(4), self._u(3)))
+        command = (r".\Diffy-Chat.exe !wave" if getattr(sys, "frozen", False)
+                   else "python -m diffy.events.relay !wave")
+        example = self._muted(self._w["stage_guide"], command)
+        example.configure(fg=T.C_ACCENT_HI)
+        self._muted(self._w["stage_guide"],
+                    "Use a separate fixed action for !cheer, !pat, !treat, !startle, !ember, "
+                    "!hop, !orbit and !bow. Never insert chat text or names into a command. "
+                    "Keep the port local. The helper connects automatically. "
+                    "Use the tray to stop commands or close the stage to disconnect.",
+                    pady=(self._u(3), self._u(5)))
+        self._w["stage_obs"] = self._muted(parent, "", pady=(self._u(3), self._u(7)))
         self._toggle_row(parent, "Presentation mode",
-                         "For streaming and recording: chat, journals, "
-                         "inspectors and notices hide completely while it "
-                         "holds. The creature performs on. End it from the "
-                         "tray — the Nest itself is private and closes.",
+                         "Hide private windows. End the session from the tray.",
                          "presentation", self.bridge.toggle_presentation)
-        self._toggle_row(parent, "Capture window",
-                         "A plain square window mirroring the creature, "
-                         "for OBS window capture and virtual cameras — the "
-                         "desktop overlay is invisible to them. Green "
-                         "background keys out in your streaming software.",
-                         "capture", self.bridge.toggle_capture)
-        self._toggle_row(parent, "Audience events",
-                         "Lets streaming tools on this PC ask the creature "
-                         "to react — cheers, treats, pats — over a local "
-                         "token-locked endpoint. Gestures only: no text, "
-                         "no memory, no settings. Paced and finite.",
-                         "events", self.bridge.toggle_events)
-        self._w["events_token_row"] = self._muted(parent, "", pady=(self._u(2), 0))
-
-        # capture layout chips — small reachability for the streaming
-        # layout decisions: how big, keyed or solid, which corner.
-        cap = tk.Frame(parent, bg=T.C_BG)
-        cap.pack(fill="x", padx=self._u(14), pady=(self._u(3), 0))
-        for label, kind, val in (
-                ("320px", "size", 320), ("480px", "size", 480),
-                ("640px", "size", 640),
-                ("chroma", "background", "chroma"),
-                ("charcoal", "background", "opaque"),
-                ("↙", "position", "bottom-left"),
-                ("↘", "position", "bottom-right"),
-                ("↖", "position", "top-left"),
-                ("↗", "position", "top-right")):
-            b = tk.Label(cap, text=label, bg=T.C_CARD, fg=T.C_MUTED,
-                         font=self._f(7), padx=self._u(6),
-                         pady=self._u(3), cursor="hand2", takefocus=1,
-                         highlightthickness=1,
-                         highlightbackground=T.C_CARD,
-                         highlightcolor=T.C_ACCENT)
-            b.pack(side="left", padx=(0, self._u(3)))
-            b.bind("<Button-1>",
-                   lambda _e, k=kind, v=val: self._capture_chip(k, v))
-            b.bind("<Return>",
-                   lambda _e, k=kind, v=val: self._capture_chip(k, v))
-            _hover(b, T.C_CARD, T.C_CARD_HI)
         self._w["trust_mind"] = self._muted(parent, "", pady=(self._u(4), 0))
         self._link_row(parent, "Conversation, screen text and memory live in Mind & Voice",
                        lambda: self._show("intelligence"))
 
         # --- what it keeps -------------------------------------------
-        self._section(parent, "What it keeps")
+        self._jumps["Files"] = self._section(parent, "Local files")
         self._w["trust_files"] = self._muted(parent, "", pady=(0, self._u(2)))
         self._files_wrap = tk.Frame(parent, bg=T.C_BG)
         self._files_wrap.pack(fill="x", padx=self._u(14))
         self._link_row(parent, "Open the data folder", self.bridge.open_config_folder)
 
-    def _capture_chip(self, kind, val):
-        try:
-            if kind == "size":
-                self.bridge.set_capture_spec(size=val)
-            elif kind == "background":
-                self.bridge.set_capture_spec(background=val)
-            else:
-                self.bridge.set_capture_spec(position=val)
-        except Exception:
-            pass
+    def _toggle_stage_guide(self):
+        guide = self._w["stage_guide"]
+        if guide.winfo_manager():
+            guide.pack_forget()
+            label = "Connect a local chat bot"
+        else:
+            guide.pack(fill="x")
+            label = "Hide bot instructions"
+        self._w["stage_help"].configure(text=f"{label}  {T.GLYPHS['fwd']}")
+
+    def _stage_choice(self, field, value=None):
+        if field == "capture":
+            self.bridge.toggle_capture()
+        elif field == "events":
+            self.bridge.toggle_events()
+        elif field == "cue":
+            self.bridge.stage_cue(value)
+        else:
+            self.bridge.set_capture_spec(**{field: value})
+        self._refresh_all()
 
     def _sync_trust(self, s):
         sw = self._w.get("tog_den_expeditions")
@@ -2892,19 +2943,25 @@ class ControlNest:
             sw = self._w.get(f"tog_{key}")
             if sw is not None:
                 sw.set(s.get(key))
-        lbl = self._w.get("events_token_row")
-        if lbl is not None:
-            try:
-                tok = self.bridge.events_token()
-                if tok:
-                    lbl.configure(
-                        text=f"event token for your streaming tool: {tok}")
-                elif s.get("events"):
-                    lbl.configure(text="event token generates on first enable")
-                else:
-                    lbl.configure(text="")
-            except Exception:
-                pass
+        if "stage_status" in self._w:
+            spec = s.get("stage_spec") or {}
+            for (field, val), btn in self._w["stage_controls"].items():
+                btn.display(active=spec.get(field) == val)
+            self._w["tog_events"].set_disabled(not s.get("capture"))
+            obs = ("OBS  ·  Window Capture → Diffy Capture. Require the exact title. "
+                   "Leave cursor and audio off. Never share your display.")
+            if spec.get("background") == "chroma":
+                obs += " Green key for Glim · similarity 150, smoothness 55, spill 35."
+            self._w["stage_obs"].configure(text=obs)
+            name = (s.get("creature") or {}).get("name") or APP_NAME
+            pair = spec.get("duo") and s.get("stage_zi")
+            cast = f"{name} + Zi" if pair else name
+            state = "Stage open" if s.get("capture") else "Stage closed"
+            bot = "Bot listening" if s.get("events") else "Bot off"
+            hint = "  ·  Zi can join once he lives in the Den." if spec.get("duo") and not pair else ""
+            self._w["stage_status"].configure(
+                text=s.get("stage_notice") or f"{cast}   /   {state}   ·   {bot}{hint}",
+                fg=T.C_DANGER if s.get("stage_notice") else T.C_ACCENT_HI)
         xp = s.get("experience") or {}
         for key, leaf in (("xp_enabled", "enabled"), ("xp_persist", "persist")):
             sw = self._w.get(f"tog_{key}")
@@ -2940,7 +2997,7 @@ class ControlNest:
             else:
                 cline.configure(text=(
                     "%s — not yet anyone in particular. "
-                    "The audition is coming." % c.get("name", "Dïffy")))
+                    "Meet Que, Piv and Glim in Companions." % c.get("name", "Dïffy")))
         self._sync_trust_moments()
         self._sync_trust_drift()
         self._sync_trust_evolution()
@@ -3094,10 +3151,13 @@ class ControlNest:
 
         def _lbl(txt, fg=T.C_MUTED):
             tk.Label(wrap, text=txt, bg=T.C_BG, fg=fg,
-                     font=self._f(7), anchor="w",
-                     justify="left", wraplength=self._u(300)).pack(
+                     font=self._f(9.5), anchor="w",
+                     justify="left", wraplength=self._u(436)).pack(
                          fill="x", pady=(0, self._u(2)))
 
+        error = data.get("save_error") or getattr(self, "_choice_error", "")
+        if error:
+            _lbl(error, fg=T.C_WARN)
         # --- what it is now -------------------------------------------
         if expressed and expressed in names:
             nm = names[expressed]
@@ -3129,6 +3189,8 @@ class ControlNest:
                  fg=T.C_TEXT)
             row = tk.Frame(wrap, bg=T.C_BG)
             row.pack(fill="x", pady=(0, self._u(3)))
+            self._action(row, "Watch in Den", self._watch_growth, width=128,
+                         height=34, kind="primary").pack(side="left", padx=(0, self._u(9)))
             self._mini_btn(row, "not yet, after all",
                            self._decline_evolution,
                            fg=T.C_MUTED).pack(side="left")
@@ -3136,17 +3198,16 @@ class ControlNest:
         # --- ripeness: the offer itself --------------------------------
         if data.get("ripe") and data.get("branch") in names:
             nm = names[data["branch"]]
-            _lbl("It is ready to become %s — %s. This is permanent: "
-                 "it will always have been both. When you are ready, "
-                 "open the Den and watch — it will not happen without "
-                 "you there." % (nm.get("name"), nm.get("epithet")),
-                 fg=T.C_TEXT)
+            _lbl(f"Ready to become {nm.get('name')}  ·  {nm.get('epithet')}", fg=T.C_ACCENT_HI)
+            _lbl("Confirm twice, then visit the Den together. You can withdraw before the change.")
             row = tk.Frame(wrap, bg=T.C_BG)
             row.pack(fill="x", pady=(0, self._u(3)))
             self._consent_btn(row, data["branch"], nm)
             return
         # --- development short of ripeness: honest clues, never a bar -
-        if clue == 2:
+        if data.get("hint"):
+            _lbl(data["hint"], fg=T.C_ACCENT_HI)
+        elif clue == 2:
             _lbl("Something is gathering in it — you can feel it in "
                  "how it moves.")
         elif clue == 1:
@@ -3155,19 +3216,25 @@ class ControlNest:
             _lbl("No sign yet — becoming takes a shared life, "
                  "not a clock.")
 
-    def _express_and_sync(self, branch):
+    def _watch_growth(self):
+        if not self.bridge.den_state().get("enabled"):
+            self._show("den")
+        elif self.bridge.set_den_open(True):
+            self.close_window()
+
+    def _save_form_choice(self, action, *args):
         try:
-            self.bridge.express_form(branch)
+            ok = action(*args)
         except Exception:
-            pass
+            ok = False
+        self._choice_error = "" if ok else "Couldn’t save this choice. Check storage, then retry."
         self._sync_trust_evolution()
 
+    def _express_and_sync(self, branch):
+        self._save_form_choice(self.bridge.express_form, branch)
+
     def _decline_evolution(self):
-        try:
-            self.bridge.decline_evolution()
-        except Exception:
-            pass
-        self._sync_trust_evolution()
+        self._save_form_choice(self.bridge.decline_evolution)
 
     def _consent_btn(self, parent, branch, nm):
         """Two deliberate clicks, the adoption pattern exactly: the
@@ -3190,8 +3257,7 @@ class ControlNest:
                     btn.configure(text="let it become")
                 except tk.TclError:
                     pass
-                self.bridge.consent_evolution(branch)
-                self._sync_trust_evolution()
+                self._save_form_choice(self.bridge.consent_evolution, branch)
                 return
             state["armed"] = True
             try:
@@ -3207,7 +3273,7 @@ class ControlNest:
                 except tk.TclError:
                     pass
             try:
-                self.win.after(4000, _disarm)
+                self._later(4000, _disarm)
             except tk.TclError:
                 pass
 
@@ -3260,16 +3326,18 @@ class ControlNest:
             ok = messagebox.askyesno(
                 "Forget its whole life",
                 "Erase every remembered moment, every milestone and "
-                "first, and the treasury of traded lines? The creature "
-                "starts its life fresh — nothing can be restored.",
+                "first, the friend book, playdates and the treasury of traded lines? Den objects and "
+                "paintings will stay, without their links to these memories. "
+                "You can’t undo this.",
                 parent=self.win)
         except tk.TclError:
             ok = False
         if ok:
-            self.bridge.forget_experience()
+            if not self.bridge.forget_experience():
+                messagebox.showerror("Forget its whole life", "Couldn’t finish erasing memories. Check your data folder.",
+                                     parent=self.win)
 
     def _view_system(self, parent):
-        self._sub_nav(parent, "system")
         self._view_header(parent, "Desktop & System")
         self._section(parent, "Roaming ground")
         snap = self._snap()

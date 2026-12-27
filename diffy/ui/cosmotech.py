@@ -29,6 +29,7 @@ from .nest_theme import (C_ACCENT, C_ACCENT_HI, C_BG, C_BORDER, C_CARD,
 def install(root) -> bool:
     """Idempotently install the CosmoTech ttk theme on a Tk widget's
     interpreter. Returns True the first time it actually configures."""
+    root = root._root()
     if getattr(root, "_cosmotech_installed", False):
         return False
     style = ttk.Style(root)
@@ -140,6 +141,7 @@ def install(root) -> bool:
     style.map(
         "Accent.TButton",
         background=[("pressed", C_ACCENT), ("active", C_ACCENT_HI)],
+        foreground=[("active", C_BG), ("!active", "#FFFFFF")],
         bordercolor=[("active", "#FFFFFF")],
     )
     # Compact variant for dense toolbars where every pixel counts.
@@ -211,21 +213,10 @@ def install(root) -> bool:
     root.option_add("*TCombobox*Listbox*selectBackground", C_ACCENT)
     root.option_add("*TCombobox*Listbox*selectForeground", "#FFFFFF")
 
-    style.configure(
-        "Horizontal.TScale",
-        background=C_ACCENT,
-        troughcolor=C_CARD,
-        bordercolor=C_BORDER,
-        lightcolor=C_ACCENT,
-        darkcolor=C_ACCENT,
-        sliderrelief="flat",
-        sliderthickness=14,
-    )
-    style.map(
-        "Horizontal.TScale",
-        background=[("active", C_ACCENT_HI), ("pressed", C_ACCENT_HI)],
-        troughcolor=[("active", C_CARD_HI)],
-    )
+    # A thin rail and round thumb retain ttk's pointer, key and focus
+    # bindings in every editor. The Nest also scales by monitor.
+    scale_name = _scale_style(root, root.winfo_fpixels("1i") / 96, C_PANEL)
+    style.layout("Horizontal.TScale", style.layout(scale_name))
 
     style.configure("TSeparator", background=C_BORDER)
 
@@ -246,6 +237,15 @@ def install(root) -> bool:
             _sb,
             background=[("pressed", C_ACCENT_HI), ("active", C_ACCENT)],
         )
+
+    style.layout("Nest.Vertical.TScrollbar", [
+        ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": True, "sticky": "nswe"})
+        ]})
+    ])
+    style.configure("Nest.Vertical.TScrollbar", arrowsize=7, width=7,
+                    troughcolor=C_BG, bordercolor=C_BG,
+                    background=C_RAISED, lightcolor=C_RAISED, darkcolor=C_RAISED)
 
     # Entry-class widgets (clam draws a flat field we can fully color).
     for _entry in ("TEntry", "TSpinbox"):
@@ -323,6 +323,8 @@ def button(parent, text, command, accent=False):
     return tk.Button(parent, text=text, command=command,
                      bg=C_ACCENT if accent else C_CARD, fg=C_TEXT,
                      activebackground=C_ACCENT_HI, activeforeground=C_BG,
+                     highlightthickness=1, highlightbackground=C_BG,
+                     highlightcolor=C_CYAN,
                      relief="flat", bd=0, padx=10, pady=5,
                      font=(FONT_MAIN, 9), cursor="hand2", takefocus=True)
 
@@ -407,33 +409,48 @@ class Switch(tk.Canvas):
         self.bind("<Return>", self._click)
         self._draw()
 
+    def destroy(self):
+        self._cmd = self._image = None
+        super().destroy()
+
+    def set_disabled(self, disabled):
+        if self._disabled != disabled:
+            self._disabled = disabled
+            self.configure(takefocus=not disabled,
+                           cursor="arrow" if disabled else "hand2")
+            self._draw()
+
     def _click(self, _e=None):
         if not self._disabled:
             self._cmd(not self._on)
         return "break"
 
     def set(self, on):
-        self._on = bool(on)
-        self._draw()
+        if self._on != bool(on):
+            self._on = bool(on)
+            self._draw()
 
     def get(self):
         return self._on
 
     def _draw(self):
+        from .nest_controls import _plate
+        from .portraits import photo
         self.delete("all")
         w, h = int(self.cget("width")), int(self.cget("height"))
-        r = h / 2
-        bg = C_ACCENT if self._on else C_RAISED
+        bg = self.cget("bg")
+        fill = C_ACCENT_HI if self._on else C_RAISED
+        dot = C_BG if self._on else C_TEXT
         if self._disabled:
-            bg = C_CARD
-        self.create_oval(1, 1, h - 1, h - 1, fill=bg, outline="")
-        self.create_oval(w - h + 1, 1, w - 1, h - 1, fill=bg, outline="")
-        self.create_rectangle(h / 2, 1, w - h / 2, h - 1, fill=bg, outline="")
-        k = r - 2
-        cx = (w - r - 2) if self._on else (r + 1)
-        self.create_oval(cx - k, r - k, cx + k, r + k,
-                         fill="#FFFFFF" if self._on else C_MUTED,
-                         outline="")
+            fill, dot = C_BORDER, C_MUTED
+        # Match the rounded controls at every monitor scale.
+        pad = max(2, round(h/7))
+        d = h-2*pad
+        pixels = _plate(w, h, h/2, bg, fill, fill).copy()
+        start = w-h+pad if self._on else pad
+        pixels[pad:pad+d, start:start+d] = _plate(d, d, d/2, fill, dot, dot)
+        self._image = photo(self, pixels)
+        self.create_image(0, 0, anchor="nw", image=self._image)
 
 
 class Seg(tk.Frame):
@@ -441,24 +458,23 @@ class Seg(tk.Frame):
 
     def __init__(self, master, options, current, on_pick, scale=1.0,
                  font=None, bg=C_PANEL):
-        super().__init__(master, bg=bg)
+        from .nest_controls import Action
+        super().__init__(master, bg=C_BG)
         self._on_pick = on_pick
         self._value = current
         self._btns = {}
-        for oid, label in options:
-            b = tk.Label(self, text=label, padx=int(9 * scale),
-                         pady=int(3 * scale), bg=C_CARD, fg=C_MUTED,
-                         font=font, cursor="hand2", takefocus=1,
-                         highlightthickness=1,
-                         highlightbackground=C_CARD,
-                         highlightcolor=C_ACCENT)
-            b.pack(side="left", padx=(0, int(4 * scale)))
-            b.bind("<Button-1>", lambda _e, o=oid: self._pick(o))
-            b.bind("<Return>", lambda _e, o=oid: self._pick(o))
-            b.bind("<space>", lambda _e, o=oid: self._pick(o))
-            hover(b, C_CARD, C_CARD_HI,
-                  on_now=lambda o=oid: C_CARD_SEL if o == self._value
-                  else C_CARD)
+        # Size around each label, distributing the remaining space. Split
+        # unusually long lists (e.g. many monitors) across rows.
+        size = max(12, round(abs(font[1])/scale)) if font else 13
+        limit = 5
+        for i, (oid, label) in enumerate(options):
+            if i % limit == 0:
+                row = tk.Frame(self, bg=C_BG)
+                row.pack(fill="x", pady=(0 if not i else 4, 0))
+            width = self.tk.call("font", "measure", (FONT_SEMI, -round(size*scale)), label)
+            b = Action(row, label, lambda o=oid: self._pick(o),
+                       width=width/scale+4, height=33, size=size, scale=scale)
+            b.pack(side="left", fill="x", expand=True, padx=round(2*scale))
             self._btns[oid] = b
         self._paint()
 
@@ -471,10 +487,7 @@ class Seg(tk.Frame):
 
     def _paint(self):
         for oid, b in self._btns.items():
-            sel = oid == self._value
-            b.configure(bg=C_CARD_SEL if sel else C_CARD,
-                        fg=C_ACCENT_HI if sel else C_MUTED,
-                        highlightbackground=C_ACCENT if sel else C_CARD)
+            b.display(active=oid == self._value)
 
 
 class Tile(tk.Frame):
@@ -484,8 +497,8 @@ class Tile(tk.Frame):
                  font_title=None, font_desc=None, bg=C_CARD):
         super().__init__(master, bg=bg,
                          highlightthickness=1,
-                         highlightbackground=C_BORDER,
-                         highlightcolor=C_ACCENT)
+                         highlightbackground=C_BORDER, cursor="hand2",
+                         highlightcolor=C_CYAN)
         self._selected = False
         self._on_pick = on_pick
         self._bg = bg
@@ -497,6 +510,8 @@ class Tile(tk.Frame):
         self._lbl_d = tk.Label(self, text=desc, bg=bg, fg=C_MUTED,
                                font=font_desc, anchor="w",
                                justify="left", wraplength=int(140 * scale))
+        self._lbl_d.bind("<Configure>", lambda e: self._lbl_d.configure(
+            wraplength=max(24, e.width - 6)))
         self._lbl_d.pack(fill="x", padx=int(10 * scale),
                          pady=(0, int(7 * scale)))
         self.configure(takefocus=1)
@@ -526,33 +541,87 @@ class Tile(tk.Frame):
     def set(self, selected: bool):
         self._selected = bool(selected)
         self.configure(highlightbackground=(
-            C_ACCENT if selected else C_BORDER))
+            C_ACCENT_HI if selected else C_BORDER))
         self._paint(C_CARD_SEL if selected else self._bg)
+
+
+def _scale_style(master, scale, bg=C_BG):
+    """Use image elements so ttk retains native drag and keyboard behavior."""
+    import numpy as np
+    from .nest_controls import _plate
+    from .portraits import photo
+    from .nest_theme import hex_to_rgb255
+
+    root = master._root()
+    size = max(14, round(20*scale))
+    prefix = f"Diffy{size}{bg[1:]}.Horizontal"
+    name = prefix + ".TScale"
+    if not hasattr(root, "_nest_sliders"):
+        root._nest_sliders = {}
+    if name in root._nest_sliders:
+        return name
+    # ttk tiles image elements. A thin source strip needs hundreds of
+    # GDI copies per repaint. Share a wide strip but keep the minimum
+    # geometry tiny so short controls still fit in the Studio.
+    track = np.empty((size, 512, 3), np.uint8)
+    track[:] = hex_to_rgb255(bg)
+    half = max(1, round(2*scale))
+    track[size//2-half:size//2+half] = hex_to_rgb255(C_RAISED)
+    trough = photo(root, track)
+    d = size - 2
+    thumbs = [photo(root, _plate(d, d, d/2, bg, fill, bg))
+              for fill in (C_ACCENT_HI, C_CYAN)]
+    root._nest_sliders[name] = (trough, *thumbs)
+    style = ttk.Style(root)
+    style.element_create(prefix+".trough", "image", trough, width=2, sticky="we")
+    style.element_create(prefix+".slider", "image", thumbs[0],
+                         ("pressed", thumbs[1]), ("active", thumbs[1]),
+                         ("focus", thumbs[1]))
+    style.layout(name, [(prefix+".trough", {"sticky": "we", "children": [
+        (prefix+".slider", {"side": "left", "sticky": ""})]})])
+    return name
 
 
 class LiveScale(ttk.Scale):
     """ttk.Scale with preview-vs-commit split + drag tracking."""
 
     def __init__(self, master, lo, hi, value, on_preview, on_commit,
-                 on_drag=None, length=200):
-        self._var = tk.DoubleVar(value=value)
+                 on_drag=None, length=200, scale=1.):
+        self._var = tk.DoubleVar(master, value=value)
         super().__init__(master, from_=lo, to=hi, variable=self._var,
                          orient="horizontal", length=length,
-                         command=self._moved)
+                         style=_scale_style(master, scale), command=self._moved)
         self._on_preview = on_preview
         self._on_commit = on_commit
         self._on_drag = on_drag or (lambda on: None)
         self._dragging = False
         self._suppress = False
+        self._readout = None
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<ButtonRelease-1>", self._release)
+        # ttk's default 1-unit arrow step would jump a normalized scale
+        # straight from minimum to maximum.
+        for key in ("Left", "Right", "Down", "Up", "Home", "End"):
+            self.bind(f"<{key}>", self._key_move)
         self.bind("<KeyRelease>", self._key_release)
+
+    def bind_readout(self, label: tk.Label, fmt: str = "{:.0%}") -> None:
+        """Keep the displayed value in sync even during an unsaved drag."""
+        self._readout = label
+        self._format = fmt
+        self._display_value()
+
+    def _display_value(self):
+        if self._readout is not None:
+            self._readout.configure(text=self._format.format(self.get()))
 
     def _moved(self, _raw):
         if not self._suppress:
+            self._display_value()
             self._on_preview(self._var.get())
 
     def _press(self, _e):
+        self.focus_set()
         self._dragging = True
         self._on_drag(True)
 
@@ -561,8 +630,18 @@ class LiveScale(ttk.Scale):
         self._on_drag(False)
         self._on_commit(self._var.get())
 
+    def _key_move(self, event):
+        lo, hi = float(self.cget("from")), float(self.cget("to"))
+        step = (hi-lo)/100
+        target = self.get() + (step if event.keysym in ("Right", "Up") else -step)
+        value = {"Home": lo, "End": hi}.get(event.keysym, target)
+        self._var.set(min(hi, max(lo, value)))
+        self._moved(None)
+        return "break"
+
     def _key_release(self, _e):
-        self._on_commit(self._var.get())
+        if _e.keysym in ("Left", "Right", "Up", "Down", "Home", "End"):
+            self._on_commit(self._var.get())
 
     def set(self, v):
         if self._dragging:
@@ -570,6 +649,7 @@ class LiveScale(ttk.Scale):
         self._suppress = True
         try:
             self._var.set(v)
+            self._display_value()
         finally:
             self._suppress = False
 
@@ -698,7 +778,7 @@ def bind_drag(win, widgets, *, on_drag=None, clamp_live: bool = False):
                 _, work = nw.monitor_work_area(e.x_root, e.y_root)
                 nx, ny = nw.clamp_inside(
                     work, nx, ny, win.winfo_width(), win.winfo_height())
-            win.geometry(f"{nx:+d}{ny:+d}")
+            win.geometry(f"+{nx}+{ny}")
         except tk.TclError:
             pass
 
@@ -710,7 +790,7 @@ def bind_drag(win, widgets, *, on_drag=None, clamp_live: bool = False):
                 work, win.winfo_x(), win.winfo_y(),
                 win.winfo_width(), win.winfo_height())
             if (x, y) != (win.winfo_x(), win.winfo_y()):
-                win.geometry(f"{x:+d}{y:+d}")
+                win.geometry(f"+{x}+{y}")
         except tk.TclError:
             pass
 
@@ -733,14 +813,15 @@ def titlebar(win, parent, *, title, on_close=None, on_minimize=None,
     the top of `parent` (usually the ``shell`` frame from
     :func:`toplevel`) followed by a 1 px border hairline; the caller
     packs content beneath."""
-    bar = tk.Frame(parent, bg=C_PANEL, height=28)
+    scale = win.winfo_fpixels("1i") / 96
+    bar = tk.Frame(parent, bg=C_PANEL, height=round(34*scale))
     bar.pack(fill="x", side="top")
     bar.pack_propagate(False)
     glyph_lbl = tk.Label(bar, text=glyph, bg=C_PANEL, fg=C_ACCENT_HI,
                          font=(FONT_SEMI, 10))
     glyph_lbl.pack(side="left", padx=(10, 0))
     title_lbl = tk.Label(bar, text=title, bg=C_PANEL, fg=C_TEXT,
-                         font=(FONT_SEMI, 9))
+                         font=(FONT_SEMI, 10))
     title_lbl.pack(side="left", padx=(7, 0))
 
     def _restore_geometry():
@@ -758,7 +839,7 @@ def titlebar(win, parent, *, title, on_close=None, on_minimize=None,
             cy = win.winfo_y() + win.winfo_height() // 2
             _mon, work = nw.monitor_work_area(cx, cy)
             win._cosmo_restore = win.geometry()
-            win.geometry("%dx%d%+d%+d" % (work[2] - work[0],
+            win.geometry("%dx%d+%d+%d" % (work[2] - work[0],
                                           work[3] - work[1],
                                           work[0], work[1]))
         except tk.TclError:
@@ -766,14 +847,16 @@ def titlebar(win, parent, *, title, on_close=None, on_minimize=None,
 
     def _chrome_btn(text, command, danger=False):
         btn = tk.Label(bar, text=text, bg=C_PANEL, fg=C_MUTED,
-                       font=(FONT_MAIN, 10), width=3, pady=3,
-                       cursor="hand2")
+                       font=(FONT_MAIN, 11), width=3, pady=3,
+                       cursor="hand2", takefocus=1, highlightthickness=1,
+                       highlightbackground=C_PANEL, highlightcolor=C_CYAN)
         btn.bind("<Enter>", lambda _e, b=btn, d=danger: b.configure(
             bg=C_DANGER if d else C_CARD_HI,
-            fg=C_TEXT if d else C_ACCENT_HI), add="+")
+            fg=C_BG if d else C_ACCENT_HI), add="+")
         btn.bind("<Leave>", lambda _e, b=btn: b.configure(
             bg=C_PANEL, fg=C_MUTED), add="+")
-        btn.bind("<Button-1>", lambda _e, c=command: c())
+        for seq in ("<Return>", "<space>", "<Button-1>"):
+            btn.bind(seq, lambda _e, c=command: c())
         btn.pack(side="right")
         return btn
 
@@ -782,7 +865,15 @@ def titlebar(win, parent, *, title, on_close=None, on_minimize=None,
     if maximizable:
         _chrome_btn("\u25a1", _toggle_max)
     if on_minimize is not None:
-        _chrome_btn("\u2014", on_minimize)
+        def _minimize():
+            if win.overrideredirect() and on_minimize == win.iconify:
+                # Tk refuses iconify on borderless windows. The outer
+                # frame is a normal, restorable Windows taskbar window.
+                from ..platform_win.defs import user32
+                user32.ShowWindow(frame_hwnd(win), 6)  # SW_MINIMIZE
+            else:
+                on_minimize()
+        _chrome_btn("\u2014", _minimize)
     bind_drag(win, (bar, glyph_lbl, title_lbl), on_drag=on_drag,
               clamp_live=clamp_live)
     if maximizable:

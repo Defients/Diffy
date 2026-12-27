@@ -1,50 +1,13 @@
-"""Capture surface — a plain opaque window mirroring the creature.
+"""Opaque OBS window. The only input is the public stage's own BGRA plate.
 
-The desktop overlay is a layered per-pixel-alpha window: composited by
-DWM, invisible to OBS window capture, erratic under game capture. That
-is correct for the desktop — the creature floats over the owner's work
-— and useless for streaming, where the capture software must find a
-window it can read.
-
-This window is the answer capture software understands: an ordinary
-opaque square, no layering, no click-through, no alpha tricks. Each
-frame it fills itself with the configured background — chroma green
-for keying, or a deep charcoal — and AlphaBlends the creature's own
-premultiplied frame into the middle, scaled to fit. GDI does the
-composite; nothing re-renders. OBS window-captures it, virtual cameras
-restream it, chroma-key strips the green, and the creature performs in
-the stream exactly as it does on the desktop.
-
-Deliberately not topmost: it is a layout element in a streaming scene,
-not an overlay on the owner's work. Dragging anywhere moves it (the
-client area answers HTCAPTION) so a borderless square stays placeable.
-
-Zero cost when disabled — the app only constructs this when the
-capture gate opens, and destroys it when the gate closes.
+Keep WS_EX_APPWINDOW and the stable title for Window Capture. No desktop
+copy, layered-window source, chrome, or fallback to any other surface.
 """
 
 import ctypes
 import ctypes.wintypes as wintypes
 
 from .defs import user32, gdi32, POINT, RECT, SRCCOPY
-
-msimg32 = ctypes.WinDLL("msimg32")
-
-
-class _BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [("BlendOp", wintypes.BYTE), ("BlendFlags", wintypes.BYTE),
-                ("SourceConstantAlpha", wintypes.BYTE),
-                ("AlphaFormat", wintypes.BYTE)]
-
-
-msimg32.AlphaBlend.argtypes = [
-    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    _BLENDFUNCTION]
-msimg32.AlphaBlend.restype = wintypes.BOOL
-
-AC_SRC_OVER = 0x00
-AC_SRC_ALPHA = 0x01
 
 WS_POPUP = 0x80000000
 WS_EX_NOACTIVATE = 0x08000000
@@ -57,9 +20,6 @@ WM_ERASEBKGND = 0x0014
 WM_NCHITTEST = 0x0084
 WM_EXITSIZEMOVE = 0x0232
 HTCAPTION = 2
-
-COLOR_CHROMA = (0x00, 0xFF, 0x00)       # pure keying green (RGB)
-COLOR_OPAQUE = (0x14, 0x14, 0x1E)       # deep charcoal (RGB)
 
 class PAINTSTRUCT(ctypes.Structure):
     _fields_ = [("hdc", wintypes.HDC), ("fErase", wintypes.BOOL),
@@ -74,7 +34,7 @@ WNDPROC_TYPE = ctypes.WINFUNCTYPE(
 
 
 class CaptureWindow:
-    """Owns the opaque mirror window + backing DIB. Single-threaded."""
+    """Owns the opaque stage window + backing DIB. Single-threaded."""
 
     def __init__(self, size: int = 480, class_name="DiffyCaptureSurface"):
         self.size = int(size)
@@ -124,10 +84,10 @@ class CaptureWindow:
         wc.hInstance = kernel32.GetModuleHandleW(None)
         wc.hCursor = None
         wc.lpszClassName = self.class_name
+        # A pre-existing class would route paints to the previous
+        # instance's callback (possibly already freed after a resize).
         if not user32.RegisterClassExW(ctypes.byref(wc)):
-            err = kernel32.GetLastError()
-            if err != 1410:  # ERROR_CLASS_ALREADY_EXISTS
-                raise OSError(f"RegisterClassEx failed: {err}")
+            raise OSError(f"RegisterClassEx failed: {kernel32.GetLastError()}")
         self._class_registered = True
 
     def _alloc_dib(self, hdc_screen):
@@ -188,46 +148,23 @@ class CaptureWindow:
         return (cx, cy)
 
     # ------------------------------------------------------------ painting
-    def present_from(self, overlay, background: str = "chroma"):
-        """One frame: fill background, AlphaBlend the creature's frame
-        centered and scaled to fit, push to the screen. Returns cost ms."""
-        if not self.hwnd or not self.visible or self.dc_mem is None:
-            return 0.0
-        import time
-        t0 = time.perf_counter()
-        rgb = COLOR_CHROMA if background == "chroma" else COLOR_OPAQUE
-        # The fill dominates cost if done as a broadcast assignment —
-        # 0.7 ms vs 0.015 ms for a memcpy of a cached template. The
-        # template rebuilds only when the background choice changes.
-        key = (rgb, self.size)
-        tmpl = getattr(self, "_bg_template", None)
-        if tmpl is None or getattr(self, "_bg_key", None) != key:
-            import numpy as np
-            tmpl = np.empty_like(self.frame)
-            tmpl[:, :] = (rgb[2], rgb[1], rgb[0], 255)  # BGRA memory order
-            self._bg_template = tmpl
-            self._bg_key = key
-        np.copyto(self.frame, tmpl)
-        src_size = int(getattr(overlay, "size", 0) or 0)
-        src_dc = getattr(overlay, "dc_mem", None)
-        if src_dc and src_size:
-            # fit the creature frame inside the capture square with a
-            # small margin — the overlay frame already centers the body
-            margin = max(4, self.size // 32)
-            fit = self.size - margin * 2
-            scale = min(fit / src_size, 1.6)  # never upscale absurdly
-            dw = max(1, int(src_size * scale))
-            dx = (self.size - dw) // 2
-            blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-            msimg32.AlphaBlend(
-                self.dc_mem, dx, dx, dw, dw,
-                src_dc, 0, 0, src_size, src_size, blend)
+    def present(self, frame):
+        """Blit exactly the public image. A missing window ends the session."""
+        if not self.hwnd or self.frame is None:
+            raise RuntimeError("Capture window closed")
+        self.frame[:] = frame
+        if not self.visible:
+            return
         hdc = user32.GetDC(self.hwnd)
-        if hdc:
-            gdi32.BitBlt(hdc, 0, 0, self.size, self.size,
-                         self.dc_mem, 0, 0, SRCCOPY)
+        if not hdc:
+            raise OSError("Stage DC unavailable")
+        try:
+            if not gdi32.BitBlt(hdc, 0, 0, self.size, self.size,
+                                self.dc_mem, 0, 0, SRCCOPY):
+                raise OSError("Stage paint failed")
+            gdi32.GdiFlush()
+        finally:
             user32.ReleaseDC(self.hwnd, hdc)
-        return (time.perf_counter() - t0) * 1000.0
 
     # ------------------------------------------------------------ visibility
     def set_visible(self, on: bool):
@@ -238,6 +175,7 @@ class CaptureWindow:
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if on else SW_HIDE)
 
     def destroy(self):
+        self.visible = False
         if self.hwnd:
             user32.DestroyWindow(self.hwnd)
             self.hwnd = None
@@ -248,7 +186,12 @@ class CaptureWindow:
                 self.dib = None
             gdi32.DeleteDC(self.dc_mem)
             self.dc_mem = None
-        self.frame = None
+        self.frame = self.dib_bits = None
+        if self._class_registered:
+            from .defs import kernel32
+            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+            user32.UnregisterClassW(self.class_name, kernel32.GetModuleHandleW(None))
+            self._class_registered = False
 
     # ------------------------------------------------------------ messages
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
@@ -275,6 +218,7 @@ class CaptureWindow:
                         pass
             return 0
         if msg == WM_DESTROY:
+            self.visible = False
             self.hwnd = None
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)

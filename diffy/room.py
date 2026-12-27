@@ -129,6 +129,10 @@ class ExpressionRoom:
         concurrent with any desk-level hold, so they are checked as
         independent booleans, not as one reason the room is held."""
         app = self._app
+        # An invite may be visible in a private message while pairing.
+        # Hold screen-aware initiative through setup and play.
+        if getattr(app, "_visit_phase", "idle") != "idle":
+            return True
         if app._keeping_space() or app._game_live():
             return True
         brain = self._brain()

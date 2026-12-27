@@ -17,12 +17,12 @@ import traceback
 
 import numpy as np
 
-from .identity import APP_ID
+from .identity import APP_ID, APP_NAME
 from .config import (Config, PERSONALITIES, MOTION_STYLES, QUICK_MODES,
                      apply_quick_mode_overlay)
-from .den.cast import FORMS as DEN_FORMS, apply_form_overlay
+from .den.cast import FORMS as DEN_FORMS
+from .creature.species import active_species, channels
 from .sim.brain import Params
-from .sim.body import BodyParams
 from .sim.telemetry import FrameProfiler
 from .sim.world import Sim
 from .voice import Voice
@@ -73,6 +73,11 @@ CMD_SPATIAL = 14
 CMD_SPATIAL_AVOID = 15
 CMD_INTERACT = 16
 CMD_PRESENTATION = 17
+CMD_VIEWERS = 18
+CMD_END_STAGE = 19
+CMD_VISIT = 20
+CMD_LEAVE = 21
+CMD_PASS = 22
 CMD_PERS = 200
 CMD_THEME = 300
 CMD_FPS = 400
@@ -103,6 +108,33 @@ VIEWPORT_BUCKETS = (192, 256, 320, 448, 576, 704, 880)
 PRESET_IDS_ORDERED = list(BUNDLED_PRESETS.keys())
 
 
+def _body_params(cfg, creature):
+    """The same geometry on adoption, live transformation and restart."""
+    from .creature.species import body_params
+    branch = (getattr(creature, "evolution", None) or {}).get("branch")
+    return body_params(active_species(cfg, creature), branch,
+                       count=int(cfg.get("creature.particle_count", 13)),
+                       radius=float(cfg.get("creature.base_radius", 31.0)))
+
+
+def _companion_theme(cfg, creature):
+    """Species colors are defaults. A deliberate palette survives a restart."""
+    from .creature.species import species_spec
+    from .evolution.forms import branch_spec
+
+    selected = cfg.get("render.theme", "cosmos")
+    species = getattr(creature, "species", None)
+    if cfg.get("render.lock_colors", False):
+        return selected
+    if not species:
+        preview = cfg.get("den.form") if cfg.get("den.enabled", False) else None
+        return DEN_FORMS[preview]["theme"] if preview in DEN_FORMS else selected
+    if cfg.get("render.theme_selected", False) or selected != "cosmos":
+        return selected
+    spec = branch_spec(creature.evolution.get("branch")) or species_spec(species)
+    return (spec or {}).get("theme", selected)
+
+
 class DiffyApp:
     def __init__(self, config: Config, open_studio_on_start: bool = False,
                  use_tray: bool = True):
@@ -122,7 +154,12 @@ class DiffyApp:
         self.region = None
         self.sim = None
         self.overlay = None
-        self.capture_window = None     # built lazily by the capture gate
+        self.capture_window = None
+        self.stage = None
+        self.stage_notice = ""
+        self._stage_last = 0.
+        self._capture_xy = None
+        self._session_file = None
         self.trail_overlay = None
         self.raster = None
         self.preset_store = None
@@ -202,6 +239,11 @@ class DiffyApp:
         # THE DEN — the creature's physical home. Strictly opt-in: with
         # den.enabled false nothing here is even constructed.
         self.den = None                 # DenRuntime (setup, lazy)
+        self._visit_link = None
+        self._visit_phase = "idle"
+        self._visit_note = ""
+        self._friends = self._friend_visit = None
+        self._friend_issue = ""
         self.den_window = None          # platform DenWindow (setup, lazy)
         self.den_chooser = None         # Tk chooser panel (ui/den_chooser)
         self._den_save_next = 0.0       # dirty-flush cadence
@@ -240,15 +282,9 @@ class DiffyApp:
             motion_style=str(mo.get("style", "expressive")),
             motion_per_maneuver=dict(mo.get("per_maneuver", {})),
         )
-        # VITATRIX species temperament — multiplicative composition over
-        # the configured personality, UNDER the quick-mode and form
-        # layers (the documented precedence). An unadopted creature is
-        # the neutral animal: this layer is a strict no-op and the
-        # behavioral fingerprints are untouched.
-        try:
-            species = getattr(getattr(self, "creature", None), "species", None)
-        except Exception:
-            species = None
+        # A reversible preview goes through the same layers and clamps
+        # as adoption. Quick modes always have the last word.
+        species = active_species(self.cfg, getattr(self, "creature", None))
         if species:
             from .creature.species import apply_species_baseline
             apply_species_baseline(p, species)
@@ -290,14 +326,6 @@ class DiffyApp:
         # restores the user's real personality verbatim.
         apply_quick_mode_overlay(
             p, self.cfg.get("nest.quick_mode", "roam"))
-        # A chosen Den form rides last — but only for the unadopted
-        # creature. Once a species lives in the temperament layer the
-        # costume would either duplicate it (same key) or contradict it
-        # (different key): identity supersedes presentation, always.
-        if self.cfg.get("den.enabled", False):
-            form = self.cfg.get("den.form")
-            if form and not species:
-                apply_form_overlay(p, form)
         return p
 
     def _build_region(self):
@@ -325,38 +353,8 @@ class DiffyApp:
             log.exception("CREATURE identity failed to start — without it")
             self.creature = None
         p = self._build_params()
-        n_outer = max(6, int(self.cfg.get("creature.particle_count", 13)) - 1)
-        size_bias = 1.0
-        ring_ratio = 1.13
-        try:
-            _sp = getattr(getattr(self, "creature", None), "species", None)
-        except Exception:
-            _sp = None
-        if _sp:
-            # the species silhouette: ring geometry is identity, but the
-            # owner's hand on the particle count stays sovereign — only
-            # an untouched default yields to the species
-            from .creature.species import species_spec
-            _spec = species_spec(_sp)
-            if _spec is not None:
-                _sil = dict(_spec["silhouette"])
-                try:
-                    _evo = getattr(self.creature, "evolution", None)
-                    _br = (_evo or {}).get("branch")
-                    if _br:
-                        from .evolution.forms import compose_silhouette
-                        _sil = compose_silhouette(_sil, _br)
-                except Exception:
-                    pass
-                if int(self.cfg.get("creature.particle_count", 13)) == 13:
-                    n_outer = max(6, int(_sil["n_outer"]))
-                    ring_ratio = float(_sil.get("ring_ratio", 1.13))
-                size_bias = float(_sil.get("size_bias", 1.0))
-        bp = BodyParams(
-            n_outer=n_outer,
-            ring_radius=self.cfg.get("creature.base_radius", 31.0) * ring_ratio * size_bias,
-            core_radius=self.cfg.get("creature.base_radius", 31.0) * 0.65 * size_bias,
-            outer_radius=self.cfg.get("creature.base_radius", 31.0) * 0.48 * size_bias)
+        bp = _body_params(self.cfg, self.creature)
+        self._preview_key = active_species(self.cfg, self.creature)
         self.sim = Sim(self.region, p, body_params=bp)
         self.sim.glass.enabled = bool(self.cfg.get("diffy.glass", True))
         # HOME — the creature's own map of familiar places. Own-body
@@ -437,7 +435,7 @@ class DiffyApp:
             and self.trail_engine.active_preset.get("id") == "legacy_zwoop"
         )
         self.raster = Rasterizer(
-            win, theme=self.cfg.get("render.theme", "cosmos"),
+            win, theme=_companion_theme(self.cfg, self.creature),
             effects=int(self.cfg.get("render.effects_level", 2)),
             opacity=float(self.cfg.get("render.opacity", 0.92)),
             trail=is_legacy_preset)
@@ -452,11 +450,11 @@ class DiffyApp:
             on_apply=self._on_studio_apply,
             on_commit=self._on_studio_commit,
             on_clear_trails=self._on_clear_trails,
-            theme_name=self.cfg.get("render.theme", "cosmos"),
+            theme_name=self.raster.theme_name,
             body_state={
                 "size": self.sim.body.size_scale,
                 "match_trails": self.trail_engine.match_body,
-                "theme": self.cfg.get("render.theme", "cosmos"),
+                "theme": self.raster.theme_name,
                 "opacity": self.raster.opacity,
                 "palette": copy.deepcopy(
                     self.cfg.get("render.custom_theme", {})),
@@ -551,8 +549,17 @@ class DiffyApp:
             from .ui.chat_overlay import DiffyChatOverlay
             from .ui.mind_settings import MindSettings
             self.mind = DiffyMindController(self.cfg)
+            self.mind.companion_provider = self.companion_profile
+            self.mind.friend_provider = self.friend_rows
+            self.mind.wish_provider = self.playdate_wish
+            self.mind.plan_provider = self.playdate_plans
+            self.mind.keepsake_provider = self.playdate_shelf
+            if self.creature is not None:
+                self.mind.sync_companion(self.creature.name, self.creature.species)
             self.sim.mind_bridge = self.mind.behavior
-            self.chat = DiffyChatOverlay(self.mind, self.ui_host, self._chat_anchor, self.open_mind_settings)
+            self.chat = DiffyChatOverlay(
+                self.mind, self.ui_host, self._chat_anchor, self.open_mind_settings,
+                body_style=lambda: (self.raster.theme_name, self.sim.body.p.n_outer))
             self.mind_settings = MindSettings(self.mind, self.ui_host, self.open_conversation, self._chat_anchor)
             self.ui_host.register(self.chat)
             self.ui_host.register(self.mind_settings)
@@ -573,6 +580,7 @@ class DiffyApp:
             from .learning.runtime import LearningRuntime
             from .ui.glasshouse import Glasshouse
             self.learning = LearningRuntime(self.cfg)
+            self.learning.on_recall_changed = self._learning_changed
             self.glasshouse = Glasshouse(self.ui_host, self.learning, self._purge_learning_echoes)
             self.ui_host.register(self.glasshouse)
             if self.mind is not None:
@@ -636,7 +644,8 @@ class DiffyApp:
             log.exception("Music ear unavailable; it cannot listen along")
         try:
             from .platform_win.autostart import migrate_startup_entry
-            migrate_startup_entry()
+            if self.cfg.default_profile:
+                migrate_startup_entry()
         except Exception:
             log.exception("startup entry migration skipped")
         try:
@@ -667,23 +676,24 @@ class DiffyApp:
         self._apply_form_visuals()
         if self.use_tray:
             self.tray = TrayIcon(
-                "Dïffy",
                 on_command=self._on_command,
+                on_click=self._on_menu_request,
                 on_double=self.open_trail_studio,
                 get_spec=self._fallback_menu_spec,
                 on_menu=self._on_menu_request,
             )
+            self._sync_tray()
             self.tray.create()
         self._monitor_sig = tuple((r.left, r.top, r.right, r.bottom)
                                   for r in enum_monitors())
         if self.open_studio_on_start:
             self.open_trail_studio()
-        self._capture_xy = None
-        self._sync_capture_window()
-        self._sync_events()
+        # No saved preference authorizes opening a public session.
         log.info("setup complete")
 
     def open_trail_studio(self, tab: str | None = None):
+        if self._presentation_active():
+            return
         if self.studio is not None:
             self.studio.open_window(tab)
 
@@ -796,28 +806,62 @@ class DiffyApp:
             log.exception("Mind tick failed")
 
     # ------------------------------------------------------ the nest
-    def _on_menu_request(self):
-        """Tray right-click — open (or raise) The Nest; native menu only
+    def _sync_tray(self):
+        """Only public state belongs in a shell tooltip, never a user name,
+        private text, or observations. Changes come through _bump."""
+        try:
+            species = getattr(self.creature, "species", None)
+            if self._presentation_active():
+                status = "Click for presentation controls"
+                if getattr(self, "stage", None):
+                    status = "Stage  ·  Viewer commands " + ("on" if self.event_interface else "off")
+                tip = f"{APP_NAME}  ·  Presenting\n{status}"
+            else:
+                labels = [APP_NAME]
+                if species in DEN_FORMS:
+                    labels.append(DEN_FORMS[species]["name"])
+                if self.paused:
+                    labels.append("Paused")
+                if self.hidden:
+                    labels.append("Hidden")
+                if not self.paused and not self.hidden:
+                    mode = self.cfg.get("nest.quick_mode", "roam")
+                    labels.append(QUICK_MODES.get(mode, QUICK_MODES["roam"])["label"])
+                destination = "quick controls" if self._nest_broken else "the Nest"
+                tip = ("  ·  ".join(labels) + f"\nClick or right-click for {destination}"
+                       "\nDouble-click for Trail Studio")
+            if getattr(self, "_visit_phase", "idle") != "idle":
+                label = "A friend is waiting" if self._visit_phase == "knock" else "Playdate"
+                tip = f"{APP_NAME}  ·  {label}\nClick for controls or to leave"
+            self.tray.update(tip, species, self.paused, self.hidden)
+        except Exception:
+            log.exception("Could not update the tray")
+
+    def _on_menu_request(self, anchor=None):
+        """Tray click — open (or raise) The Nest. The native menu only
         survives as an emergency fallback when Tk can't run. While the
         creature is presenting, the tray is the one guaranteed reach:
         the Nest is itself a private surface, so the mode is ended here."""
+        if getattr(self, "_visit_phase", "idle") != "idle" and self.tray:
+            actions = [("Playdate controls", CMD_VISIT, False)]
+            if self._visit_phase == "playing":
+                actions.append(("Pass the star", CMD_PASS, False))
+            self.tray.show_menu([*actions, ("End playdate", CMD_LEAVE, False),
+                                 SEP, ("Exit Dïffy", CMD_EXIT, False)])
+            return
         if self._presentation_active():
             if self.tray is not None:
                 self.tray.show_menu([
-                    ("Dïffy — presenting (private surfaces hidden)",
-                     None, None),
+                    ("End stage and presentation" if getattr(self, "stage", None)
+                     else "End presentation mode", CMD_PRESENTATION, False),
+                    *self._stage_actions(),
                     SEP,
-                    ("End presentation mode", CMD_PRESENTATION, True),
-                    SEP,
-                    ("Pause" if not self.paused else "Resume", CMD_PAUSE,
-                     self.paused),
-                    ("Hide creature" if not self.hidden else "Show creature",
-                     CMD_HIDDEN, self.hidden),
+                    *self._tray_actions(),
                     SEP,
                     ("Exit Dïffy", CMD_EXIT, False),
                 ])
             return
-        self.open_nest()
+        self.open_nest(anchor)
 
     def open_nest(self, anchor=None):
         if self._presentation_active():
@@ -836,29 +880,40 @@ class DiffyApp:
                       traceback.format_exc())
             self._nest_broken = True
             if self.tray is not None:
+                self._sync_tray()
                 self.tray.show_menu(self._fallback_menu_spec())
 
     def close_nest(self):
         if self.nest is not None:
             self.nest.close_window(interact=False)
 
+    def _stage_actions(self):
+        if not getattr(self, "stage", None):
+            return []
+        return [("Stop viewer commands" if self.event_interface else "Allow viewer commands",
+                 CMD_VIEWERS, False),
+                ("Close stage · keep privacy on", CMD_END_STAGE, False)]
+
+    def _tray_actions(self):
+        return [
+            ("Resume" if self.paused else "Pause", CMD_PAUSE, False),
+            ("Show creature" if self.hidden else "Hide creature", CMD_HIDDEN, False),
+        ]
+
     def _fallback_menu_spec(self):
-        """Minimal emergency menu — only when The Nest can't run.
-        Deliberately small: Pause/Hide/Trails/Studio/Config/Exit."""
+        """Small native menu for when the Nest can't run."""
         te_on = bool(self.trail_engine and self.trail_engine.enabled)
         return [
-            ("Dïffy — (Nest unavailable)", None, None),
+            ("Dïffy  ·  Nest unavailable", None, None),
             SEP,
-            ("Open Trail Studio...", CMD_TRAIL_STUDIO, False),
-            ("Intelligence...", CMD_MIND, False),
-            ("Discovery Journal / Glasshouse...", CMD_GLASSHOUSE, False),
-            ("Debug console...", CMD_DEBUG_UI, False),
-            ("Pause" if not self.paused else "Resume", CMD_PAUSE,
-             self.paused),
-            ("Hide creature" if not self.hidden else "Show creature",
-             CMD_HIDDEN, self.hidden),
-            ("Disable trails" if te_on else "Enable trails",
-             CMD_TRAIL_TOGGLE, te_on),
+            *self._tray_actions(),
+            ("Disable trails" if te_on else "Enable trails", CMD_TRAIL_TOGGLE, False),
+            SEP,
+            ("Trail Studio", CMD_TRAIL_STUDIO, False),
+            ("Mind settings", CMD_MIND, False),
+            ("Discovery journal", CMD_GLASSHOUSE, False),
+            SEP,
+            ("Debug console", CMD_DEBUG_UI, False),
             ("Open config folder", CMD_OPENCFG, False),
             SEP,
             ("Exit Dïffy", CMD_EXIT, False),
@@ -1020,7 +1075,10 @@ class DiffyApp:
                      round(float(self.sim.body.size_target), 3))
         self.cfg.set("creature.match_trails",
                      bool(self.trail_engine.match_body))
-        self.cfg.set("render.theme", str(body.get("theme", "cosmos")))
+        theme = str(body.get("theme", "cosmos"))
+        if theme != _companion_theme(self.cfg, getattr(self, "creature", None)):
+            self.cfg.set("render.theme", theme)
+            self.cfg.set("render.theme_selected", True)
         if isinstance(body.get("palette"), dict):
             self.cfg.set("render.custom_theme",
                          normalize_hex_palette(body["palette"]))
@@ -1086,7 +1144,16 @@ class DiffyApp:
                 self.ui_host.pump(now)
                 self._tick_mind(now)
                 self._tick_presentation(now)
+                # A visit borrows the Den and suspends the private simulation.
+                # No visitor input is fed to desktop perception or the brain.
+                if self._tick_playdate(dt_frame):
+                    budget = 1. / min(60, self._fps_target)
+                    self.frame_prof.frame_end(time.perf_counter(), budget)
+                    if not self._wait_frame_deadline(now + budget):
+                        break
+                    continue
                 self._tick_events(now)
+                self._tick_capture(now)
                 self._tick_difference(now)
                 self._tick_curiosity(now)
                 self._tick_learning(now)
@@ -1309,7 +1376,6 @@ class DiffyApp:
                         pass
                     t_p = time.perf_counter()
                     self.overlay.present(cx, cy)
-                    self._tick_capture()
                     self.frame_prof.record_subsystem(
                         "present", (time.perf_counter() - t_p) * 1000.0)
                     # Only a frame that actually reached the screen counts
@@ -1509,7 +1575,7 @@ class DiffyApp:
             sub = self.trail_overlay.subframe(bw, bh)
             drew = False
             if trails_on:
-                theme_name = self.cfg.get("render.theme", "cosmos")
+                theme_name = self.raster.theme_name
                 drew = self.trail_engine.render_into(
                     sub, (bx, by), snap, theme_name=theme_name)
                 drew = composite_blooms(sub, (bx, by), blooms) or drew
@@ -1574,7 +1640,10 @@ class DiffyApp:
         # Sleep periods are not "slow frames" — drop them from the
         # rate/cadence windows entirely.
         self.frame_prof.reset()
-        wait_or_messages(120)
+        # The wait also pumps messages. Honor a quit received here so that
+        # paused, hidden and fullscreen-suppressed sessions still save.
+        if not wait_or_messages(32 if getattr(self, "stage", None) else 120):
+            self.running = False
 
     # ---- the den ------------------------------------------------------
     def _ensure_den(self):
@@ -1601,6 +1670,7 @@ class DiffyApp:
             rt.set_keepsake_provider(self._keepsake_candidate)
             rt.set_presence_provider(self._owner_present)
             rt.set_ceremony_reform(self._evolution_reform)
+            rt.teacher_provider = self._teaching_style
             self.den = rt
             try:
                 from .platform_win.den_window import DenWindow
@@ -1618,6 +1688,363 @@ class DiffyApp:
             self.den = None
             self.den_window = None
         return self.den
+
+    # ------------------------------------------------------ playdates
+    def _friend_gate(self):
+        return bool(self.cfg.get("den.enabled", False) and self.creature
+                    and self.cfg.get("experience.enabled", True)
+                    and self.cfg.get("experience.persist", True)
+                    and getattr(self, "experience", None) and self.experience.enabled
+                    and self.experience.persist and not self._presentation_active())
+
+    def _friend_book(self):
+        if not self.cfg.get("den.remember_friends", False) or not self._friend_gate():
+            return None
+        if self._friends is None:
+            try:
+                from .den.friends import FriendBook
+                path = os.path.join(os.path.dirname(self.cfg.path), "friends.json")
+                self._friends = FriendBook(path, self.creature.cid)
+            except Exception:
+                self._friend_issue = "The friend book couldn’t open. Visits are temporary."
+                return None
+        if self._friends.blocked:
+            self._friend_issue = "The friend book is unreadable. It hasn’t been replaced."
+            return None
+        return self._friends
+
+    def friend_rows(self):
+        """Private owner interface only. Never part of a prompt or general snapshot."""
+        book = self._friend_book()
+        return book.describe() if book else ()
+
+    def playdate_plans(self):
+        if (self._visit_phase != "idle" or self.stage or self.hidden or self.paused
+                or not self.cfg.get("den.remember_friends", False)
+                or self._keeping_space() or self._room._locked() is not False):
+            return ()
+        book = self._friend_book()
+        return book.meetings() if book else ()
+
+    def playdate_wish(self, *, zi_only=False, name=None):
+        """A private Nest or Chat request. Never feed the initiative journal."""
+        if (self._visit_phase != "idle" or self.stage or self.hidden or self.paused
+                or not self.cfg.get("den.playdate_requests", True)
+                or not self.cfg.get("den.remember_friends", False)
+                or self._keeping_space() or self._room._locked() is not False):
+            return None
+        book = self._friend_book()
+        return book.wish(self._stage_has_zi(), zi_only=zi_only, name=name) if book else None
+
+    def playdate_shelf(self):
+        book = self._friend_book()
+        return book.shelf() if book else ()
+
+    def _draw_friend_charm(self, frame):
+        """Only the owner's private Den. Never part of playroom or stage frames."""
+        if not self.cfg.get("den.remember_friends", False):
+            return
+        try:
+            book = self._friend_book()
+            design = book.hanging() if book else None
+            if design:
+                from .den.charms import hang
+                h, w = frame.shape[:2]
+                hang(frame, design, w*.17, h*.20, min(90, int(h*.25)), top=18)
+        except Exception:
+            self._friend_issue = "Couldn’t display the hanging keepsake."
+
+    def _release_friends(self):
+        self._friends = self._friend_visit = None
+        self._friend_issue = ""
+        mind = getattr(self, "mind", None)
+        if mind and hasattr(mind, "clear_friend_reply"):
+            mind.clear_friend_reply()
+
+    def _erase_friends(self, name=None):
+        if getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
+        if name is None:
+            try:
+                path = getattr(self.cfg, "path", None)
+                if path:
+                    os.remove(os.path.join(os.path.dirname(path), "friends.json"))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+        else:
+            book = self._friend_book()
+            if not book or not book.forget(name):
+                return False
+        self._release_friends()
+        return True
+
+    def manage_friends(self, action, value=None):
+        if self._presentation_active() or self._visit_phase != "idle":
+            return False
+        if action == "remember" and type(value) is bool:
+            if value and not self._friend_gate():
+                return False
+            self.cfg.set("den.remember_friends", value)
+            self.cfg.save()
+            self._release_friends()
+            self._visit_note = ""
+        elif action == "schedule":
+            from .den.plans import Plan
+            if not isinstance(value, tuple) or len(value) != 2:
+                return False
+            name, plan = value
+            if plan is not None and (not isinstance(plan, Plan) or (plan.zi and not self._stage_has_zi())):
+                return False
+            book = self._friend_book()
+            if not book or not book.schedule(name, plan):
+                return False
+            self._visit_note = ""
+            if self.mind:
+                self.mind.clear_friend_reply()
+        elif action == "requests" and type(value) is bool:
+            self._visit_note = ""
+            self.cfg.set("den.playdate_requests", value)
+            self.cfg.save()
+            if self.mind:
+                self.mind.clear_friend_reply()
+        elif action in ("later", "skip"):
+            wish = self.playdate_wish()
+            if not wish or value != wish.name:
+                return False
+            if not self._friend_book().respond(value, action):
+                return False
+            self._visit_note = ""
+            if self.mind:
+                self.mind.clear_friend_reply()
+        elif action in ("hang", "remove"):
+            book = self._friend_book()
+            if not book or not isinstance(value, tuple) or len(value) != 2:
+                return False
+            if not book.edit_keepsake(*value, action):
+                self._visit_note = "Couldn’t update this keepsake. Check your data folder."
+                self._bump()
+                return False
+            self._visit_note = ""
+            if getattr(self, "mind", None):
+                self.mind.clear_friend_reply()
+        elif action in ("forget", "clear"):
+            if action == "forget" and not isinstance(value, str):
+                return False
+            ok = self._erase_friends(value if action == "forget" else None)
+            self._visit_note = ("Removed from this PC." if ok else
+                                "Couldn’t remove that memory. The previous record is intact.")
+            self._bump()
+            return ok
+        else:
+            return False
+        self._bump()
+        return True
+
+    def _meet_friend(self, link=None):
+        self._friend_visit = None
+        book = self._friend_book()
+        if not book:
+            return
+        if link is not None and link.friend is None:
+            self._friend_issue = "Temporary visit · Both owners must choose Remember friends."
+            return
+        room = self.den.playroom
+        side = 1 if link and not link.hosting else 0
+        visit = book.meet(room.players[1-side].form, room.players[side].zi,
+                          pair=link.friend if link else None)
+        if visit is None:
+            self._friend_issue = "Your friend book is full. This visit is temporary."
+            return
+        self._friend_visit = visit
+        room.welcome = bool(visit.before.visits)
+        room.zi_welcome = bool(visit.zi and visit.before.zi_visits)
+        if room.welcome:
+            from .den.traditions import favorites
+            prior = visit.before.describe()
+            games = favorites(prior)
+            pupil = favorites(prior, zi=True) if room.zi_welcome else ()
+            # Only the private greeting uses this snapshot. Never schedule a
+            # network turn, or teach a tradition by replaying its own hello.
+            room.tradition = games[0].move if games else None
+            room.zi_tradition = pupil[0].move if pupil else None
+
+    def friend_state(self):
+        enabled = bool(self.cfg.get("den.remember_friends", False))
+        allowed = self._friend_gate()
+        rows = self.friend_rows()
+        visit = self._friend_visit if enabled and allowed else None
+        return dict(enabled=enabled, allowed=allowed, rows=rows,
+                    requests=self.cfg.get("den.playdate_requests", True),
+                    wish=self.playdate_wish(), plans=self.playdate_plans(),
+                    shelf=self.playdate_shelf() if self._visit_phase == "idle" else (),
+                    kept=visit.kept if visit else (), full=bool(visit and visit.full),
+                    issue=self._friend_issue if enabled and allowed else "",
+                    prior=visit.before.describe() if visit else None,
+                    zi=bool(visit and visit.zi), saved=bool(visit and visit.moves),
+                    has_file=bool(self._visit_phase == "idle" and getattr(self.cfg, "path", None) and os.path.isfile(
+                        os.path.join(os.path.dirname(self.cfg.path), "friends.json"))))
+
+    def _visit_hold(self):
+        if not self.cfg.get("den.enabled", False) or not self.den or not self.den.enabled:
+            return "Enable the Den to invite a friend."
+        if not self.den_window or not self.den_window.hwnd:
+            return "The Den window is unavailable."
+        if not getattr(self.creature, "species", None):
+            return "Choose a companion first."
+        if self.stage or self._presentation_active():
+            return "Close the public stage and end presentation before a playdate."
+        if self.paused or self.hidden or self._keeping_space():
+            return "Your companion needs a quiet moment."
+        if (self.den.ceremony or self.den.lesson or self.den.builder or self.den.pressing
+                or self.den.state == "meet"):
+            return "Wait for the current Den activity to finish."
+        if self._room._locked() is not False:
+            return "Unlock the desktop before a playdate."
+        return ""
+
+    def playdate_state(self):
+        """Private Nest status. No credentials, addresses, peer names or IDs."""
+        link = self._visit_link
+        room = self.den.playroom if self.den else None
+        state = {"phase": self._visit_phase, "notice": self._visit_note,
+                 "zi": self._stage_has_zi(), "local": bool(room and room.local),
+                 "hosting": bool(link and link.hosting)}
+        if room:
+            state.update(forms=tuple(p.form for p in room.players), trio=len(room.dots) == 3,
+                         motif=room.motif if room.turn.move == "star" else room.turn.move,
+                         lead=room.turn.side, move=room.turn.move, beat=room.beat)
+        if link and self._visit_phase != "playing":
+            state["seconds"] = max(0, int(link.expires-time.monotonic()))
+        if self._visit_phase == "idle":
+            state["hold"] = self._visit_hold()
+        return state
+
+    def playdate_action(self, action, value=None, *, zi=False):
+        if action == "leave":
+            self.end_playdate()
+            return True
+        if self._visit_phase != "idle" and self._visit_hold():
+            self.end_playdate("The playdate stopped.")
+            return False
+        if action == "approve":
+            return bool(self._visit_link and self._visit_link.approve())
+        if action == "move":
+            room = self.den.playroom if self.den else None
+            return bool(room and (self._visit_link or room).suggest(value))
+        if self._visit_phase != "idle" or self._visit_hold():
+            return False
+        try:
+            from .den.pairing import FORMS, Link, Player
+            form = self.creature.evolution.get("branch") or self.creature.species
+            if form not in FORMS:
+                return False
+            me = Player(form, bool(zi and self._stage_has_zi()))
+            self._friend_issue = ""
+            book = self._friend_book()
+            contacts = book.contacts() if book else None
+            if action == "local" and value in FORMS[:3]:
+                self.den.begin_playdate((me, Player(value)), local=True)
+                self._meet_friend()
+                self._visit_phase = "playing"
+            elif action == "host":
+                self._visit_link = Link.host(me, value, contacts=contacts)
+                self._visit_phase = "opening"
+            elif action == "join":
+                self._visit_link = Link.join(me, value, contacts=contacts)
+                self._visit_phase = "connecting"
+            else:
+                return False
+            self._visit_note = ""
+            self._bump()
+            return True
+        except Exception:
+            # Never log the invitation or an exception containing a pasted value.
+            self.end_playdate("Couldn’t start. Check the invitation or network and try again.")
+            return False
+
+    def end_playdate(self, note="Playdate ended. Your private Den is back."):
+        link, self._visit_link = self._visit_link, None
+        visit = getattr(self, "_friend_visit", None)
+        if visit and visit.failed:
+            note = "Couldn’t save the latest move. Earlier memories are intact."
+        elif visit and visit.full:
+            note = "Shelf full. Let a keepsake go in Our friends to make room."
+        elif visit and visit.moves and note.startswith("Playdate ended."):
+            note = ("Keepsake saved. Open Our friends to see it." if visit.kept else
+                    "Playdate remembered. See Our friends for the story.")
+        self._friend_visit = None
+        self._friend_issue = ""
+        self._visit_phase, self._visit_note = "idle", note
+        if link:
+            link.close()
+        if self.den and self.den.playroom:
+            self.den.playroom = None
+            if self.den_window:
+                self.den_window.set_visible(False)
+            if self.trail_engine:
+                self.trail_engine.notify_discontinuity()
+        self._bump()
+
+    def _tick_playdate(self, dt):
+        if self._visit_phase == "idle":
+            return False
+        try:
+            hold = self._visit_hold()
+            if hold:
+                self.end_playdate(hold)
+                return False
+            link = self._visit_link
+            if link and link.state != self._visit_phase:
+                phase = link.state
+                finished = {
+                    "declined": "The invitation was closed.",
+                    "unavailable": "Connection unavailable. Check the private network and invite.",
+                    "expired": "Time’s up. Start a new invitation to play again.",
+                    "disconnected": "Your friend left or the connection was lost.",
+                    "ended": "Playdate ended.",
+                }
+                if phase in finished:
+                    self.end_playdate(finished[phase])
+                    return False
+                if phase == "playing":
+                    self.den.begin_playdate(link.cast)
+                    self._meet_friend(link)
+                self._visit_phase = phase
+                self._bump()
+            if self._visit_phase != "playing":
+                return False
+            room = self.den.playroom
+            if link:
+                cue = link.poll()
+                if cue:
+                    room.begin(cue)
+            if self.overlay.visible:
+                self.overlay.set_visible(False)
+            if self.trail_overlay and self.trail_overlay.visible:
+                self.trail_overlay.set_visible(False)
+            window = self.den_window
+            origin = self.den.playdate_frame(window.frame, dt, self.region.rects)
+            window.present(*origin)
+            if not window.visible:
+                window.set_visible(True)
+            visit = getattr(self, "_friend_visit", None)
+            if visit and room.completed:
+                if not self._friend_book():
+                    self.end_playdate("Memory settings changed. Visit ended.")
+                    return False
+                visit.complete(room.completed[1], room.finished_design)
+                if self.mind:
+                    self.mind.clear_friend_reply()
+                room.finished_design = None
+                room.completed = None
+                if visit.failed:
+                    self._friend_issue = "Couldn’t save the latest move. Earlier memories are intact."
+            return True
+        except Exception:
+            self.end_playdate("Playdate interrupted. Your private Den is back.")
+            return False
 
     def _owner_present(self):
         """The discovery surface's audience test: input in the last
@@ -1660,7 +2087,9 @@ class DiffyApp:
                 released = (rt.world or {}).get("keepsake_released") or []
             except Exception:
                 released = []
-            pick = next_candidate(xp.entries, toy.keepsakes,
+            from .creature.profile import permitted_kind
+            eligible = [row for row in xp.entries if permitted_kind(row["kind"], self.cfg)]
+            pick = next_candidate(eligible, toy.keepsakes,
                                   now=now, last_born=last_born,
                                   released=released)
             if pick is None:
@@ -1726,23 +2155,22 @@ class DiffyApp:
             return None
         try:
             from .creature.create import plan_creation
+            from .den.craft import MAX_INVENTIONS
+            if len(toy.inventions) >= MAX_INVENTIONS:
+                return None
             bench_kinds = [p.kind for p in toy.pieces]
             history = {inv.bp for inv in toy.inventions}
             treasury_keys = []
-            inspiration = {}
-            seed = 0
-            bond = 0.0
+            from .creature.motivation import making_context, making_readiness
             book = getattr(self, "experience", None)
-            if book is not None:
-                try:
-                    treasury_keys = sorted(book.motifs.keys())
-                except Exception:
-                    treasury_keys = []
-                try:
-                    inspiration = dict(book.counts)
-                    seed = sum(book.counts.values())
-                except Exception:
-                    inspiration = {}
+            inspiration, influences, _ = making_context(book, self.cfg, toy.inventions)
+            if not making_readiness(adopted=True, counts=influences,
+                                    materials=len(bench_kinds), history=len(toy.inventions),
+                                    moments_at_last_make=0)["ready"]:
+                return None
+            seed = sum(inspiration.values())
+            if book is not None and book.enabled:
+                treasury_keys = sorted(book.motifs)
             try:
                 home = getattr(self, "home", None)
                 bond = float(home.bond_score()) if home is not None else 0.0
@@ -1760,7 +2188,7 @@ class DiffyApp:
                 species, bench_kinds=bench_kinds,
                 treasury_keys=treasury_keys, history=history,
                 inspiration=inspiration, seed=seed, bond=bond,
-                wall_t=_time.time(), branch=_branch)
+                wall_t=_time.time(), branch=_branch, influences=influences)
         except Exception:
             log.exception("creation plan failed — the bench stays quiet")
             return None
@@ -1772,7 +2200,7 @@ class DiffyApp:
             from .evolution.eligibility import evaluate
             book = getattr(self, "experience", None)
             cr = getattr(self, "creature", None)
-            if book is None or cr is None or not getattr(cr, "species", None):
+            if not book or not book.enabled or not cr or not getattr(cr, "species", None):
                 return None
             counts = dict(getattr(book, "counts", {}) or {})
             motifs = len(getattr(book, "motifs", {}) or {})
@@ -1793,30 +2221,24 @@ class DiffyApp:
             # consent must actually be armed for THIS branch — the
             # ceremony cannot fire unprompted even by accident
             pending = (cr.evolution or {}).get("pending")
-            if pending != branch:
+            if pending != branch or getattr(self, "_identity_error", ""):
                 log.warning("reform refused: no consent for %s", branch)
                 return False
-            # identity first: attain + express, unconditionally written
-            cr.attain(branch)
-            cr.express(branch)
-            cr.evolution["stage"] = int(spec.get("stage", 1))
-            cr.evolution.pop("pending", None)
-            cr.save()
+            # Consent may survive a restart, but the witness must still be here.
+            if getattr(getattr(self, "den", None), "ceremony", None) is not None and (
+                    not self._owner_present() or getattr(self, "paused", False)
+                    or getattr(self, "hidden", False) or self.cfg.get("presentation.enabled", False)):
+                return False
+            if not cr.commit(lambda candidate: candidate.complete_evolution(branch)):
+                self._identity_error = "Couldn’t save the new form. Check storage, then withdraw and approve again."
+                self._bump()
+                return False
+            self._identity_error = ""
             # the body — geometry composed from species x branch
             self._reform_body_live(spec)
-            # temperament re-composed live: species x branch x drift
-            try:
-                p_new = self._build_params()
-                self.sim.p = self.sim.brain.p = p_new
-                self.sim.brain.ctx.enabled = p_new.adaptive
-            except Exception:
-                log.exception("post-reform params rebuild failed")
-            # the palette of the new form — same live channel as species
-            try:
-                if self.raster is not None:
-                    self.raster.set_theme(str(spec.get("theme", "cosmos")))
-            except Exception:
-                pass
+            DiffyApp._apply_form_visuals(self)
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context()
             # the milestone — significance 1.0, never expiring
             try:
                 book = getattr(self, "experience", None)
@@ -1824,10 +2246,11 @@ class DiffyApp:
                     book.note("evolution",
                               refs={"branch": str(branch)[:32],
                                     "species": str(cr.species or "")[:12]})
+                    book.flush()
             except Exception:
                 log.exception("evolution milestone filing failed")
-            log.info("EVOLUTION: %s has become %s",
-                     getattr(cr, "name", "the creature"), branch)
+            self._bump()
+            log.info("Evolution completed for %s", branch)
             return True
         except Exception:
             log.exception("reform failed — the creature is unchanged")
@@ -1837,29 +2260,9 @@ class DiffyApp:
         """The physical act: swap the sim's body for the evolved
         geometry, continuity of position and motion preserved."""
         try:
-            from .creature.species import species_spec
-            from .evolution.forms import compose_silhouette
-            from .sim.body import BodyParams
-            cr = getattr(self, "creature", None)
-            sp = species_spec(getattr(cr, "species", None))
-            if sp is None or self.sim is None:
+            if self.sim is None:
                 return
-            sil = compose_silhouette(dict(sp["silhouette"]),
-                                     (cr.evolution or {}).get("branch"))
-            base = self.cfg.get("creature.base_radius", 31.0)
-            size_bias = float(sil.get("size_bias", 1.0))
-            n_outer = max(6, int(sil.get("n_outer", 12)))
-            # the owner's hand on particle count stays sovereign —
-            # evolution composes only over an untouched default
-            if int(self.cfg.get("creature.particle_count", 13)) != 13:
-                n_outer = max(6, int(
-                    self.cfg.get("creature.particle_count", 13)) - 1)
-            ring_ratio = float(sil.get("ring_ratio", 1.13))
-            bp = BodyParams(
-                n_outer=n_outer,
-                ring_radius=base * ring_ratio * size_bias,
-                core_radius=base * 0.65 * size_bias,
-                outer_radius=base * 0.48 * size_bias)
+            bp = _body_params(self.cfg, self.creature)
             self.sim.reform(bp)
         except Exception:
             log.exception("live body reformation failed")
@@ -1892,48 +2295,45 @@ class DiffyApp:
         normalized contour the object redraws. Missing keys resolve to
         nothing — the object falls back on book-learned geometry."""
         book = getattr(self, "experience", None)
-        if book is None or not key:
+        if book is None or not book.enabled or not key:
             return None
         try:
-            row = book.motif(key)
+            return book.motif(key)
         except Exception:
             return None
-        if not row:
-            return None
-        return row.get("pts")
 
     def _apply_form_visuals(self):
-        """Form presentation channel: the cast palette applies live to
-        the creature (config render.theme is never written by forms),
-        and params rebuild picks up the temperament overlay. An explicit
-        user theme pick afterwards wins visually — last action rules."""
-        if self.raster is None or self.sim is None:
+        """Refresh every expression channel on preview, adoption and growth."""
+        creature = getattr(self, "creature", None)
+        key = active_species(self.cfg, creature)
+        branch = (getattr(creature, "evolution", None) or {}).get("branch")
+        timbre, taste = channels(key, branch)
+        if getattr(self, "voice", None) is not None:
+            self.voice.timbre = timbre
+        if getattr(self, "curiosity", None) is not None:
+            self.curiosity.taste = taste
+        if (not getattr(creature, "species", None)
+                and key != getattr(self, "_preview_key", None) and self.sim is not None):
+            self._reform_body_live({})
+        self._preview_key = key
+        if self.sim is None:
             return
-        form = self.cfg.get("den.form") \
-            if self.cfg.get("den.enabled", False) else None
         try:
             p_new = self._build_params()
             self.sim.p = self.sim.brain.p = p_new
             self.sim.brain.ctx.enabled = p_new.adaptive
         except Exception:
             log.exception("form params rebuild failed")
+        if getattr(self, "raster", None) is None:
+            return
         try:
-            species = getattr(getattr(self, "creature", None), "species", None)
-        except Exception:
-            species = None
-        try:
-            if species:
-                # the species' palette affinity — same live channel the
-                # forms used; the owner's explicit pick afterwards still
-                # wins, last action rules
-                from .creature.species import species_spec
-                spec = species_spec(species)
-                if spec is not None:
-                    self.raster.set_theme(spec.get("theme", "cosmos"))
-            elif form in DEN_FORMS:
-                self.raster.set_theme(DEN_FORMS[form]["theme"])
-            else:
-                self.raster.set_theme(self.cfg.get("render.theme", "cosmos"))
+            theme = _companion_theme(self.cfg, self.creature)
+            self.raster.set_theme(theme)
+            studio = getattr(self, "studio", None)
+            if studio is not None and not studio.unsaved_changes:
+                studio.theme_name = theme
+                studio.preview_creature.set_theme(theme)
+                studio.working_body["theme"] = studio.committed_body["theme"] = theme
         except Exception:
             log.exception("form palette apply failed")
 
@@ -1942,7 +2342,8 @@ class DiffyApp:
         room quiet -> the becoming begins. Every gate is honest: no
         consent no ceremony, no audience no theatre."""
         try:
-            if rt.ceremony is not None or rt.state != "home":
+            if (rt.ceremony is not None or rt.state != "home" or getattr(self, "paused", False)
+                    or getattr(self, "hidden", False) or self.cfg.get("presentation.enabled", False)):
                 return
             cr = getattr(self, "creature", None)
             if cr is None:
@@ -1950,17 +2351,13 @@ class DiffyApp:
             pending = (cr.evolution or {}).get("pending")
             if not pending:
                 return
-            if not self._owner_present():
+            if getattr(self, "_identity_error", "") or not self._owner_present():
                 return
             from .evolution.forms import branch_spec
             spec = branch_spec(pending)
-            if spec is None:
-                # a corrupt pending clears rather than looping forever
-                try:
-                    cr.evolution.pop("pending", None)
-                    cr.flush()
-                except Exception:
-                    pass
+            if (spec is None or spec["species"] != cr.species
+                    or pending in cr.evolution["attained"]):
+                cr.commit(lambda candidate: candidate.set_pending(None))
                 return
             rt.begin_ceremony(pending, spec, self.sim)
         except Exception:
@@ -1976,12 +2373,13 @@ class DiffyApp:
             if cr is None or not getattr(cr, "adopted", False):
                 return {"adopted": False}
             a = self._evolution_assessment()
-            from .evolution.eligibility import clue_level
+            from .evolution.eligibility import clue_level, growth_hint
             from .evolution.forms import branch_spec
             attained = list((cr.evolution or {}).get("attained", []))
             expressed = (cr.evolution or {}).get("branch")
             pending = (cr.evolution or {}).get("pending")
             out = {"adopted": True,
+                   "save_error": getattr(self, "_identity_error", ""),
                    "species": getattr(cr, "species", None),
                    "attained": attained,
                    "expressed": expressed,
@@ -1996,8 +2394,9 @@ class DiffyApp:
                         out["names"][key] = {
                             "name": spec.get("name"),
                             "epithet": spec.get("epithet")}
-            if a is not None:
+            if a is not None and a.get("branch") not in attained:
                 out["clue"] = clue_level(a)
+                out["hint"] = growth_hint(a)
                 out["ripe"] = bool(a.get("ripe"))
                 out["mean"] = float(a.get("mean", 0.0))
                 out["branch"] = a.get("branch")
@@ -2019,8 +2418,9 @@ class DiffyApp:
                 return False
             if branch in (cr.evolution or {}).get("attained", []):
                 return False          # already is — nothing to consent to
-            cr.evolution["pending"] = str(branch)
-            cr.flush()
+            if not cr.commit(lambda candidate: candidate.set_pending(branch)):
+                return False
+            self._identity_error = ""
             log.info("evolution consent armed for %s", branch)
             self._bump()
             return True
@@ -2034,8 +2434,11 @@ class DiffyApp:
         try:
             cr = getattr(self, "creature", None)
             if cr is not None and "pending" in (cr.evolution or {}):
-                cr.evolution.pop("pending", None)
-                cr.flush()
+                if not cr.commit(lambda candidate: candidate.set_pending(None)):
+                    self._identity_error = "Withdrawal wasn’t saved. Retry before closing Dïffy."
+                    self._bump()
+                    return False
+                self._identity_error = ""
                 self._bump()
                 return True
         except Exception:
@@ -2051,43 +2454,72 @@ class DiffyApp:
             cr = getattr(self, "creature", None)
             if cr is None:
                 return False
-            if not cr.express(branch):
+            if branch is not None and not cr.supports(branch):
                 return False
-            cr.save()
+            if not cr.commit(lambda candidate: candidate.express(branch)):
+                return False
             from .evolution.forms import branch_spec
-            spec = branch_spec(branch)
-            if spec is not None:
-                self._reform_body_live(spec)
-                try:
-                    if self.raster is not None:
-                        self.raster.set_theme(str(spec.get("theme",
-                                                           "cosmos")))
-                except Exception:
-                    pass
-            else:
-                # base form: species geometry, species theme
-                try:
-                    from .creature.species import species_spec
-                    sp = species_spec(cr.species)
-                    if sp is not None:
-                        self._reform_body_live({"silhouette": {},
-                                                "stage": 0})
-                        if self.raster is not None:
-                            self.raster.set_theme(
-                                str(sp.get("theme", "cosmos")))
-                except Exception:
-                    pass
-            try:
-                p_new = self._build_params()
-                self.sim.p = self.sim.brain.p = p_new
-                self.sim.brain.ctx.enabled = p_new.adaptive
-            except Exception:
-                pass
+            self._reform_body_live(branch_spec(branch) or {})
+            DiffyApp._apply_form_visuals(self)
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context()
             self._bump()
             return True
         except Exception:
             log.exception("express form failed")
             return False
+
+    def _teaching_style(self, requested):
+        cr = self.creature
+        if (not cr or not cr.species or self.paused or self.hidden
+                or self._presentation_active() or not self.cfg.get("den.enabled", False)
+                or cr.evolution.get("pending") or self._keeping_space()):
+            return None
+        if not requested:
+            if not self._owner_present() or self._room.desk_hold() or self._room.proactive():
+                return None
+            pref = self.cfg.get("nest.reduce_motion", "auto")
+            from .platform_win.nest_window import reduced_motion
+            if pref == "on" or (pref == "auto" and reduced_motion()):
+                return None
+        from .den.lessons import STYLES
+        style = cr.evolution.get("branch") or cr.species
+        if style not in STYLES:
+            return None
+        book = self.experience
+        return style, book.count("taught_zi") if book and book.enabled else 0
+
+    def den_lesson(self, key, solo=False):
+        """An explicit invitation can open an enabled room, never enable one."""
+        from .den.lessons import GESTURES
+        rt = self.den
+        if (getattr(self, "_visit_phase", "idle") != "idle"
+                or not rt or not rt.enabled or not self._teaching_style(True)
+                or (key != "invite" and key not in GESTURES)):
+            return False
+        toy = rt.stored_toy()
+        if key == "invite":
+            if not toy or not toy.inventions or rt.world.get("apprentice"):
+                return False
+        elif not rt.world.get("apprentice"):
+            return False
+        if rt.state == "closed" and not self.set_den_open(True):
+            return False
+        return rt.invite_apprentice() if key == "invite" else rt.request_lesson(key, solo)
+
+    def _remember_lesson(self, event):
+        # Each distinct gesture can influence growth once. A repeat, a room
+        # reset or solo practice cannot manufacture extra milestones.
+        from .den.lessons import GESTURES, STYLES
+        _, key, style = event.split(":")
+        book = self.experience
+        if (not book or not book.enabled or key not in GESTURES or style not in STYLES
+                or any(row["kind"] == "taught_zi" and row["refs"].get("gesture") == key
+                       for row in book.milestones())):
+            return
+        if book.note("taught_zi", refs={"gesture": key, "form": style}):
+            book.flush()
+            self._bump()
 
     def _maybe_expedition(self, now, rt):
         """The creature decides to go make something. All the gates in
@@ -2097,6 +2529,10 @@ class DiffyApp:
         exactly what happens whenever the creature is home with a ready
         bench: the room's own machinery, no special magic."""
         import time as _time
+        if (not self.cfg.get("den.enabled", False) or not rt.enabled or rt.state != "closed"
+                or self.cfg.get("presentation.enabled", False) or getattr(self, "paused", False)
+                or getattr(self, "hidden", False)):
+            return
         if now < self._expedition_eval_next:
             return
         self._expedition_eval_next = now + 5.0     # evaluate at 0.2 Hz
@@ -2113,72 +2549,98 @@ class DiffyApp:
         if not species:
             return                       # identity precedes creation
         book = getattr(self, "experience", None)
-        if book is None:
+        if book is None or not getattr(book, "enabled", True):
             return
         try:
-            from .creature.motivation import (expedition_ready,
-                                              making_readiness,
-                                              meaningful_moments)
-            # the bench's truth whether or not the room is open: the
-            # live toy when it exists, the persisted world otherwise.
-            # A fresh meet-done den with nothing persisted yet holds
-            # the opening arrangement — three pieces, as the scene
-            # leaves them.
-            if rt.toy is not None:
-                materials = len(rt.toy.pieces)
-                inventions = list(rt.toy.inventions)
-            else:
-                toy_row = (rt.world or {}).get("toy") or {}
-                pieces = toy_row.get("pieces") or []
-                inv_rows = toy_row.get("inventions") or []
-                if not pieces and not inv_rows and \
-                        (rt.world or {}).get("meet_done"):
-                    materials = 3          # the opening arrangement
-                else:
-                    materials = len(pieces)
-                inventions = list(inv_rows)
-            counts = dict(book.counts)
-            history = len(inventions)
-            last = None
-            if history and rt.toy is not None and rt.toy.inventions:
-                # the meaningful-moment census at the latest making —
-                # carried in the object's own creation record
-                try:
-                    latest = max(
-                        rt.toy.inventions,
-                        key=lambda i: i.created.get("t", 0.0))
-                    last = meaningful_moments(
-                        (latest.created or {}).get("inspiration") or {})
-                except Exception:
-                    last = None
+            from .den.craft import MAX_INVENTIONS
+            from .creature.motivation import expedition_ready, making_context, making_readiness
+            # Read the same validated objects an open room would see, without
+            # instantiating actors, restocking or changing a closed room.
+            from .den.objects import ToyWorld
+            toy = rt.toy
+            if toy is None:
+                toy = ToyWorld.from_dict(*rt.world["size"], rt.world.get("toy") or {})
+            history = len(toy.inventions)
+            if history >= MAX_INVENTIONS:
+                return
+            materials = max(len(toy.pieces), 3)  # adopted rooms restock on open
+            _, influences, made_at = making_context(book, self.cfg, toy.inventions)
             readiness = making_readiness(
-                adopted=True, counts=counts,
-                materials=materials, history=history,
-                moments_at_last_make=last)
+                adopted=True, counts=influences, materials=materials, history=history,
+                moments_at_last_make=0)
             idle = 0.0
             try:
                 idle = float(idle_seconds())
             except Exception:
                 idle = 0.0
-            since_last = (_time.time() - self._expedition_last) \
-                if self._expedition_last else 1e9
+            wall = _time.time()
+            previous = max(self._expedition_last, rt.last_expedition if rt.last_expedition <= wall else 0,
+                           made_at if 0 < made_at <= wall else 0)
+            since_last = wall - previous if previous else 1e9
             if not expedition_ready(
                     readiness, idle_s=idle,
                     since_last_expedition=since_last,
-                    first_expedition=not history and
-                    self._expedition_last == 0.0):
+                    first_expedition=not history and not previous):
                 return
             if rt.expedition(self.sim, self.region, self.region.rects):
-                self._expedition_last = _time.time()
+                self._expedition_last = wall
+                rt.remember_expedition(wall)
                 log.info("den: expedition — the creature went home "
                          "to make something (%s)",
                          readiness.get("why", ""))
         except Exception:
             log.exception("expedition evaluation failed — staying out")
 
+    def _visit_creation(self, section):
+        if self._presentation_active() or not self.cfg.get("den.enabled", False):
+            return
+        self.open_nest()
+        if self.nest and self.nest.is_open:
+            self.nest.show_den_story(section)
+
+    def _creation_invitation(self, now, rt):
+        """One non-activating invitation per return, never a chat turn."""
+        if now < getattr(self, "_invite_check", 0.):
+            return
+        self._invite_check = now + 2.
+        chat = self.chat
+        if (not chat or chat.is_open or self._presentation_active() or
+                not self.cfg.get("den.enabled", False) or not rt.enabled or
+                not self.cfg.get("den.expeditions", True) or
+                not self.experience or not self.experience.enabled or
+                not self._owner_present() or self._room.desk_hold() or self._room.proactive() or
+                getattr(getattr(chat, "_toast", None), "is_open", False) or
+                getattr(self.mind, "busy", False) or rt.state == "meet" or rt.ceremony):
+            return
+        if self.nest and self.nest.is_open:
+            if self.nest._view == "den":
+                rt.seen(set(rt.unseen))
+            return
+        state = self.den_state()
+        keys = set(rt.unseen)
+        made = [i for i in state["inventions"] if i["iid"] in keys and i["made"]]
+        kept = [k for k in state["keepsakes"] if k["kid"] in keys]
+        if made:
+            obj = made[-1]
+            line = "I made a " + obj["blueprint"].replace("_", " ") + "."
+            if obj.get("helper"):
+                line += " " + obj["helper"] + " helped me."
+            if kept:
+                line += " I kept a little moment, too."
+            section = "Inventions"
+        elif kept:
+            line = "I saved a little moment in the Den. Want to see it?"
+            section = "Keepsakes"
+        else:
+            rt.seen(keys)  # the object was released or could not be recovered
+            return
+        if chat.show_aside(line, on_visit=lambda: self._visit_creation(section)):
+            # Dismissal and timeout both count. A failed display is retryable.
+            rt.seen(keys)
+
     def _tick_den(self, now, dt):
         rt = self.den
-        if rt is None:
+        if rt is None or not rt.enabled or not self.cfg.get("den.enabled", False):
             return
         try:
             self._maybe_ceremony(rt)
@@ -2208,6 +2670,8 @@ class DiffyApp:
                     # object it produced carries the why in its own
                     # creation record; the memory marks that it happened
                     self.experience.note("invention")
+                if e.startswith("taught_zi:"):
+                    self._remember_lesson(e)
                 if e == "apprentice_arrived" and self.experience is not None:
                     # the den attracted a little one — a relational
                     # milestone: the companion's home became someone's
@@ -2219,14 +2683,19 @@ class DiffyApp:
                     # truly carried part of it. First one is a milestone
                     # by the store's own firstness rule.
                     self.experience.note("build_assisted")
+            if self.experience is not None and any(
+                    e.startswith(("made:", "keepsake:", "build_assisted:", "apprentice_arrived"))
+                    for e in rt.events):
+                self.experience.flush()
             rt.events.clear()
             if rt.chooser_requested:
                 self._open_den_chooser()
             win = self.den_window
             if win is not None and win.frame is not None:
                 origin = rt.origin()
-                if rt.visible and origin is not None:
+                if rt.visible and origin is not None and not presentation.active(self.cfg):
                     rt.render_into(win.frame, dt)
+                    self._draw_friend_charm(win.frame)
                     win.present(*origin)
                     if not win.visible:
                         win.set_visible(True)
@@ -2235,6 +2704,8 @@ class DiffyApp:
             if now >= self._den_save_next:
                 self._den_save_next = now + 30.0
                 rt.flush()
+            if rt.unseen and getattr(self, "chat", None) is not None:
+                self._creation_invitation(now, rt)
         except Exception:
             log.error("den tick failed:\n%s", traceback.format_exc())
 
@@ -2243,9 +2714,13 @@ class DiffyApp:
         shared UI host. Built lazily; never modal. Post-adoption there
         is nothing left to choose: the scene may replay for joy, but
         the choosing is done."""
+        if self._presentation_active():
+            return
         if self.den_chooser is not None and self.den_chooser.is_open:
             return
         if getattr(getattr(self, "creature", None), "adopted", False):
+            if self.den is not None:
+                self.den.skip_meet()
             return
         try:
             from .ui.den_chooser import DenChooser
@@ -2265,13 +2740,31 @@ class DiffyApp:
         new_on = (not cur) if on is None else bool(on)
         if new_on == cur:
             return cur
+        if not new_on and getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
         self.cfg.set("den.enabled", new_on)
+        if not new_on:
+            self.cfg.set("den.open", False)
+            self._release_friends()
+            chat = getattr(self, "chat", None)
+            if getattr(chat, "_aside_visit", None) and getattr(chat, "_toast", None):
+                chat._toast.close_window()
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context(separate=True)
         self.cfg.save()
         if new_on:
             self._ensure_den()
-        else:
-            if self.den is not None and self.den.state != "closed":
-                self.den.close(self.sim)
+            if self.den is not None:
+                self.den.enabled = True
+        elif self.den is not None:
+            self.den.enabled = False
+            self.den.close(self.sim)
+            chooser = getattr(self, "den_chooser", None)
+            if chooser is not None:
+                chooser.close_window(interact=False)
+            window = getattr(self, "den_window", None)
+            if window is not None and window.visible:
+                window.set_visible(False)
         self._apply_form_visuals()
         log.info("den enabled=%s", new_on)
         self._bump()
@@ -2282,6 +2775,8 @@ class DiffyApp:
         restarts. Opening is deliberate placement, never automatic."""
         if not self.cfg.get("den.enabled", False):
             return False
+        if getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
         new_on = (not bool(self.cfg.get("den.open", False))) \
             if on is None else bool(on)
         self._ensure_den()
@@ -2315,13 +2810,25 @@ class DiffyApp:
             return False
         self.cfg.set("den.form", key)
         self.cfg.save()
-        if key is not None and self.den is not None:
-            try:
-                self.den.choose(key)
-            except Exception:
-                log.exception("den choose failed")
+        # The desktop preview leaves the Den invitation and its props alone.
         self._apply_form_visuals()
         log.info("den form=%s", key)
+        self._bump()
+        return True
+
+    def rename_companion(self, name: str) -> bool:
+        from .creature.identity import MAX_NAME
+        if not self.creature or not isinstance(name, str):
+            return False
+        name = " ".join(name.split())
+        if not name or len(name) > MAX_NAME:
+            return False
+        if name == self.creature.name:
+            return True
+        if not self.creature.commit(lambda candidate: candidate.rename(name)):
+            return False
+        if self.mind is not None:
+            self.mind.sync_companion(self.creature.name, self.creature.species)
         self._bump()
         return True
 
@@ -2334,9 +2841,8 @@ class DiffyApp:
         if creature is None or key not in DEN_FORMS:
             return False
         try:
-            if not creature.adopt(key):
-                return False        # already someone — identity is permanent
-            creature.save()             # the moment must never be lost
+            if not creature.commit(lambda candidate: candidate.adopt(key)):
+                return False
         except Exception:
             log.exception("adoption failed")
             return False
@@ -2358,19 +2864,38 @@ class DiffyApp:
                 self.den.choose(key)
             except Exception:
                 log.exception("den choose failed")
+        if getattr(self, "mind", None) is not None:
+            self.mind.sync_companion(creature.name, creature.species)
+        if self.sim is not None:
+            self._reform_body_live({})
         self._apply_form_visuals()
         log.info("ADOPTION: this creature is now %s", key)
         self._bump()
         return True
+
+    def companion_profile(self) -> dict:
+        """Private, on-demand view. Never called from the provider thread."""
+        from .creature.profile import life_snapshot
+        if self.creature is None or self._presentation_active():
+            return {}
+        den = self.den_state() if self.cfg.get("den.enabled", False) else {}
+        return life_snapshot(self.creature, self.experience, den, self.cfg)
 
     def den_state(self) -> dict:
         """Inspectability for the Nest: what the Den is, honestly —
         including what has been made there and the story each thing
         tells. Stories are deterministic template prose over creation
         records; nothing is embellished and nothing private appears."""
-        rt = self.den
+        rt = self.den if self.cfg.get("den.enabled", False) else None
+        toy = rt.stored_toy() if rt is not None else None
         inventions = []
-        if rt is not None and rt.toy is not None:
+        from .creature.profile import permitted_kind
+        book = getattr(self, "experience", None)
+
+        def available(kind):
+            return bool(book and book.enabled and book.count(kind) and permitted_kind(kind, self.cfg))
+
+        if toy is not None:
             import time as _time
             name = None
             adoption_t = None
@@ -2382,10 +2907,36 @@ class DiffyApp:
                 pass
             try:
                 from .creature.story import age_phrase, creation_story
-                for inv in rt.toy.inventions:
+                from .den.actors.registry import APPRENTICES
+                for inv in toy.inventions:
                     row = inv.to_dict()
+                    created = row["created"]
+                    helper = APPRENTICES.get(created.get("assisted_by"))
+                    if created.get("species"):
+                        created["species"] = created["species"].title()
+                    # Lifetime counts pace the next trip. Only the changes
+                    # that motivated THIS object belong in its story.
+                    sources = {k: v for k, v in (created.get("influences") or {}).items()
+                               if v and available(k)}
+                    created["inspiration"] = sources if "influences" in created else {
+                        k: v for k, v in (created.get("inspiration") or {}).items()
+                        if available(k)}
+                    woven = None
+                    if sources.get("dream_woven"):
+                        if inv.bp == "constellation_vessel":
+                            woven = "constellation"
+                        elif row["motif"].get("type") == "lattice":
+                            woven = "lattice"
+                    if (not self.cfg.get("experience.enabled", True)
+                            or (row["motif"].get("type") == "traded" and
+                                not self._motif_points_for(row["motif"].get("key")))):
+                        row["motif"] = {}
                     inventions.append({
-                        "blueprint": inv.bp,
+                        "blueprint": inv.bp, "iid": inv.iid,
+                        "sources": list(sources), "woven": woven,
+                        "made": bool(created.get("t")),
+                        "helper": helper["name"] if helper else None,
+                        "traded": row["motif"].get("type") == "traded",
                         "story": creation_story(
                             row, creature_name=name,
                             adoption_t=adoption_t),
@@ -2395,18 +2946,19 @@ class DiffyApp:
             except Exception:
                 pass
         keepsakes = []
-        if rt is not None and rt.toy is not None:
+        if toy is not None:
             import time as _time
             try:
                 from .creature.story import _KIND_PHRASES, age_phrase
-                for k in rt.toy.keepsakes:
+                for k in toy.keepsakes:
                     kind = (k.origin or {}).get("kind")
-                    basis = _KIND_PHRASES.get(kind)
-                    phrase = ("a keepsake of %s" % basis) if basis \
-                        else "a keepsake"
+                    basis = _KIND_PHRASES.get(kind) if available(kind) else None
+                    phrase = "A keepsake of " + basis if basis else "A keepsake"
+                    if basis and kind == "duet":
+                        phrase = "A line from our duet"
                     keepsakes.append({
                         "kid": k.kid,
-                        "kind": kind,
+                        "kind": kind if basis else None,
                         "phrase": phrase,
                         "age": age_phrase(float(k.born or 0.0),
                                           _time.time()),
@@ -2418,7 +2970,7 @@ class DiffyApp:
         if rt is not None:
             try:
                 rec = (rt.world or {}).get("apprentice")
-                if isinstance(rec, dict) and rec.get("key"):
+                if isinstance(rec, dict) and rec.get("key") == "zi":
                     from .den.actors import APPRENTICES
                     spec = APPRENTICES.get(str(rec["key"])) or {}
                     dev = (rt.apprentice.development
@@ -2430,16 +2982,23 @@ class DiffyApp:
                     watched = sorted(
                         (k for k, v in obs.items() if float(v) >= 1.0),
                         key=lambda k: -float(obs[k]))
-                    stage_names = ("watching everything", "trying little "
-                                   "imitations", "lending small hands")
+                    stage_names = ("Watching closely", "Trying little imitations",
+                                   "Ready to help", "Working alongside me")
                     from .den.actors.actor import stage_for
                     stage = stage_for(spec, dev)
                     apprentice = {
                         "key": str(rec["key"]),
                         "name": spec.get("name", str(rec["key"])),
-                        "here": rt.apprentice is not None,
+                        "here": rt.apprentice is not None and rt.state == "home",
+                        "lessons": {key: dict(value) for key, value in dev.get("lessons", {}).items()},
+                        "activity": ((rt.lesson.key, "practice_now" if rt.lesson.solo else rt.lesson.phase)
+                                     if rt.lesson else (rt.lesson_request[0], "waiting")
+                                     if rt.lesson_request else rt.lesson_result),
+                        "working": bool(rt.lesson or rt.lesson_request),
+                        "holding": any(t.carried == "zi" and t.kind == "pickaxe" for t in toy.tools)
+                                   if toy else False,
                         "stage": stage,
-                        "stage_phrase": stage_names[min(stage, 2)],
+                        "stage_phrase": stage_names[stage],
                         "watched": watched[:4],
                         "harvests": int(dev.get("harvests", 0) or 0),
                         "assists": int(dev.get("assists", 0) or 0),
@@ -2453,13 +3012,13 @@ class DiffyApp:
             "open": bool(self.cfg.get("den.open", False)),
             "form": self.cfg.get("den.form"),
             "state": rt.state if rt is not None else "closed",
-            "assembled": bool(rt.toy is not None and rt.toy.is_assembled)
-                if rt is not None else False,
-            "pieces": len(rt.toy.pieces)
-                if rt is not None and rt.toy is not None else 0,
+            "assembled": bool(toy and toy.is_assembled),
+            "pieces": len(toy.pieces) if toy is not None else 0,
             "inventions": inventions,
             "keepsakes": keepsakes,
             "apprentice": apprentice,
+            "can_invite": bool(rt and toy and toy.inventions and not apprentice
+                               and getattr(self.creature, "species", None)),
             "expeditions": bool(self.cfg.get("den.expeditions", True)),
         }
 
@@ -2470,7 +3029,7 @@ class DiffyApp:
         book: letting go of the object is not forgetting the moment.
         Owner-sovereign, immediate, persisted atomically."""
         rt = self.den
-        if rt is None or rt.toy is None or not kid:
+        if rt is None or rt.stored_toy() is None or not kid:
             return False
         try:
             target = None
@@ -2481,6 +3040,7 @@ class DiffyApp:
             if target is None:
                 return False
             rt.toy.keepsakes.remove(target)
+            rt.seen({kid})
             eid = (target.origin or {}).get("entry_id")
             if eid is not None and rt.world is not None:
                 rel = rt.world.setdefault("keepsake_released", [])
@@ -2508,12 +3068,20 @@ class DiffyApp:
         if new == cur:
             return cur
         self.cfg.set("den.expeditions", new)
+        self.cfg.save()
+        if not new and self.den is not None:
+            self.den.seen(set(self.den.unseen))
         self._bump()
         return new
 
     def den_replay_meet(self) -> bool:
-        if self.den is None:
+        if getattr(self, "_visit_phase", "idle") != "idle":
             return False
+        if self.den is None or not self.cfg.get("den.enabled", False):
+            return False
+        chooser = getattr(self, "den_chooser", None)
+        if chooser is not None and chooser.is_open:
+            chooser.close_window(interact=False)
         return self.den.replay_meet()
 
     def den_reset(self) -> bool:
@@ -2521,7 +3089,13 @@ class DiffyApp:
         chosen form survives; it is config, the user's pick."""
         if self.den is None:
             return False
+        if getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
+        if not self._erase_friends():
+            return False
         self.den.reset(self.sim)
+        if getattr(self, "mind", None):
+            self.mind.forget_context(separate=True)
         self._bump()
         return True
 
@@ -2571,7 +3145,30 @@ class DiffyApp:
         wait for a busy desktop; answers the hand just asked for don't
         hold for focus alone. `game=False` is the gamecast's own murmur
         asking not to silence itself."""
-        return self._room.voice_blocked(ambient, game=game)
+        return self._presentation_active() or self._room.voice_blocked(ambient, game=game)
+
+    def audition_hold(self) -> str:
+        """Manual calls follow the same hard silence gates as a reply."""
+        if self.voice is None or not self.voice.available():
+            return "Audio output unavailable"
+        if not self.voice.enabled:
+            return "Enable Voice to listen"
+        if self.voice.volume <= .002:
+            return "Raise call volume in Mind & voice"
+        if self._presentation_active() or self._voice_blocked(ambient=False):
+            return "Calls paused by quiet hours or privacy settings"
+        return ""
+
+    def audition_call(self, key, kind):
+        if key not in DEN_FORMS:
+            return "Unknown companion"
+        reason = self.audition_hold()
+        if reason:
+            return reason
+        timbre, _ = channels(key)
+        if not self.voice.sample(kind, timbre, blocked=False):
+            return "Couldn’t play that call. Try again."
+        return ""
 
     def _drain_voice(self):
         if self.sim is None:
@@ -2745,7 +3342,20 @@ class DiffyApp:
         frame; the enforcement tick closes what was already open."""
         v = (not bool(self.cfg.get("presentation.enabled", False))) \
             if v is None else bool(v)
+        if not v and getattr(self, "stage", None):
+            self.set_capture(False)
+        if v and getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
         self.cfg.set("presentation.enabled", v)
+        if v:
+            self._present_next = 0.
+            self._tick_presentation(time.perf_counter())
+            if getattr(self, "den_window", None) is not None:
+                self.den_window.set_visible(False)
+            if getattr(self, "voice", None) is not None:
+                self.voice.hush()
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context()
         self.cfg.save()
         log.info("presentation mode %s", "ON — private surfaces suppressed"
                  if v else "off")
@@ -2761,6 +3371,8 @@ class DiffyApp:
     def _bump(self) -> None:
         # getattr fallback keeps test-built partial apps (__new__) working
         self.settings_version = getattr(self, "settings_version", 0) + 1
+        if getattr(self, "tray", None) is not None:
+            self._sync_tray()
 
     def _sync_studio_flag(self) -> None:
         """Recompute Studio's dirty flag after an external commit so a
@@ -2780,6 +3392,10 @@ class DiffyApp:
     # ---- lifecycle --------------------------------------------------
     def set_paused(self, on=None) -> bool:
         self.paused = (not self.paused) if on is None else bool(on)
+        if self.paused and getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
+        if self.paused and getattr(self, "stage", None):
+            self.set_capture(False)
         log.info("paused=%s", self.paused)
         self._bump()
         return self.paused
@@ -2788,10 +3404,10 @@ class DiffyApp:
         self.hidden = (not self.hidden) if on is None else bool(on)
         log.info("hidden=%s", self.hidden)
         self._bump()
-        try:
-            self._sync_capture_window()
-        except Exception:
-            pass
+        if self.hidden and getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
+        if self.hidden and getattr(self, "stage", None):
+            self.set_capture(False)
         return self.hidden
 
     def set_debug(self, on=None) -> bool:
@@ -2825,134 +3441,129 @@ class DiffyApp:
         return on
 
     # ---- audience events -----------------------------------------
-    def _sync_events(self):
-        """The socket exists exactly when the gate is open — no enabled
-        flag inside the interface, no thread without a need. Token is
-        generated once per install on first enable and persisted."""
-        try:
-            enabled = bool(self.cfg.get("events.enabled", False))
-        except Exception:
-            enabled = False
-        iface = self.event_interface
-        if not enabled:
-            if iface is not None:
-                try:
-                    iface.close()
-                except Exception:
-                    pass
-                self.event_interface = None
-            return
+    def _stop_events(self):
+        iface, self.event_interface = self.event_interface, None
         if iface is not None:
-            return
-        try:
-            from .events.server import EventInterface, generate_token
-            token = str(self.cfg.get("events.token", "") or "")
-            if not token:
-                token = generate_token()
-                self.cfg.set("events.token", token)
-                self.cfg.save()
-                log.info("event interface token generated (see Trust page)")
-            port = int(self.cfg.get("events.port", 8471))
-            iface = EventInterface(token, port)
-            if iface.start():
-                self.event_interface = iface
-        except Exception:
-            log.exception("event interface construction failed")
-            self.event_interface = None
+            iface.close()
+        if self._session_file is not None:
+            try:
+                self._session_file.unlink(missing_ok=True)
+            except OSError:
+                log.warning("Could not remove expired stage credentials")
+            self._session_file = None
+        if self.stage is not None:
+            self.stage.reset_audience()
 
     def _tick_events(self, now):
-        """Drain accepted audience events onto the behavior bridge.
-        The interface already validated, paced and bounded them; what
-        remains is one gesture request each, priority 1 — the same gate
-        a model reply passes, with the creature's own arbitration fully
-        in force (evade/startle/carry always win)."""
+        """A stage feed can never fall back to the private gesture bridge."""
         iface = self.event_interface
         if iface is None:
             return
-        try:
-            items = iface.drain()
-        except Exception:
+        if getattr(self, "stage", None) is None and not getattr(iface, "_stage", False):
+            # Legacy, non-stage integrations only accept the original five intents.
+            bridge = getattr(self.sim, "mind_bridge", None)
+            for _, gesture, priority, _ in iface.drain():
+                if bridge:
+                    bridge.request(gesture, now, priority=priority)
             return
-        if not items:
+        bridge = self.stage
+        if not bridge or not iface.reachable or self.paused or self.hidden:
+            self.set_events(False)
             return
-        sim = self.sim
-        bridge = getattr(sim, "mind_bridge", None) if sim is not None else None
-        if bridge is None:
-            return
-        for name, gesture, priority, _t in items:
-            try:
-                bridge.request(gesture, now, priority=priority)
-            except Exception:
-                pass
-        log.info("audience: %s", ",".join(n for n, _g, _p, _t in items))
+        for name, _, _, stamp in iface.drain():
+            if now - stamp <= 2.:
+                bridge.request(name)
 
     def set_events(self, on=None) -> bool:
-        v = (not bool(self.cfg.get("events.enabled", False))) \
-            if on is None else bool(on)
-        self.cfg.set("events.enabled", v)
-        self.cfg.save()
-        log.info("audience events=%s", v)
-        self._sync_events()
+        want = self.event_interface is None if on is None else bool(on)
+        self.stage_notice = ""
+        if not want:
+            self._stop_events()
+        elif not self.stage or self.hidden or self.paused:
+            self.stage_notice = "Open the stage before allowing viewer commands."
+        elif self.event_interface is None:
+            try:
+                from .events.server import EventInterface, generate_token
+                from .events.relay import session_path
+                from .difference.store import atomic_json
+                token = generate_token()
+                port = int(self.cfg.get("events.port", 8471))
+                iface = EventInterface(token, port, stage=True)
+                if iface.start():
+                    self.event_interface = iface
+                    path = session_path(os.path.dirname(os.path.abspath(self.cfg.path)))
+                    atomic_json(str(path), {"port": port, "token": token})
+                    self._session_file = path
+                else:
+                    self.stage_notice = "Local port unavailable. Viewer commands stayed off."
+            except Exception:
+                self._stop_events()
+                self.stage_notice = "Couldn’t connect the local bot. Viewer commands stayed off."
+                log.exception("Stage listener unavailable")
         self._bump()
-        return v
+        return self.event_interface is not None
 
-    def events_token(self) -> str:
-        """The Trust page shows the token so the streamer can copy it
-        into their bot. Empty when the interface is off."""
-        if not bool(self.cfg.get("events.enabled", False)):
-            return ""
-        return str(self.cfg.get("events.token", "") or "")
+    # ---- public capture surface -----------------------------------
+    def preview_stage_cue(self, cue: str) -> bool:
+        if self.stage is None and not self.set_capture(True):
+            return False
+        return self.stage.request(cue)
 
-    # ---- capture surface --------------------------------------
-    def _capture_cfg(self):
-        return (bool(self.cfg.get("capture.enabled", False)),
-                str(self.cfg.get("capture.background", "chroma")),
-                int(self.cfg.get("capture.size", 480)),
-                str(self.cfg.get("capture.position", "bottom-right")))
+    def _stage_has_zi(self):
+        den = getattr(self, "den", None)
+        if den is None or not self.cfg.get("den.enabled", False):
+            return False
+        record = getattr(den, "world", {}).get("apprentice")
+        return (getattr(getattr(den, "apprentice", None), "key", None) == "zi" or
+                isinstance(record, dict) and record.get("key") == "zi")
 
-    def _sync_capture_window(self):
-        """Lifecycle follows the gate exactly: enabled+visible creature
-        means the window exists and shows; anything else means it does
-        not. Recreated when size changes — the DIB is size-fixed."""
-        try:
-            enabled, bg, size, pos = self._capture_cfg()
-            want = enabled and not self.hidden
-            cw = self.capture_window
-            if not want:
-                if cw is not None:
-                    try:
-                        cw.destroy()
-                    except Exception:
-                        pass
-                    self.capture_window = None
-                return
-            if cw is not None and cw.size != size:
-                try:
-                    cw.destroy()
-                except Exception:
-                    pass
-                cw = None
-                self.capture_window = None
-            if cw is None:
-                try:
-                    from .platform_win.capture_window import CaptureWindow
-                    cw = CaptureWindow(size)
-                    if not cw.create():
-                        log.warning("capture surface could not be created")
-                        return
-                    cw.on_placed = self._capture_placed
-                    self.capture_window = cw
-                except Exception:
-                    log.exception("capture surface construction failed")
-                    self.capture_window = None
-                    return
-            if pos != "free" or getattr(self, "_capture_xy", None) is None:
-                x, y = cw.corner_position(pos)
-                cw.place(x, y)
-            if not cw.visible:
+    def _make_stage(self):
+        from .den.stage import Stage
+        return Stage(int(self.cfg.get("capture.size", 480)),
+                     self.cfg.get("capture.background", "opaque"),
+                     species=active_species(self.cfg, self.creature),
+                     branch=getattr(self.creature, "evolution", {}).get("branch"),
+                     theme=_companion_theme(self.cfg, self.creature),
+                     zi=self.cfg.get("capture.duo", True) and self._stage_has_zi())
+
+    def _close_stage(self):
+        self._stop_events()
+        self.stage = None
+        cw, self.capture_window = self.capture_window, None
+        if cw is not None:
+            try:
+                cw.destroy()
+            except Exception:
+                log.exception("Could not close stage surface")
+
+    def set_capture(self, on=None) -> bool:
+        want = self.stage is None if on is None else bool(on)
+        self.stage_notice = ""
+        if not want:
+            self._close_stage()
+        elif self.hidden or self.paused:
+            self.stage_notice = "Show and resume your companion to open the stage."
+        elif getattr(self, "_visit_phase", "idle") != "idle":
+            self.stage_notice = "End the playdate before opening a public stage."
+        elif self.stage is None:
+            try:
+                from .platform_win.capture_window import CaptureWindow
+                self.stage = self._make_stage()
+                self.capture_window = cw = CaptureWindow(self.stage.size)
+                if not cw.create():
+                    raise RuntimeError("Cannot create stage window")
+                cw.on_placed = self._capture_placed
+                pos = self.cfg.get("capture.position", "bottom-right")
+                cw.place(*(self._capture_xy or cw.corner_position(pos)))
+                cw.present(self.stage.render(0.))
                 cw.set_visible(True)
-        except Exception:
-            pass
+                self._stage_last = time.perf_counter()
+            except Exception:
+                log.exception("Stage setup failed")
+                self._close_stage()
+                self.stage_notice = "Stage unavailable. Viewer commands stayed off."
+        self._bump()
+        return self.stage is not None
 
     def _capture_placed(self, x, y):
         """A user drag lands — free placement remembers it."""
@@ -2964,46 +3575,51 @@ class DiffyApp:
         except Exception:
             pass
 
-    def _tick_capture(self):
-        """Per-frame mirror: copy the creature's frame into the capture
-        surface. Runs only when the surface exists — the gate's zero-
-        cost invariant is structural, not just a skipped branch."""
+    def _tick_capture(self, now):
+        stage = self.stage
+        if stage is None:
+            return
         cw = self.capture_window
-        if cw is None or not cw.visible:
+        if not cw or not cw.hwnd or not cw.visible or self.hidden or self.paused:
+            self.set_capture(False)
             return
-        ov = self.overlay
-        if ov is None or ov.frame is None:
+        dt = now - self._stage_last
+        if dt < 1/32:
             return
+        self._stage_last = now
         try:
-            bg = str(self.cfg.get("capture.background", "chroma"))
-            cost = cw.present_from(ov, bg)
-            self.frame_prof.record_subsystem("capture", cost)
+            start = time.perf_counter()
+            stage.advance(dt)
+            cw.present(stage.render(min(dt, .25)))
+            self.frame_prof.record_subsystem("capture", (time.perf_counter()-start)*1000)
         except Exception:
-            pass
+            log.exception("Stage stopped after a frame fault")
+            self.set_capture(False)
+            self.stage_notice = "Stage closed. No viewer commands are active."
 
-    def set_capture(self, on=None) -> bool:
-        v = (not bool(self.cfg.get("capture.enabled", False))) \
-            if on is None else bool(on)
-        self.cfg.set("capture.enabled", v)
-        self.cfg.save()
-        log.info("capture surface=%s", v)
-        self._capture_xy = None
-        self._sync_capture_window()
-        self._bump()
-        return v
-
-    def set_capture_spec(self, background=None, size=None, position=None):
+    def set_capture_spec(self, background=None, size=None, position=None, duo=None):
+        previous = dict(self.cfg.get("capture") or {})
         if background in ("chroma", "opaque"):
             self.cfg.set("capture.background", background)
         if size in (320, 480, 640):
-            self.cfg.set("capture.size", int(size))
-        if position in ("bottom-right", "bottom-left", "top-right",
-                        "top-left", "free"):
+            self.cfg.set("capture.size", size)
+        if type(duo) is bool:
+            self.cfg.set("capture.duo", duo)
+        if position in ("bottom-left", "bottom-right", "top-left", "top-right"):
             self.cfg.set("capture.position", position)
-            if position != "free":
-                self._capture_xy = None
+            self._capture_xy = None
+        if self.cfg.get("capture") == previous:
+            return
         self.cfg.save()
-        self._sync_capture_window()
+        if self.stage:
+            if position:
+                self.capture_window.place(*self.capture_window.corner_position(position))
+            else:
+                # New formats get a fresh surface. Never re-arm the bot implicitly.
+                was_live = self.event_interface is not None
+                self.set_capture(False)
+                if self.set_capture(True) and was_live:
+                    self.stage_notice = "Stage updated. Enable viewer commands again when ready."
         self._bump()
 
     def set_voice(self, on=None) -> bool:
@@ -3093,6 +3709,9 @@ class DiffyApp:
         self.cfg.set("render.lock_colors", v)
         if self.raster is not None:
             self.raster.set_color_lock(v)
+            theme = _companion_theme(self.cfg, getattr(self, "creature", None))
+            if self.raster.theme_name != theme:
+                self._apply_form_visuals()
         self.cfg.save()
         log.info("lock_colors=%s", v)
         self._bump()
@@ -3276,10 +3895,13 @@ class DiffyApp:
         self._bump()
         return v
 
-    def set_theme(self, name: str) -> bool:
+    def set_theme(self, name: str, *, selected: bool = True) -> bool:
         if name not in THEME_NAMES:
             return False
         self.cfg.set("render.theme", name)
+        self.cfg.set("render.theme_selected", selected)
+        if not selected:
+            name = _companion_theme(self.cfg, getattr(self, "creature", None))
         self.raster.set_theme(name)
         if self.studio:
             self.studio.theme_name = name
@@ -3296,6 +3918,7 @@ class DiffyApp:
         set_custom_palette(pal)
         self.cfg.set("render.custom_theme", pal)
         self.cfg.set("render.theme", "custom")
+        self.cfg.set("render.theme_selected", True)
         self.raster.set_theme("custom")
         if self.studio:
             self.studio.theme_name = "custom"
@@ -3455,6 +4078,17 @@ class DiffyApp:
 
     # ------------------------------------------------------------- tray
     def _on_command(self, cid):
+        if cid == CMD_LEAVE:
+            self.end_playdate()
+            return
+        if cid == CMD_PASS:
+            self.playdate_action("move", "star")
+            return
+        if cid == CMD_VISIT:
+            self.open_nest()
+            if self.nest and self.nest.is_open:
+                self.nest.show_den_story("Playdates")
+            return
         if cid == CMD_GLASSHOUSE:
             self.open_glasshouse()
             return
@@ -3468,6 +4102,10 @@ class DiffyApp:
             self.request_exit()
         elif cid == CMD_PAUSE:
             self.set_paused()
+        elif cid == CMD_VIEWERS:
+            self.set_events()
+        elif cid == CMD_END_STAGE:
+            self.set_capture(False)
         elif cid == CMD_PRESENTATION:
             self.set_presentation()
         elif cid == CMD_HIDDEN:
@@ -3939,9 +4577,23 @@ class DiffyApp:
             self._sd_fault("event")
 
     # ------------------------------------------------------ gamecast
-    def open_glasshouse(self):
-        if self.glasshouse is not None:
+    def open_glasshouse(self, *, invention=None):
+        if self.glasshouse is None or self._presentation_active():
+            return
+        if invention is None:
             self.glasshouse.open()
+            return
+        # The Den keeps no Glasshouse IDs. Show only permitted fragments
+        # from the period that fed this design, never the newest by default.
+        sources = next((i["sources"] for i in self.den_state()["inventions"]
+                        if i["iid"] == invention), ())
+        if "dream_woven" not in sources:
+            return
+        times = {inv.iid: inv.created.get("t", 0) for inv in self.den.stored_toy().inventions}
+        end = times[invention]
+        start = max((t for t in times.values() if t < end), default=0)
+        self.glasshouse.open()
+        self.glasshouse.show_dreams(start, end)
 
     def open_curiosity_inspector(self):
         if self.curiosity_inspector is not None:
@@ -4068,7 +4720,7 @@ class DiffyApp:
             "quick_mode": self.cfg.get("nest.quick_mode", "roam"),
             "motion_style": self.cfg.get("motion.style", "expressive"),
             "ilevel": self.cfg.get("interaction.level", "playful"),
-            "theme": self.cfg.get("render.theme", "cosmos"),
+            "theme": getattr(getattr(self, "raster", None), "theme_name", self.cfg.get("render.theme", "cosmos")),
             "fps": self._fps_target,
             "monitor": self.cfg.get("platform.monitor", 0),
         }
@@ -4297,11 +4949,37 @@ class DiffyApp:
             isinstance(cur, dict) and cur.get("persist"))
         return data
 
+    def _learning_changed(self):
+        """Withdraw old recall immediately, including a reply in flight."""
+        if self.mind is not None:
+            self.mind.forget_context(separate=True)
+        self._bump()
+
+    def _record_dreams(self):
+        learning = self.learning
+        if learning is None or not hasattr(learning, "take_dreams"):
+            return
+        stamps = learning.take_dreams()
+        book = self.experience
+        if not stamps or book is None or not book.enabled:
+            return
+        from .creature.profile import permitted_kind
+        if not permitted_kind("dream_woven", self.cfg):
+            return
+        # The book independently checks its permissions. This can be the
+        # very first tick, before the brain's normal experience drain.
+        book.set_permissions({**book.permissions,
+                              "learning.enabled": bool(self.cfg.get("learning.enabled", False))})
+        for stamp in stamps:
+            book.note("dream_woven", stamp)
+        book.flush()
+        self._bump()
+
     def _purge_learning_echoes(self):
         """Recall may have reached chat; clear its derivatives before forgetting."""
         mind = getattr(self, "mind", None)
         if mind is not None:
-            mind.cancel(announce=False)
+            mind.forget_context()
             mind.store.clear_history()
             mind._touch()
         glass = getattr(getattr(self, "sim", None), "glass", None)
@@ -4388,6 +5066,7 @@ class DiffyApp:
             return
         self._learning_next = now + 0.5
         learning.poll()
+        self._record_dreams()
         policy = learning.settings()
         brain = self.sim.brain
         capture = policy["enabled"] and not policy["paused"] and policy["sources"]["interaction"]
@@ -4715,7 +5394,7 @@ class DiffyApp:
             self.mind.scheduler.silenced = True
 
     def _maybe_onboard(self):
-        if self.cfg.get("diffy.onboarded"):
+        if self._presentation_active() or self.cfg.get("diffy.onboarded"):
             return
         from .ui.onboarding import Onboarding
         self.onboarding = Onboarding(self)
@@ -4748,6 +5427,8 @@ class DiffyApp:
             learning.sync_policy()
         if not on and self.difference is not None:
             self.difference.clear_history()
+        if not on and getattr(self, "mind", None) is not None:
+            self.mind.forget_context(separate=True)
         self.cfg.save()
         self._bump()
         return True
@@ -4764,6 +5445,10 @@ class DiffyApp:
         from .difference.settings import normalize_diffy
         self.cfg.data["diffy"] = normalize_diffy(self.cfg.data.get("diffy"))
         self.cfg.save()
+        if ((key in ("share_observations_remote", "journal_enabled") and not value)
+                or (key == "paused" and value)):
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context(separate=True)
         if key == "glass":
             glass = getattr(getattr(self, "sim", None), "glass", None)
             if glass is not None:
@@ -4800,6 +5485,8 @@ class DiffyApp:
                             "screen", "exclusions", "preset", "schema"):
             cur["preset"] = "custom"
         self.cfg.data["curiosity"] = cur
+        if key == "enabled" and not value and getattr(self, "mind", None) is not None:
+            self.mind.forget_context(separate=True)
         if persist:
             self.cfg.save()
         self._bump()
@@ -4874,6 +5561,11 @@ class DiffyApp:
         and persisted. The live book picks it up immediately."""
         if key not in ("enabled", "persist"):
             return False
+        if not value:
+            if getattr(self, "_visit_phase", "idle") != "idle":
+                self.end_playdate()
+            if getattr(self, "_friends", None) is not None:
+                self._release_friends()
         self.cfg.set("experience." + key, bool(value))
         from .experience.settings import normalize_experience
         self.cfg.data["experience"] = normalize_experience(
@@ -4886,6 +5578,11 @@ class DiffyApp:
                 xp.enabled = bool(self.cfg.get("experience.enabled", True))
             elif key == "persist":
                 xp.persist = bool(self.cfg.get("experience.persist", True))
+        if key == "enabled" and not value:
+            if getattr(self, "learning", None) is not None:
+                self.learning.separate_book()
+            if getattr(self, "mind", None) is not None:
+                self.mind.forget_context(separate=True)
         self._bump()
         return self.cfg.get("experience." + key)
 
@@ -4893,12 +5590,31 @@ class DiffyApp:
         """Total erasure in one call — entries, counts, motifs, file.
         The bond-peak tracker goes with it: a forgotten life may be
         lived again from the beginning."""
+        if getattr(self.cfg, "path", None) and not self._erase_friends():
+            return False
         if self.experience is not None:
             try:
                 self.experience.forget()
             except Exception:
                 pass
         self._xp_bond_peak = 0
+        try:
+            rt = getattr(self, "den", None)
+            if rt is None and getattr(self.cfg, "path", None):
+                # An owner can erase the book with the room switched off.
+                path = os.path.join(os.path.dirname(self.cfg.path), "den.json")
+                if os.path.isfile(path):
+                    from .den.runtime import DenRuntime
+                    from .den.store import DenStore
+                    rt = DenRuntime(DenStore(path))
+            if rt is not None:
+                rt.forget_inspiration()
+        except Exception:
+            log.exception("could not detach Den objects from the old book")
+        if getattr(self, "learning", None) is not None:
+            self.learning.separate_book()
+        if getattr(self, "mind", None) is not None:
+            self.mind.forget_context(separate=True)
         self._bump()
         return True
 
@@ -5167,9 +5883,14 @@ class DiffyApp:
             return
         self._shutdown_done = True
         log.info("shutting down")
+        if getattr(self, "_visit_phase", "idle") != "idle":
+            self.end_playdate()
+        if self.stage is not None or self.event_interface is not None:
+            self.set_capture(False)
         learning = getattr(self, "learning", None)
         if learning is not None:
             learning.close()
+            self._record_dreams()
         if self.voice is not None:
             try:
                 self.voice.hush()
@@ -5261,18 +5982,6 @@ class DiffyApp:
             log.warning("trail overlay cleanup: %s", e)
         try:
             if self.overlay:
-                if self.capture_window is not None:
-                    try:
-                        self.capture_window.destroy()
-                    except Exception:
-                        pass
-                    self.capture_window = None
-                if self.event_interface is not None:
-                    try:
-                        self.event_interface.close()
-                    except Exception:
-                        pass
-                    self.event_interface = None
                 self.overlay.destroy()
         except Exception as e:
             log.warning("overlay cleanup: %s", e)

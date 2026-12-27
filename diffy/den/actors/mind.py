@@ -172,7 +172,7 @@ class ApprenticeMind:
             dy = teach["focus"][1] - pos[1]
             near = 1.0 / (1.0 + math.hypot(dx, dy) / 320.0)
             d[OBSERVE] = (0.35 + 0.45 * self.eagerness) * (0.5 + 0.5 * near)
-        if (view.get("outcrop") is not None and self._carrying is None
+        if (view.get("outcrop") is not None and view.get("pickaxe") and self._carrying is None
                 and self.stage >= 1 and self._assignment is None):
             # honest work when there's nothing better — development-
             # gated: the newcomer doesn't yet know what the pickaxe is
@@ -200,7 +200,7 @@ class ApprenticeMind:
         # loyalty is commitment — and idleness is the absence of one.
         # Only a task in progress earns the hysteresis bonus; wander and
         # rest yield to anything genuinely better.
-        if self.state in (FETCH, CARRY, OBSERVE, HARVEST):
+        if self.state in scores and self.state in (FETCH, CARRY, OBSERVE, HARVEST):
             scores[self.state] = scores.get(self.state, 0.0) + LOYALTY
         best = max(scores, key=scores.get)
         self.why["scores"] = {k: round(v, 3) for k, v in scores.items()}
@@ -216,6 +216,21 @@ class ApprenticeMind:
         self.t += dt
         self.t_state += dt
         self.intents.clear()
+        lesson = view.get("lesson")
+        if lesson:
+            target, focus = lesson
+            state = OBSERVE if focus is not None else "copy"
+            if state != self.state:
+                self._enter(state)
+            self.gaze.look(body_center, focus if focus is not None else target, .97, "study")
+            self.gaze.step(dt)
+            # Familiar gestures settle more precisely on each turn.
+            drive = st.arrive(body_center, body_vel, target, self.cruise,
+                              slow_radius=62., gain=self.gain + 2*self.skills.get("gesture", 0.),
+                              max_accel=self.max_accel)
+            return drive, 0., 0.
+        if self.state == "copy":
+            self._enter(IDLE)
         self._arbitrate(view)
 
         drive = np.zeros(2)
@@ -364,10 +379,21 @@ class ApprenticeMind:
         if out is None:
             self._harvest_strikes = 0
             return None, 0.0
+        tool = view.get("pickaxe")
+        if not tool:
+            return None, 0.
+        if not tool["held"]:
+            target = np.array([tool["x"], tool["y"]])
+            self.gaze.look(pos, target, .82, "study")
+            if np.linalg.norm(target - pos) < 32.:
+                self._say("take_tool", tid=tool["tid"])
+                self._strike_t = .42
+            return target, self.cruise
         target = np.array([out["x"], out["y"]])
         dist = np.linalg.norm(target - pos)
         self.gaze.look(pos, target, 0.7, "study")
         if dist > 44.0:
+            self._strike_t = .42
             return target, self.cruise
         # in range: strike rhythm — eager rapid little efforts, each
         # one a hop of acceleration the soft body turns into comedy

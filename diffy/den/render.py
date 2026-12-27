@@ -189,7 +189,7 @@ class DenRenderer:
         every small miner deserves. Physical, not glowy: the world's
         made-things glow because of what they're for; a tool is only
         for the hand, so it reads as wood and iron."""
-        bucket = int(round(rot * 4.0)) % 16
+        bucket = int(round(rot * 16.0 / math.tau)) % 16
         key = ("tool", kind, bucket)
         spr = self._piece_sprites.get(key)
         if spr is not None:
@@ -369,6 +369,19 @@ class DenRenderer:
         return spr
 
     # ------------------------------------------------------- inventions
+    def portrait(self, desc, *, keepsake=False):
+        """A still of the actual object at rest for the Nest, without a room."""
+        sprite = self._keepsake_sprite(desc) if keepsake else self._invention_sprite(desc)
+        size = 54 if keepsake else 90
+        frame = np.zeros((size, size, 4), dtype=np.uint8)
+        c = size // 2
+        _composite(frame, sprite, c - sprite.shape[1]//2, c - sprite.shape[0]//2)
+        if keepsake:
+            self._keepsake_lights(frame, c, c, desc, 0.)
+        else:
+            self._invention_fx(frame, c, c, desc, desc["fx"], 0.)
+        return frame
+
     def _invention_sprite(self, desc):
         """One sprite per (blueprint, rot bucket, composition bucket).
 
@@ -713,10 +726,25 @@ class DenRenderer:
                 _composite(frame, ring, int(ix - rs / 2),
                            int(iy - rs / 2), alpha=fade * 0.3)
 
+    def render_actors(self, frame, dt, actors, ox=0., oy=0.):
+        """Draw just these bodies into an existing BGRA scene."""
+        for key, form, sim, alpha in actors:
+            if alpha <= 0.0:
+                continue
+            r, scratch = self._actor_raster(key, form)
+            scratch[:] = 0
+            snap = sim.snapshot()
+            cx, cy = snap["center"]
+            r.render(scratch, snap, (cx - ACTOR_VIEW / 2,
+                                     cy - ACTOR_VIEW / 2), dt=dt)
+            dx = int(cx - ox - ACTOR_VIEW / 2)
+            dy = int(cy - oy - ACTOR_VIEW / 2)
+            _composite(frame, scratch, dx, dy, alpha=float(alpha))
+
     def render_into(self, frame, dt, *, origin, pieces=(), spark=None,
                     actors=(), bursts=(), now=0.0, fx=None,
                     inventions=(), keepsakes=(), ceremony=None,
-                    tools=(), outcrops=()):
+                    tools=(), outcrops=(), lesson=None):
         """Compose one frame. `origin` is the den's desktop (x, y) so
         callers pass desktop-space positions for scene objects; pieces
         are already den-local. All inputs are plain data — the renderer
@@ -789,7 +817,21 @@ class DenRenderer:
                 ring = self._mote_sprite(30, (1.0, 0.95, 0.7))
                 _composite(frame, ring, int(fxp - 15 + 6),
                            int(fya - 44 - 15), alpha=flash_a * 0.55)
-        # ---- tools lie where they lie — small, physical, honest
+        # Two traces of actual travel, kept only while the gesture is live.
+        if lesson is not None:
+            for points, color, alpha in (
+                (lesson.teacher_path, (.80, .71, 1.), .60 if lesson.zi_path else .92),
+                (lesson.zi_path, (.44, 1., .87), .94),
+            ):
+                if not points:
+                    continue
+                mote = self._mote_sprite(10, color)
+                last = None
+                for x, y in points:
+                    if last is None or math.hypot(x-last[0], y-last[1]) >= 6:
+                        _composite(frame, mote, round(x-ox)-5, round(y-oy)-5, alpha=alpha)
+                        last = x, y
+        # ---- tools
         for tl in tools:
             spr = self._tool_sprite(tl.kind, tl.rot)
             s = spr.shape[0]
@@ -801,18 +843,7 @@ class DenRenderer:
             s = self._spark_sprite.shape[0]
             _composite(frame, self._spark_sprite, sx - s // 2, sy - s // 2)
         # ---- actors
-        for key, form, sim, alpha in actors:
-            if alpha <= 0.0:
-                continue
-            r, scratch = self._actor_raster(key, form)
-            scratch[:] = 0
-            snap = sim.snapshot()
-            cx, cy = snap["center"]
-            r.render(scratch, snap, (cx - ACTOR_VIEW / 2,
-                                     cy - ACTOR_VIEW / 2), dt=dt)
-            dx = int(cx - ox - ACTOR_VIEW / 2)
-            dy = int(cy - oy - ACTOR_VIEW / 2)
-            _composite(frame, scratch, dx, dy, alpha=float(alpha))
+        self.render_actors(frame, dt, actors, ox, oy)
         # ---- catch-flash bursts
         for bx, by, t0 in bursts:
             age = now - t0

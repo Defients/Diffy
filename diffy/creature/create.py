@@ -63,7 +63,7 @@ def available_blueprints(piece_count):
 
 def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
                   history=(), inspiration=None, seed=0, bond=0.0,
-                  creature_name=None, wall_t=None, branch=None):
+                  creature_name=None, wall_t=None, branch=None, influences=None):
     """One build plan, or None when there is nothing to make.
 
     bench_kinds: the material kinds physically on the bench (one per
@@ -80,6 +80,11 @@ def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
     if not avail:
         return None
     scores = effect_scores(species_key, branch)
+    # A new dream favors a lamp when the bench has enough members.
+    # The grammar still favors an unmade invention over a repeat.
+    dreaming = bool((influences or {}).get("dream_woven"))
+    if dreaming:
+        scores["constellation"] = max(scores.values()) + 1.
     bp_key = select_blueprint(avail, scores, set(history), seed)
     if bp_key is None:
         return None
@@ -93,6 +98,8 @@ def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
             pass
     motif_affs = crafting.get("motifs") or {}
     motif = choose_motif(motif_affs, list(treasury_keys), seed)
+    if dreaming and not treasury_keys:
+        motif = {"type": "lattice", "key": None}
     # the composition is the bench's truth — the snap consumes every
     # piece, so the object is exactly what lay there
     materials = {}
@@ -107,6 +114,8 @@ def plan_creation(species_key, *, bench_kinds, treasury_keys=(),
     created = {"species": str(species_key) if species_key else None,
                "bond": float(bond),
                "inspiration": dict(inspiration or {})}
+    if influences is not None:
+        created["influences"] = dict(influences)
     if wall_t:
         created["t"] = float(wall_t)
     return {"blueprint": bp_key, "materials": materials, "motif": motif,

@@ -56,7 +56,7 @@ DIMENSIONS = {
         # boldness: a world investigated, things worth noticing found
         "boldness":   (("discovery",), 2.2),
         # resolution: things conceived and finished — making, completed
-        "resolution": (("den_build", "invention"), 2.0),
+        "resolution": (("den_build", "invention", "taught_zi"), 2.0),
         # fervor: play answered, lines traded — the decisive in motion
         "fervor":     (("duet", "echo"), 2.6),
     },
@@ -64,7 +64,7 @@ DIMENSIONS = {
         # wonder: novelty investigated, patterns noticed
         "wonder":     (("discovery", "dream_woven"), 2.4),
         # exchange: the lines themselves — piv's native tongue
-        "exchange":   (("duet", "echo"), 3.0),
+        "exchange":   (("duet", "echo", "taught_zi"), 3.0),
         # tenderness: gentle contact, returns noticed
         "tenderness": (("pet", "homecoming"), 2.6),
     },
@@ -74,7 +74,7 @@ DIMENSIONS = {
         # craft: things made for the room it performs in
         "craft":      (("den_build", "invention", "keepsake"), 2.6),
         # flourish: expression answered — the held beat landed
-        "flourish":   (("duet", "echo"), 2.4),
+        "flourish":   (("duet", "echo", "taught_zi"), 2.4),
     },
 }
 
@@ -155,6 +155,32 @@ def evaluate(species, counts, motif_count):
     return {"branch": key, "ripe": bool(r["ripe"] and gate),
             "mean": r["mean"], "dimensions": r["dimensions"],
             "gate": gate}
+
+
+# Each hint describes the least developed part of the current form.
+# Keep the thresholds in the assessment, never in a UI progress counter.
+HINTS = {
+    "boldness": "I’m curious about the little things we can discover.",
+    "resolution": "Let’s make something in the Den or show Zi a new move.",
+    "fervor": "I’d like to trade a line or answer a call.",
+    "wonder": "A discovery or a dream could give me a new idea.",
+    "exchange": "Let’s trade a line or show Zi a new move.",
+    "tenderness": "I like a gentle touch when you come back.",
+    "presence": "I’m getting used to your touch and your homecomings.",
+    "craft": "I’d love to make something for our Den.",
+    "flourish": "A shared line, a call or a lesson with Zi would give me a chance to play.",
+}
+
+
+def growth_hint(assessment):
+    if not assessment or not assessment.get("dimensions"):
+        return ""
+    dims = assessment["dimensions"]
+    if assessment["ripe"]:
+        return "I feel ready to grow. You can decide when we’re together."
+    if min(dims.values()) >= RIPE and not assessment["gate"]:
+        return "I’d love a line we drew together or a keepsake of our own."
+    return HINTS.get(min(dims, key=dims.get), "")
 
 
 def clue_level(assessment):

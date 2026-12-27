@@ -921,6 +921,11 @@ class Brain:
         self._enter(State.PERFORM, maneuver=maneuver, source=source)
         return self.state == State.PERFORM
 
+    def cancel_stage(self, maneuver):
+        """Release just the caller's own staged flight, never a newer intent."""
+        if maneuver is not None and self.maneuver is maneuver:
+            self._abort_intent("stage_closed")
+
     def _update_language(self, pos, perc):
         if not self.p.interact or self._ilevel("gesture") <= 0:
             self._space_until = self._lead_wait_until = -1.0

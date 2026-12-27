@@ -61,6 +61,13 @@ class SettingsBridge:
     def get(self, dotted: str, default=None):
         return self.app.cfg.get(dotted, default)
 
+    def live_portrait(self):
+        """A single render snapshot with the current body colors."""
+        if self.app.sim is None or self.app.raster is None:
+            return None
+        raster = self.app.raster
+        return self.app.sim.snapshot(), raster.theme_name, raster.opacity
+
     def snapshot(self) -> dict:
         """One coherent read of everything the Nest renders.
 
@@ -143,6 +150,9 @@ class SettingsBridge:
             c = getattr(app, "creature", None)
             if c is not None:
                 creature = c.describe()
+                from ..evolution.forms import branch_spec
+                form = branch_spec(creature.get("evolution", {}).get("branch"))
+                creature["form_name"] = form["name"] if form else None
         except Exception:
             creature = {}
         stardust = {}
@@ -191,7 +201,9 @@ class SettingsBridge:
             "interact": bool(cfg.get("interaction.enabled", True)),
             "ilevel": str(cfg.get("interaction.level", "playful")),
             "size": size,
-            "theme": str(cfg.get("render.theme", "cosmos")),
+            "theme": str(getattr(getattr(app, "raster", None), "theme_name",
+                                 cfg.get("render.theme", "cosmos"))),
+            "n_outer": getattr(getattr(getattr(sim, "body", None), "p", None), "n_outer", None),
             "themes": [n for n in THEMES],
             "opacity": float(getattr(app.raster, "opacity", 0.92))
             if app.raster is not None else 0.92,
@@ -241,8 +253,12 @@ class SettingsBridge:
             "voice_volume": float(cfg.get("voice.volume", 0.45)),
             "ears": bool(cfg.get("ears.enabled", False)),
             "presentation": bool(cfg.get("presentation.enabled", False)),
-            "capture": bool(cfg.get("capture.enabled", False)),
-            "events": bool(cfg.get("events.enabled", False)),
+            "capture": getattr(app, "stage", None) is not None,
+            "events": getattr(app, "event_interface", None) is not None,
+            "stage_notice": getattr(app, "stage_notice", ""),
+            "stage_zi": (app.stage.zi is not None if getattr(app, "stage", None)
+                         else getattr(app, "_stage_has_zi", lambda: False)()),
+            "stage_spec": dict(cfg.get("capture") or {}),
             "ears_keywords": bool(cfg.get("ears.keywords", True)),
             "ears_device": cfg.get("ears.device", -1),
             "ears_devices": [(i, n) for i, n in self.ears_devices()],
@@ -347,6 +363,23 @@ class SettingsBridge:
         return self.app.set_interact(None)
 
     # -------------------------------------------------------- voice
+    def audition_call(self, key, kind) -> str:
+        try:
+            return self.app.audition_call(key, kind)
+        except Exception:
+            return "Audio output unavailable"
+
+    def audition_hold(self) -> str:
+        try:
+            return self.app.audition_hold()
+        except Exception:
+            return "Audio output unavailable"
+
+    def stop_audition(self):
+        voice = getattr(self.app, "voice", None)
+        if voice is not None:
+            voice.stop_sample()
+
     def toggle_voice(self) -> bool:
         return self.app.set_voice(None)
 
@@ -358,16 +391,15 @@ class SettingsBridge:
     def toggle_capture(self) -> bool:
         return self.app.set_capture(None)
 
-    def set_capture_spec(self, background=None, size=None, position=None):
+    def set_capture_spec(self, background=None, size=None, position=None, duo=None):
         self.app.set_capture_spec(background=background, size=size,
-                                  position=position)
+                                  position=position, duo=duo)
 
     def toggle_events(self) -> bool:
         return self.app.set_events(None)
 
-    def events_token(self) -> str:
-        fn = getattr(self.app, "events_token", None)
-        return fn() if fn is not None else ""
+    def stage_cue(self, cue: str):
+        return self.app.preview_stage_cue(cue)
 
     # -------------------------------------------------------- ears
     def toggle_ears(self) -> bool:
@@ -556,6 +588,7 @@ class SettingsBridge:
             "creature.json": "Who it is: species, name, when its life began. Nothing about you.",
             "experience.json": "Its autobiographical memory — kinds of moments, never content.",
             "home.json": "Familiar places as kind-prefixed cells. Never coordinates, titles or pixels.",
+            "friends.json": "Windows-protected visits, plans, request times and pair keys on this PC.",
             "den.json": "Its home world — the den's own local pieces, never desktop coordinates.",
             "journal.json": "Difference entries — app-use facts, only because the journal is on.",
             "awareness.json": "Bounded app-use baselines the difference engine compares against.",
@@ -618,6 +651,15 @@ class SettingsBridge:
         except Exception:
             return {}
 
+    def rename_companion(self, name: str) -> bool:
+        return bool(self.app.rename_companion(name))
+
+    def companion_profile(self) -> dict:
+        try:
+            return self.app.companion_profile()
+        except Exception:
+            return {}
+
     def creature_data(self) -> dict:
         try:
             return self.app.creature_data()
@@ -633,18 +675,42 @@ class SettingsBridge:
             return {"adopted": False}
 
     def consent_evolution(self, branch) -> bool:
-        with self._mut:
-            return bool(self.app.consent_evolution(branch))
+        return bool(self.app.consent_evolution(branch))
 
     def decline_evolution(self) -> bool:
-        with self._mut:
-            return bool(self.app.decline_evolution())
+        return bool(self.app.decline_evolution())
 
     def express_form(self, branch) -> bool:
-        with self._mut:
-            return bool(self.app.express_form(branch))
+        return bool(self.app.express_form(branch))
+
+    # ---------------------------------------------------------- welcome
+    def apply_onboarding(self, choice: str, permissions: dict | None = None) -> None:
+        self.app.apply_onboarding(choice, permissions)
+
+    def open_companions(self) -> bool:
+        """Show the comparison without opening the Den or choosing a species."""
+        self.app.open_nest()
+        nest = self.app.nest
+        if nest is None or not nest.is_open:
+            return False
+        nest.show_companions()
+        return True
 
     # ------------------------------------------------------------- den
+    def meeting_token(self):
+        den = self.app.den
+        return getattr(den, "director", den)
+
+    def den_meeting_pending(self) -> bool:
+        den = self.app.den
+        return bool(den is not None and getattr(den, "enabled", True)
+                    and den.chooser_requested and not getattr(
+                        getattr(self.app, "creature", None), "adopted", False))
+
+    def skip_den_meeting(self) -> None:
+        if self.app.den is not None:
+            self.app.den.skip_meet()
+
     def set_den_enabled(self, on=None) -> bool:
         try:
             return bool(self.app.set_den_enabled(on))
@@ -659,6 +725,10 @@ class SettingsBridge:
 
     def adopt_species(self, key) -> bool:
         try:
+            # Closing or replaying the Den invalidates an open invitation,
+            # including a confirm click still queued in the UI pump.
+            if not self.den_meeting_pending():
+                return False
             return bool(self.app.adopt_species(key))
         except Exception:
             return False
@@ -669,6 +739,17 @@ class SettingsBridge:
         except Exception:
             return False
 
+    def den_portrait(self, key):
+        """Resolve a requested object's picture only on the private Den page."""
+        app = self.app
+        if app.den is None or not app.den.enabled or app._presentation_active():
+            return None
+        try:
+            return app.den.portrait(key, allow_memories=bool(
+                app.experience and app.experience.enabled and app.cfg.get("experience.enabled", True)))
+        except Exception:
+            return None  # stories are still readable without the thumbnail
+
     def den_state(self) -> dict:
         try:
             return self.app.den_state()
@@ -676,14 +757,54 @@ class SettingsBridge:
             return {}
 
     def discard_keepsake(self, kid) -> bool:
-        with self._mut:
-            return bool(self.app.discard_keepsake(kid))
+        return bool(self.app.discard_keepsake(kid))
 
     def set_den_expeditions(self, on=None) -> bool:
         try:
             return bool(self.app.set_den_expeditions(on))
         except Exception:
             return False
+
+    def den_lesson(self, key: str, solo: bool = False) -> bool:
+        try:
+            return bool(self.app.den_lesson(key, solo))
+        except Exception:
+            return False
+
+    def playdate_state(self):
+        return self.app.playdate_state()
+
+    def playdate_plans(self):
+        return self.app.playdate_plans()
+
+    def playdate_wish(self):
+        return self.app.playdate_wish()
+
+    def friend_state(self):
+        return self.app.friend_state()
+
+    def manage_friends(self, action, value=None):
+        return self.app.manage_friends(action, value)
+
+    def playdate_action(self, action, value=None, *, zi=False):
+        return self.app.playdate_action(action, value, zi=zi)
+
+    def playdate_addresses(self):
+        from ..den.pairing import LOCAL, interfaces
+        return [LOCAL, *interfaces()]
+
+    def playdate_code(self):
+        # Explicit Copy only. Never include the invite in a Nest snapshot.
+        link = self.app._visit_link
+        if link and link.state == "inviting" and not self.app._visit_hold():
+            return link.code
+        return ""
+
+    def playdate_preview(self):
+        room = self.app.den.playroom if self.app.den else None
+        if room and room.preview is not None:
+            return room.preview
+        return None
 
     def den_replay_meet(self) -> bool:
         try:
@@ -763,7 +884,7 @@ class SettingsBridge:
 
     # --------------------------------------------------- surprise me
     _SURPRISE_KEYS = (
-        "personality", "motion.style", "render.theme",
+        "personality", "motion.style", "render.theme", "render.theme_selected",
         "render.custom_theme", "render.effects_level",
         "creature.size", "render.trails.active_preset",
         "render.trails.custom_working", "render.trails.global_intensity",
@@ -810,7 +931,8 @@ class SettingsBridge:
             return False
         app = self.app
         self._surprise_snapshot = None
-        self.set_theme(str(snap.get("render.theme", "cosmos")))
+        app.set_theme(str(snap.get("render.theme", "cosmos")),
+                      selected=bool(snap.get("render.theme_selected")))
         pid = snap.get("render.trails.active_preset")
         if pid:
             self.set_trail_preset(str(pid))
@@ -1029,6 +1151,8 @@ class SettingsBridge:
         diffy = getattr(self.app, "difference", None)
         if diffy is not None:
             diffy.clear_history()
+        if getattr(self.app, "mind", None) is not None:
+            self.app.mind.forget_context(separate=True)
         self.app._bump()
         return True
 
@@ -1037,6 +1161,9 @@ class SettingsBridge:
         if diffy is None:
             return []
         return diffy.journal_store.list(limit=40)
+
+    def open_dreams(self, iid):
+        self.app.open_glasshouse(invention=iid)
 
     def open_glasshouse(self):
         self.app.open_glasshouse()

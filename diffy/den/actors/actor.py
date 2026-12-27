@@ -24,6 +24,7 @@ import numpy as np
 
 from ...sim.body import SoftBody, BodyParams
 from .mind import ApprenticeMind
+from ..lessons import clean_development
 from .registry import apprentice as registry_entry
 
 # the view slice the actor renders: same scale as meet actors, whose
@@ -51,6 +52,12 @@ def stage_for(spec, development):
     if mass >= float(th["assist_at"]):
         stage = max(stage, 2)
         if imitations >= 1:
+            stage = 3
+    # Finishing a coached gesture proves more than merely watching.
+    lessons = (development or {}).get("lessons") or {}
+    if lessons:
+        stage = max(stage, 2 if len(lessons) > 1 else 1)
+        if len(lessons) >= 3:
             stage = 3
     return stage
 
@@ -83,7 +90,7 @@ class Apprentice:
         self.t = 0.0
         # what the runtime mirrors into persistence; the actor never
         # writes the store itself
-        self.development = {"observations": {}, "skills": {},
+        self.development = {"observations": {}, "skills": {}, "lessons": {},
                             "assists": 0, "harvests": 0, "imitations": 0}
         self.last_out = None
 
@@ -183,32 +190,10 @@ class Apprentice:
             "key": self.key,
             "x": round(float((c[0] - x0) / max(1.0, w)), 4),
             "y": round(float((c[1] - y0) / max(1.0, h)), 4),
-            "development": {
-                "observations": dict(self.development["observations"]),
-                "skills": dict(self.development["skills"]),
-                "assists": int(self.development.get("assists", 0)),
-                "harvests": int(self.development.get("harvests", 0)),
-                "imitations": int(self.development.get("imitations", 0)),
-                "fumbles": int(self.development.get("fumbles", 0)),
-            },
+            "development": clean_development(self.development),
         }
 
     def load_development(self, dev):
-        if not isinstance(dev, dict):
-            return
-        obs = dev.get("observations")
-        if isinstance(obs, dict):
-            self.development["observations"] = {
-                str(k): round(float(v), 3) for k, v in list(obs.items())[:16]
-                if isinstance(v, (int, float))}
-        sk = dev.get("skills")
-        if isinstance(sk, dict):
-            self.development["skills"] = {
-                str(k): round(min(1.0, max(0.0, float(v))), 3)
-                for k, v in list(sk.items())[:8]
-                if isinstance(v, (int, float))}
-        for k in ("assists", "harvests", "imitations", "fumbles"):
-            if isinstance(dev.get(k), (int, float)):
-                self.development[k] = int(dev[k])
+        self.development = clean_development(dev)
         self.mind.skills = dict(self.development["skills"])
         self.sync_stage()
